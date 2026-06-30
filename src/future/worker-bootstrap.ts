@@ -7,6 +7,7 @@
 
 import { parentPort, workerData } from "node:worker_threads";
 import { Ok, Err, safeTry } from "slang-ts";
+import { parseBoxSize } from "./memory-pool";
 import type { Result } from "slang-ts";
 import type {
   ActorSelf, ActorContext, ActorCallback, ActorRef, FormatUtils,
@@ -154,7 +155,7 @@ function createActorContext(): ActorContext {
       const { msg, type, data, share = "owner" } = params;
       pendingWrite = {
         resolve: (lock) => {
-          const boxSize = Number(config.memory.boxSize);
+        const boxSize = parseBoxSize(config.memory.boxSize);
           const offset = lock.boxIndex * boxSize;
           const view = new Uint8Array(sab, offset, Math.min(data.length, boxSize));
           view.set(data.subarray(0, boxSize));
@@ -169,7 +170,7 @@ function createActorContext(): ActorContext {
     /** Sync read from SAB. Returns null for Tier 1 (no handle). */
     read: (msg: Message) => {
       if (!msg.handle) return null;
-      const boxSize = Number(config.memory.boxSize);
+      const boxSize = parseBoxSize(config.memory.boxSize);
       const offset = msg.handle.boxIndex * boxSize;
       const view = new Uint8Array(sab, offset, boxSize);
       /** Strip trailing null bytes for text/JSON decoding (SAB is zero-initialized) */

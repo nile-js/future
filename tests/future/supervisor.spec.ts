@@ -281,6 +281,63 @@ describe("tier 2 shared memory", () => {
 
     expect(stripNulls(data)).toBe("hello world");
   });
+
+  it("supports string boxSize in worker write/read operations", async () => {
+    const sup = createSupervisor({
+      maxActors: 5,
+      memory: { poolSize: 2, boxSize: "1KB" },
+      timeouts: { defaultLeaseMs: 2000 },
+    });
+
+    const actor = sup.spawn(async (self, _msg, ctx) => {
+      const result = await ctx.write({
+       msg: "string-box-size",
+       type: "json",
+       data: ctx.fmt.json.encode({ ok: true, value: 42 }),
+       share: "owner",
+      });
+
+      if (result.isOk) {
+       self.send("string-box-size", { handle: result.value });
+      } else {
+       self.send("write-error", { error: result.error });
+      }
+    });
+
+    const data = await new Promise<unknown>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+       reject(new Error("Timeout waiting for string boxSize write"));
+      }, 3000);
+
+      actor.subscribe((msg) => {
+       const m = msg as Message;
+
+       if (m.msg === "write-error" && m.data) {
+         clearTimeout(timeout);
+         reject(new Error((m.data as { error: string }).error));
+       }
+
+       if (m.msg === "string-box-size" && m.data) {
+         clearTimeout(timeout);
+          const handle = (m.data as { handle: Lock }).handle;
+          const reader = actor.read({ ...m, handle });
+
+          if (!reader) {
+           reject(new Error("Expected reader for string boxSize message"));
+           return;
+          }
+
+           resolve(reader.json());
+       }
+      });
+
+      actor.receive("write");
+    });
+
+    expect(data).toEqual({ ok: true, value: 42 });
+
+    await sup.shutdown();
+  });
 });
 
 // ============================================================================
