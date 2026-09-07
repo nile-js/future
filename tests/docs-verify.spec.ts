@@ -377,6 +377,8 @@ describe("docs/supervision.md", () => {
     });
 
     const report = new Promise<{ childId: string; subResult: string; readResult: string }>((resolve) => {
+      // Worker parent: ctx.spawn returns the restricted child ref (subscribe/read throw).
+      // A local parent would get a full ActorRef instead — different ref contract.
       const parent = sup.spawn(async (self, msg, ctx) => {
         ctx.match(msg as { msg: string }, {
           spawn: async () => {
@@ -395,7 +397,7 @@ describe("docs/supervision.md", () => {
           },
           _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
         });
-      });
+      }, { mode: "worker" });
       const skipped: string[] = [];
       parent.subscribe((msg) => {
         match(msg, {

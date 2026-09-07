@@ -19,6 +19,8 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/diagnostics.ts` | Configurable metrics collector with sampling |
 | `src/future/vm.ts` | createVm factory — isolated OS subprocess for untrusted code |
 | `src/future/vm-bootstrap.ts` | VM subprocess entry point (process.on("message")/process.send IPC) |
+| `src/future/match-msg.ts` | `match()` message-tag dispatch helper (import / ctx.match / worker global) |
+| `src/future/fmt-utils.ts` | `createFormatUtils` shared by worker-bootstrap and local-mode ctx |
 | `src/future/index.ts` | Barrel export for future domain |
 | `src/index.ts` | Re-exports slang-ts |
 | `index.ts` | Root entry — exports future + slang-ts |
@@ -181,7 +183,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Use `bun test`**. Bun has native TypeScript support in worker threads.
 - Tests in `tests/future/*.spec.ts` for future features.
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **417 tests pass, 0 fail** (18 future incl. 6 match-msg + 16 docs-verify + vm suite + slang-ts).
+- **427 tests pass, 0 fail** (19 future incl. 10 modes + docs-verify + vm suite + slang-ts).
 
 ## Runtime Requirement
 - **Bun v1.4+ only** (tested on 1.4.2). Node.js is not supported.
@@ -212,6 +214,8 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Bun IPC for VMs**: parent `Bun.spawn({ cmd, ipc: (msg) => ..., serialization: "json" })` + `child.send()`. Child side: `process.on("message")` / `process.send()` (Node fork-style). NOT `process.parentPort`.
 
 ## Recent Changes
+- Phase 1 (additions doc): local actor mode, now the default — `spawn(fn)` runs in-process with closures; `{ mode: "worker" }` opts into serialization+isolation; `{ mode: "remote" }` throws until Phase 4. Children inherit spawner mode. Async FIFO pump preserves send-returns-before-delivery. Full ctx locally (direct SAB/resource calls). Suite migrated (isolation tests pinned to worker mode); 2 latent test races fixed (subscriber attach order, Atomics.wait main-thread freeze).
+- Found empirically: Bun inlines `const` primitives into serialized fn source (`let`/objects/functions stay free) — isolation tests must use `let`; docs note the quirk.
 - Added `match(msg, handlers)` message-dispatch helper (`src/future/match-msg.ts`): wraps slang's `matchAll`, full message to handlers, `_` required + must explicitly handle unknown mail (workers reply `self.send("error", ...)`, main thread logs). Exposed as import, `ctx.match` (ActorContext + VmContext), and bare global in worker/vm callbacks. Root barrel `match` is ours; slang's Result `match` still from `"slang-ts"` directly (`tests/match.spec.ts` re-pointed).
 - slang-ts 0.0.7 → 0.0.8: `matchAll` still primitives-only (verified dist source + official docs — objects/ arrays/functions throw); `println` now single `console.log` of space-joined args + `\n` (3 tests updated); `setEnvironment` added.
 - Bun 1.3.9 → 1.4.2: resourceLimits still unenforced (test passes); no worker behavior changes observed.

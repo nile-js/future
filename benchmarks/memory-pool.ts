@@ -36,7 +36,7 @@ export async function poolContention(): Promise<BenchResult> {
   const actor = sup.spawn(async (self, _msg: unknown, ctx) => {
     const data = ctx.fmt.encode({ ok: true });
     await ctx.write({ msg: "data", type: "json", data, share: "owner" });
-  });
+  }, { mode: "worker" });
 
   // Warm up: confirm actor is responsive
   await writeReadRelease(actor);

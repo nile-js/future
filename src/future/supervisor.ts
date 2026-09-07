@@ -7,14 +7,19 @@ import { createResourceManager } from "./resource-manager";
 import { createActorRef } from "./actor";
 import { createGroupManager } from "./group-manager";
 import { createDiagnosticsCollector } from "./diagnostics";
+import { createFormatUtils } from "./fmt-utils";
+import { match } from "./match-msg";
 import type {
   ActorCallback,
   ActorConfig,
+  ActorContext,
   ActorDiagnostics,
   ActorGroup,
   ActorGroupConfig,
   ActorId,
+  ActorMode,
   ActorRef,
+  ActorSelf,
   BoxEntry,
   ChainableReader,
   FmtType,
@@ -27,6 +32,7 @@ import type {
   Supervisor,
   SupervisorConfig,
   SupervisorDiagnostics,
+  WorkerSpawnPayload,
   WorkerToMainMessage,
 } from "./types";
 
@@ -267,6 +273,36 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     }
   }
 
+  /**
+   * Claim a FREE box for a writer — shared by worker WRITE_REQUEST and local
+   * ctx.write. Returns the lock, or null when the pool is exhausted (caller
+   * queues) or the actor is gone.
+   */
+  function claimFreeBox(
+    actorId: ActorId,
+    req: { msg: string; fmt: FmtType; share: ShareConfig },
+  ): Lock | null {
+    const state = actors.get(actorId);
+    if (!state || state.terminated) return null;
+
+    const freeIndex = boxEntries.findIndex((e) => e.state === "FREE");
+    if (freeIndex === -1) return null;
+
+    const entry = boxEntries[freeIndex]!;
+    entry.state = "WRITING";
+    entry.from = actorId;
+    entry.msg = req.msg;
+    entry.type = req.fmt;
+    entry.share = req.share;
+    entry.writer = actorId;
+    entry.epoch++;
+
+    const leaseMs = actorTimeouts[state.config.name ?? ""] ?? defaultLeaseMs;
+    entry.expiresAt = Date.now() + leaseMs;
+
+    return { boxIndex: freeIndex, epoch: entry.epoch };
+  }
+
   function handleWriteRequest(
     actorId: ActorId,
     msg: { msg: string; fmt: FmtType; data: Uint8Array; share: ShareConfig },
@@ -276,22 +312,8 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     if (!state || state.terminated) return;
     checkLeases();
 
-    // Find a FREE box
-    const freeIndex = boxEntries.findIndex((e) => e.state === "FREE");
-    if (freeIndex !== -1) {
-      const entry = boxEntries[freeIndex]!;
-      entry.state = "WRITING";
-      entry.from = actorId;
-      entry.msg = msg.msg;
-      entry.type = msg.fmt;
-      entry.share = msg.share ?? "owner";
-      entry.writer = actorId;
-      entry.epoch++;
-
-      const leaseMs = actorTimeouts[state.config.name ?? ""] ?? defaultLeaseMs;
-      entry.expiresAt = Date.now() + leaseMs;
-
-      const lock: Lock = { boxIndex: freeIndex, epoch: entry.epoch };
+    const lock = claimFreeBox(actorId, { msg: msg.msg, fmt: msg.fmt, share: msg.share ?? "owner" });
+    if (lock) {
       channel.send({ type: "WRITE_GRANTED", lock } as MainToWorkerMessage);
     } else {
       // Queue the request
@@ -357,7 +379,8 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
       diagCollector.recordInboxDepth(readerId, inboxes.get(readerId)!.length);
 
-      // Post INBOX to reader's worker
+      // Post INBOX to reader's worker — or enqueue for local-mode readers
+      // (local callbacks always run via the async pump, never synchronously)
       const readerChannel = getChannelForActor(readerId);
       if (readerChannel) {
         readerChannel.send({
@@ -367,6 +390,14 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
           msg: inboxEntry.msg,
           fmt: inboxEntry.type,
         } as MainToWorkerMessage);
+      } else {
+        const inboxMessage: Message = {
+          msg: inboxEntry.msg,
+          type: inboxEntry.type,
+          handle: inboxEntry.handle,
+          from: inboxEntry.from,
+        };
+        readerState.local?.deliverInbox(inboxMessage);
       }
 
       diagCollector.recordAuthorizationEvent(true);
@@ -469,7 +500,9 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
         }
         const callback = new Function("return " + callbackString)() as ActorCallback;
         if (typeof callback !== "function") throw new Error("Invalid callback: not a function");
-        const child = spawnActor(callback, (msg as any).config);
+        // Children inherit the spawner's mode: a worker's children are workers
+        // (CHILD_MESSAGE routing + restricted refs assume a worker child).
+        const child = spawnActor(callback, { ...(msg as any).config, mode: "worker" });
         channel.send({ type: "CHILD_SPAWNED", requestId: (msg as any).requestId, childId: child.id } as MainToWorkerMessage);
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
@@ -499,10 +532,56 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
   // Actor lifecycle
   // ============================================================================
 
+  /**
+   * Zero-copy SAB read shared by main-thread ActorRef.read and local-mode
+   * ctx.read. Returns null for Tier 1 (no handle), stale epochs, and
+   * non-READY boxes.
+   */
+  function readReadyBox(msg: Message, actorName: string | undefined): ChainableReader | null {
+    if (!msg.handle) return null;
+    const entry = boxEntries[msg.handle.boxIndex];
+    if (!entry || entry.epoch !== msg.handle.epoch) return null;
+    if (entry.state !== "READY") return null;
+
+    // Authorization check for main-thread reader
+    diagCollector.recordAuthorizationEvent(true);
+
+    // Increment ref count and extend lease
+    entry.refCount++;
+    const leaseMs = actorTimeouts[actorName ?? ""] ?? defaultLeaseMs;
+    entry.expiresAt = Date.now() + leaseMs;
+    diagCollector.recordRefCount(msg.handle.boxIndex, entry.refCount);
+
+    const raw = memoryPool.readBox(msg.handle.boxIndex);
+    const decoder = new TextDecoder();
+    /** Strip trailing null bytes for text/JSON decoding */
+    const stripNulls = (bytes: Uint8Array): Uint8Array => {
+      let end = bytes.length;
+      while (end > 0 && bytes[end - 1] === 0) end--;
+      return bytes.subarray(0, end);
+    };
+    return {
+      json: () => JSON.parse(decoder.decode(stripNulls(raw))),
+      string: () => decoder.decode(stripNulls(raw)),
+      binary: () => new Uint8Array(raw),
+      cbor: () => { throw new Error("CBOR not implemented"); },
+      raw: () => new Uint8Array(raw),
+    };
+  }
+
   function spawnActor(callback: ActorCallback, options?: ActorConfig): ActorRef {
     if (actors.size >= config.maxActors) {
       throw new Error(`Max actors limit reached: ${config.maxActors}`);
     }
+
+    const mode: ActorMode = options?.mode ?? "local";
+    if (mode === "remote") {
+      throw new Error("remote mode not implemented (Phase 4: remote message transport)");
+    }
+    if (mode !== "local" && mode !== "worker") {
+      throw new Error(`Unknown actor mode: ${mode as string}`);
+    }
+    if (mode === "local") return spawnLocalActor(callback, options);
 
     const actorId = generateId("actor");
     const worker = new Worker(workerPath, {
@@ -572,35 +651,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       },
       terminate: () => terminateActor(actorId),
       readFromBox: (msg: Message): ChainableReader | null => {
-        if (!msg.handle) return null;
-        const entry = boxEntries[msg.handle.boxIndex];
-        if (!entry || entry.epoch !== msg.handle.epoch) return null;
-        if (entry.state !== "READY") return null;
-
-        // Authorization check for main-thread reader
-        diagCollector.recordAuthorizationEvent(true);
-
-        // Increment ref count and extend lease
-        entry.refCount++;
-        const leaseMs = actorTimeouts[state.config.name ?? ""] ?? defaultLeaseMs;
-        entry.expiresAt = Date.now() + leaseMs;
-        diagCollector.recordRefCount(msg.handle.boxIndex, entry.refCount);
-
-        const raw = memoryPool.readBox(msg.handle.boxIndex);
-        const decoder = new TextDecoder();
-        /** Strip trailing null bytes for text/JSON decoding */
-        const stripNulls = (bytes: Uint8Array): Uint8Array => {
-          let end = bytes.length;
-          while (end > 0 && bytes[end - 1] === 0) end--;
-          return bytes.subarray(0, end);
-        };
-        return {
-          json: () => JSON.parse(decoder.decode(stripNulls(raw))),
-          string: () => decoder.decode(stripNulls(raw)),
-          binary: () => new Uint8Array(raw),
-          cbor: () => { throw new Error("CBOR not implemented"); },
-          raw: () => new Uint8Array(raw),
-        };
+        return readReadyBox(msg, state.config.name);
       },
       releaseBox: (handle: Lock) => {
         const entry = boxEntries[handle.boxIndex];
@@ -622,6 +673,199 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
         state.monitoredActors.add(otherId);
       },
     });
+  }
+
+  /**
+   * Local-mode actor — runs the callback in-process with full lexical scope.
+   * Same ActorRef shape, same supervision, same Tier 1/2 routing as workers;
+   * no serialization, no worker thread, no fault boundary (a throw terminates
+   * the actor via the standard error path — isolation requires mode: "worker").
+   */
+  function spawnLocalActor(callback: ActorCallback, options?: ActorConfig): ActorRef {
+    const actorId = generateId("actor");
+    const fmt = createFormatUtils();
+    const queue: unknown[] = [];
+    let pumping = false;
+
+    const self: ActorSelf = {
+      id: actorId,
+      send: (msg, data) => handleSend(actorId, msg, data),
+    };
+
+    const commitLocalWrite = (id: ActorId, lock: Lock, data: Uint8Array): void => {
+      memoryPool.writeBox(lock.boxIndex, data);
+      handleCommit(id, lock);
+    };
+
+    const ctx: ActorContext = {
+      heartbeat: () => handleHeartbeat(actorId),
+      terminate: () => terminateActor(actorId),
+      get isCancelled() {
+        const state = actors.get(actorId);
+        return state ? state.terminated : true;
+      },
+      write: (params) => new Promise<Result<Lock, string>>((resolve) => {
+        const { msg, type, data, share = "owner" } = params;
+        const st = actors.get(actorId);
+        if (!st || st.terminated) { resolve(Err("actor terminated")); return; }
+        checkLeases();
+        const lock = claimFreeBox(actorId, { msg, fmt: type, share });
+        if (lock) {
+          commitLocalWrite(actorId, lock, data);
+          resolve(Ok(lock));
+        } else {
+          writeQueue.push({
+            actorId,
+            msg,
+            fmt: type,
+            data,
+            share,
+            resolve: (queuedLock) => {
+              commitLocalWrite(actorId, queuedLock, data);
+              resolve(Ok(queuedLock));
+            },
+            reject: () => {},
+            enqueuedAt: Date.now(),
+          });
+          diagCollector.recordWriteQueueDepth(writeQueue.length);
+        }
+      }),
+      read: (msg: Message) => readReadyBox(msg, options?.name),
+      release: (handle) => handleRelease(actorId, handle),
+      resources: createLocalResourcesProxy(),
+      link: (actor: ActorRef) => handleLink(actorId, actor.id),
+      monitor: (actor: ActorRef) => handleMonitor(actorId, actor.id),
+      // Local children stay local (same process, no boundary) — explicit so a
+      // future default change cannot silently isolate them.
+      spawn: async (childCallback: ActorCallback): Promise<ActorRef> =>
+        spawnActor(childCallback, { mode: "local" }),
+      fmt,
+      match,
+    };
+
+    // Async FIFO pump — send() returns before delivery, matching worker
+    // semantics. Sequential: each callback settles before the next starts.
+    const pump = (): void => {
+      if (pumping) return;
+      pumping = true;
+      queueMicrotask(async () => {
+        try {
+          while (queue.length > 0) {
+            const state = actors.get(actorId);
+            if (!state || state.terminated) { queue.length = 0; break; }
+            const data = queue.shift();
+            const result = await safeTry(() => callback(self, data, ctx));
+            if (result.isErr) {
+              queue.length = 0;
+              handleError(actorId, result.error);
+              break;
+            }
+          }
+        } finally {
+          pumping = false;
+          const state = actors.get(actorId);
+          if (queue.length > 0) {
+            if (state && !state.terminated) pump();
+            else queue.length = 0;
+          }
+        }
+      });
+    };
+
+    const enqueue = (msg: unknown): void => {
+      queue.push(msg);
+      pump();
+    };
+
+    const state: InternalActorState = {
+      id: actorId,
+      config: options ?? {},
+      createdAt: Date.now(),
+      heartbeats: 0,
+      lastHeartbeatAt: Date.now(),
+      messagesSent: 0,
+      subscribers: new Set(),
+      linkedActors: new Set(),
+      monitoredActors: new Set(),
+      terminated: false,
+      local: {
+        callback,
+        self,
+        ctx,
+        enqueue,
+        deliverInbox: (msg: Message) => {
+          queue.push(msg);
+          pump();
+        },
+      },
+    };
+    actors.set(actorId, state);
+    inboxes.set(actorId, []);
+
+    diagCollector.recordActorStart(actorId);
+
+    return createActorRef({
+      id: actorId,
+      sendToWorker: (msg) => {
+        const st = actors.get(actorId);
+        if (!st || st.terminated) return;
+        // Only SPAWN reaches here via ActorRef.receive — invoke via pump
+        if (msg.type === "SPAWN") enqueue((msg as WorkerSpawnPayload).data);
+      },
+      subscribeToMessages: (fn) => {
+        state.subscribers.add(fn);
+        return () => state.subscribers.delete(fn);
+      },
+      terminate: () => terminateActor(actorId),
+      readFromBox: (msg: Message): ChainableReader | null => {
+        return readReadyBox(msg, state.config.name);
+      },
+      releaseBox: (handle: Lock) => {
+        handleRelease(actorId, handle);
+      },
+      getDiagnostics: () => getActorDiagnostics(actorId),
+      linkTo: (otherId) => {
+        state.linkedActors.add(otherId);
+        const other = actors.get(otherId);
+        if (other) other.linkedActors.add(actorId);
+      },
+      monitor: (otherId) => {
+        state.monitoredActors.add(otherId);
+      },
+    });
+  }
+
+  /** Local-mode resource proxy — direct execute, same timeout semantics as workers. */
+  function createLocalResourcesProxy(): ActorContext["resources"] {
+    return new Proxy(
+      {} as Record<string, Record<string, (...args: unknown[]) => Promise<unknown>>>,
+      {
+        get: (_t, resource: string) => new Proxy(
+          {} as Record<string, (...args: unknown[]) => Promise<unknown>>,
+          {
+            get: (_t, method: string) => (...args: unknown[]) =>
+              new Promise<unknown>((resolve, reject) => {
+                const timeout = config.timeouts?.defaultLeaseMs ?? 30_000;
+                const timer = setTimeout(() => {
+                  reject(`Resource request timeout: ${resource}.${method}`);
+                }, timeout);
+                const start = performance.now();
+                resourceManager.execute(resource, method, args[0]).then(
+                  (value) => {
+                    clearTimeout(timer);
+                    diagCollector.recordResourceCall(performance.now() - start);
+                    resolve(value);
+                  },
+                  (err: unknown) => {
+                    clearTimeout(timer);
+                    reject(err instanceof Error ? err.message : String(err));
+                  },
+                );
+              }),
+          },
+        ),
+      },
+    );
   }
 
   function terminateActor(actorId: ActorId, reason?: string): void {
@@ -670,8 +914,8 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
     serveWriteQueue();
 
-    // Terminate worker
-    state.worker.terminate();
+    // Terminate worker (worker-mode only — local actors have no thread)
+    state.worker?.terminate();
     actorChannels.delete(actorId);
 
     diagCollector.recordActorTermination(actorId, reason);

@@ -1,25 +1,28 @@
-# Intent: match() message-dispatch helper
+# Intent: Phase 1 — local actor mode (default)
 
-## What
-New internal `match(msg, handlers)` helper wrapping slang-ts `matchAll` (0.0.8, primitives-only —
-verified in dist source + official docs). Dispatches on `msg.msg`, passes full message to handlers,
-requires `_` fallback. Exposed three ways: `import { match }` (shadows slang's `.type`-based
-`match` at our root barrel — explicit export wins), `ctx.match` (no import), bare `match` global
-inside serialized worker/vm callbacks (injected by bootstraps; `globalThis` literal is banned by
-callback validator, bare identifiers pass).
+## Agreed design (user-approved)
+- Terminology: **mode**, not placement. `ActorConfig.mode?: "local" | "worker"`, default `"local"`.
+- `mode: "remote"` throws "not implemented" (Phase 4).
+- Async inbox pump (queueMicrotask FIFO) — send-returns-before-delivery parity with workers.
+- Full ctx for local actors (same SAB, direct calls, no IPC hop).
 
-## Why
-User vetoed if/else dispatch; slang `matchAll` throws on message objects (latest 0.0.8 confirmed).
-`match(msg, { tag: (m) => ... })` restores spec-intended tag-dispatch semantics with zero if/else.
+## Implementation
+1. `types.ts`: `ActorMode`; `ActorConfig.mode`; `InternalActorState.worker?` optional + `local?` runtime slot `{ callback, self, ctx, enqueueInbox }`.
+2. New `src/future/fmt-utils.ts`: move `createFormatUtils` verbatim from worker-bootstrap; both import it.
+3. `supervisor.ts`:
+   - `spawnActor` branches on mode (remote/unknown → throw).
+   - `spawnLocalActor`: id, state, local self/ctx, FIFO pump, `createActorRef` with main-thread impls, diagnostics.
+   - Extract box-claim from `handleWriteRequest` for reuse by local `ctx.write` (fast path) + queued path via existing `writeQueue`/`serveWriteQueue` (resolve does copy+commit).
+   - Local `ctx.read`: share box-reader logic with `readFromBox` (extract helper).
+   - Local `ctx.resources`: direct `resourceManager.execute` (mirror worker proxy shape + timeout).
+   - `handleCommit` INBOX loop: `readerChannel ? send : state.local?.deliverInbox(message)`.
+   - Callback errors → `handleError` → `terminateActor` (mirrors worker ERROR path).
+   - `terminateActor`: guard worker/channel teardown.
+4. `tests/future/modes.spec.ts`: default-is-local, closures, full API, link/monitor/DOWN, terminate, restart keeps closures, local Tier-2, remote throws, worker opt-in still isolated.
+5. Migrate suite/benchmarks: add `{ mode: "worker" }` where isolation/serialization is the point.
+6. Docs mode-aware: README Modes section + Context table note; spec serialization statements scoped to worker/remote; context.md.
 
-## How
-1. `src/future/match-msg.ts` (new): `match()` + primitive-tag delegation to slang `matchAll`.
-2. Types: `MatchHandlers`, `MatchFn` in `types.ts`; `match` field on `ActorContext` + `VmContext`.
-3. `worker-bootstrap.ts` + `vm-bootstrap.ts`: `Object.assign(globalThis, { match })`, add to ctx factories.
-4. Barrels: `src/future/index.ts` named export; root `index.ts` explicit export (beats star-conflict).
-5. Docs revert if/else → `match()`; docs-verify tests use `match()` in worker callbacks (proves injection).
-
-## Impact
-- New public API `match` (easy to remove: one file + 4 injection lines + barrel lines).
-- Root `match` now ours, not slang's (slang's still importable from `slang-ts` directly; nothing in src uses it).
-- No behavior change to existing paths; full suite must stay 410 green.
+## Blast radius
+- Default flip: all bare `spawn()` calls become local. Mechanical migration; closure-free callbacks pass under either mode.
+- `InternalActorState.worker` optional: ripples to terminate + diagnostics builders (checked at implementation).
+- No change to worker path logic (extract-only refactors), group-manager untouched (mode rides in stored config).

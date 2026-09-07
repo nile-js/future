@@ -40,7 +40,7 @@ export async function tier1Throughput(): Promise<BenchResult> {
       self.send("tick", { i });
     }
     self.send("done");
-  });
+  }, { mode: "worker" });
 
   const result = await bench("tier1: 100 signals dispatched", async () => {
     // Wait for all 100 ticks + 1 done = 101 messages

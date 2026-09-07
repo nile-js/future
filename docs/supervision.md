@@ -112,7 +112,9 @@ actor.subscribe((msg) => {
 
 ## Child Actors
 
-Inside an actor callback, `ctx.spawn()` creates a child actor in a new worker thread. The child receives a parent-child relationship with the spawning actor.
+Inside an actor callback, `ctx.spawn()` creates a child actor. The child receives a parent-child relationship with the spawning actor.
+
+Children inherit the spawner's mode: a worker's children are workers (restricted ref), a local actor's children are local (full ref).
 
 ```typescript
 const child = await ctx.spawn(async (selfChild, msgChild, ctxChild) => {

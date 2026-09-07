@@ -244,7 +244,15 @@ type Message = {
 
 ### Actor Callback Interface
 
-Actor callbacks are **serialized** and do **not inherit the outer scope**. All state must be passed via `msg` or accessed through `ctx`. This isolation enables safe concurrent execution.
+Actor callbacks run in the actor's **mode** (default `local`, opt-in `worker`
+via `spawn(callback, { mode: "worker" })`, `remote` throws until Phase 4).
+Worker/remote callbacks are **serialized** and do **not inherit the outer
+scope** — `let`, objects, functions, and imports are unavailable (Bun may
+inline `const` primitives into the serialized source; never rely on it).
+Local callbacks run in-process with full lexical scope. All modes share the
+same ActorRef, message, lifecycle, and supervision semantics; children inherit
+the spawner's mode. All state must be passed via `msg` or accessed through
+`ctx`. This isolation enables safe concurrent execution.
 
 ```typescript
 // WRONG: Outer scope is NOT available in actor

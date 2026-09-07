@@ -13,3 +13,8 @@ Learnings so far:
 - Bun 1.4.2: resourceLimits still unenforced (existing test passes); `Bun.spawn.onExit` behavior unchanged.
 - Worker callback validator bans `globalThis` literal → inject helpers as bare globals via `Object.assign`.
 - Worker ERROR at INIT is diagnostics-only (subscribers see nothing) — silent timeouts mean validation/init death.
+- Phase 1: Bun INLINES `const` primitives into fn.toString() (`let`/objects/functions stay free) — isolation tests must use `let`.
+- Phase 1: local `Atomics.wait`/blocking callbacks freeze the main thread — blocking tests must stay worker mode.
+- Phase 1: same-tick subscriber attach races are deterministic under local pump — collect multi-signal flows in one subscriber.
+- Phase 1: children inherit spawner mode (worker→worker required by CHILD_MESSAGE routing; local→local explicit).
+- `process.exit(1)` in a local callback kills the test runner — suite went silent; validation tests pinned to worker.

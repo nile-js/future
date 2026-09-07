@@ -121,7 +121,18 @@ export type ActorRef = {
 };
 
 /** Per-actor config — optional overrides for timeout and naming. */
-export type ActorConfig = { readonly name?: string; readonly timeoutMs?: number };
+export type ActorConfig = {
+  readonly name?: string; readonly timeoutMs?: number;
+  /**
+   * Execution mode — where the actor runs. `local` (default) runs the callback
+   * in-process with full lexical scope; `worker` serializes it into an isolated
+   * worker thread; `remote` (Phase 4, throws until implemented).
+   */
+  readonly mode?: ActorMode;
+};
+
+/** Actor execution mode: local (in-process, default), worker (isolated thread), remote (future). */
+export type ActorMode = "local" | "worker" | "remote";
 
 /** Strategy — controls failure blast radius: one-for-one, one-for-all, rest-for-one */
 export type SupervisionStrategy = "one-for-one" | "one-for-all" | "rest-for-one";
@@ -292,12 +303,25 @@ export type MainToWorkerMessage =
 // Internal state
 /** Internal actor state — mutable fields for lifecycle bookkeeping. */
 export type InternalActorState = {
-  readonly id: ActorId; readonly worker: import("node:worker_threads").Worker;
+  readonly id: ActorId; readonly worker?: import("node:worker_threads").Worker;
   readonly config: ActorConfig; readonly createdAt: number;
   heartbeats: number; lastHeartbeatAt: number; messagesSent: number;
   readonly subscribers: Set<(msg: Message) => void>;
   readonly linkedActors: Set<ActorId>; readonly monitoredActors: Set<ActorId>;
   terminated: boolean; terminationReason?: string;
+  /** Local-mode runtime — present only for `mode: "local"` actors. */
+  local?: LocalActorRuntime;
+};
+
+/** In-process runtime for local-mode actors: pump + callback + ctx. */
+export type LocalActorRuntime = {
+  readonly callback: ActorCallback;
+  readonly self: ActorSelf;
+  readonly ctx: ActorContext;
+  /** Enqueue a Tier 1 message for async pump delivery. */
+  readonly enqueue: (msg: unknown) => void;
+  /** Deliver a Tier 2 inbox message to the callback. */
+  readonly deliverInbox: (msg: Message) => void;
 };
 /** Pending resource request — bridges async worker request to main-thread handler. */
 export type PendingResourceRequest = {

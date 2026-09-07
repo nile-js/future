@@ -606,20 +606,17 @@ describe("epoch stale-handle rejection", () => {
       }
     });
 
+    // Single subscriber for both signals: "written" and "released" arrive in
+    // the same pump tick for local actors, so a second late-attached
+    // subscriber would miss "released" (latent race under worker timing too).
     const handle = await new Promise<Lock>((resolve) => {
+      let written: Lock | null = null;
       actor.subscribe((msg) => {
         const m = msg as Message;
-        if (m.msg === "written" && m.data) {
-          resolve((m.data as { handle: Lock }).handle);
-        }
+        if (m.msg === "written" && m.data) written = (m.data as { handle: Lock }).handle;
+        if (m.msg === "released" && written) resolve(written);
       });
       actor.receive("write");
-    });
-
-    await new Promise<void>((resolve) => {
-      actor.subscribe((msg) => {
-        if (msg.msg === "released") resolve();
-      });
     });
 
     await wait(100);
@@ -873,7 +870,9 @@ describe("lease expiry kills WRITING actor", () => {
   afterEach(async () => { await sup.shutdown(); });
 
   it("actor holding WRITING box past lease gets terminated", async () => {
-    // Sync callback: sends WRITE_REQUEST then blocks, preventing COMMIT
+    // Sync callback: sends WRITE_REQUEST then blocks, preventing COMMIT.
+    // Must run in a worker: Atomics.wait blocks the thread for 10s, which
+    // would freeze the main thread (and the whole suite) in local mode.
     const writer = sup.spawn((self, _msg, ctx) => {
       ctx.write({
         msg: "long-write",
@@ -884,7 +883,7 @@ describe("lease expiry kills WRITING actor", () => {
       self.send("write-requested");
       // Block worker — prevents processing WRITE_GRANTED → no COMMIT
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
-    });
+    }, { mode: "worker" });
 
     await new Promise<void>((resolve) => {
       writer.subscribe((msg) => {
@@ -1301,12 +1300,14 @@ describe("ctx.spawn from worker", () => {
   afterEach(async () => { await sup.shutdown(); });
 
   it("actor can spawn a child actor via ctx.spawn", async () => {
+    // Worker parent: exercises the SPAWN_CHILD worker→main path (a local
+    // parent would spawn a local child instead — different path).
     const parent = sup.spawn(async (self, _msg, ctx) => {
       const child = await ctx.spawn(async (childSelf) => {
         childSelf.send("child-ready");
       });
       self.send("child-id", { childId: child.id });
-    });
+    }, { mode: "worker" });
 
     const childId = await new Promise<string>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("Timeout")), 5000);
@@ -1343,7 +1344,7 @@ describe("callback validation", () => {
   afterEach(async () => { await sup.shutdown(); });
 
   it("rejects callback with require()", async () => {
-    const actor = sup.spawn(async () => { require("fs"); });
+    const actor = sup.spawn(async () => { require("fs"); }, { mode: "worker" });
     actor.receive("start");
     await wait(300);
     const diag = actor.getDiagnostics();
@@ -1351,7 +1352,7 @@ describe("callback validation", () => {
   });
 
   it("rejects callback with process global", async () => {
-    const actor = sup.spawn(async () => { process.exit(1); });
+    const actor = sup.spawn(async () => { process.exit(1); }, { mode: "worker" });
     actor.receive("start");
     await wait(300);
     const diag = actor.getDiagnostics();
@@ -1359,7 +1360,7 @@ describe("callback validation", () => {
   });
 
   it("rejects callback with eval()", async () => {
-    const actor = sup.spawn(async () => { eval("1+1"); });
+    const actor = sup.spawn(async () => { eval("1+1"); }, { mode: "worker" });
     actor.receive("start");
     await wait(300);
     const diag = actor.getDiagnostics();
@@ -1367,7 +1368,7 @@ describe("callback validation", () => {
   });
 
   it("rejects callback with Function constructor", async () => {
-    const actor = sup.spawn(async () => { new Function("return 1")(); });
+    const actor = sup.spawn(async () => { new Function("return 1")(); }, { mode: "worker" });
     actor.receive("start");
     await wait(300);
     const diag = actor.getDiagnostics();
@@ -1487,7 +1488,9 @@ describe("per-actor timeout overrides", () => {
       timeouts: { defaultLeaseMs: 5000, actorTimeouts: { "fast-actor": 200 } },
     });
 
-    // Actor that writes but never commits (blocks worker)
+    // Actor that writes but never commits (blocks worker). Worker mode is
+    // required: Atomics.wait blocks the thread for 10s — locally that would
+    // freeze the main thread and the whole suite.
     const slowWriter = sup.spawn(
       (self, _msg, ctx) => {
         ctx.write({
@@ -1500,7 +1503,7 @@ describe("per-actor timeout overrides", () => {
         // Block worker — prevents COMMIT
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
       },
-      { name: "fast-actor" },
+      { name: "fast-actor", mode: "worker" },
     );
 
     await new Promise<void>((resolve) => {

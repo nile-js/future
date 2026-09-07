@@ -258,7 +258,7 @@ describe("resourceLimits", () => {
 
     const actor = sup.spawn(async (self) => {
       self.send("ok", { data: "hello" });
-    });
+    }, { mode: "worker" });
 
     const msg = await new Promise<VmMessage>((resolve) => {
       actor.subscribe((m) => {
@@ -281,7 +281,7 @@ describe("resourceLimits", () => {
 
     const actor = sup.spawn(async (self) => {
       self.send("ok", { data: "custom" });
-    });
+    }, { mode: "worker" });
 
     const msg = await new Promise<VmMessage>((resolve) => {
       actor.subscribe((m) => {

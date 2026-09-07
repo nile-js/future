@@ -41,7 +41,7 @@ export async function tier2WriteRead(payloadSize: number): Promise<BenchResult> 
   const actor = sup.spawn(async (self, msg: unknown, ctx) => {
     const encoded = ctx.fmt.encode({ text: (msg as { input: string }).input });
     await ctx.write({ msg: "result", type: "json", data: encoded, share: "owner" });
-  });
+  }, { mode: "worker" });
 
   const result = await bench(`tier2: write+read ${payloadSize}B`, async () => {
     const promise = waitForHandleMessage(actor, "result");

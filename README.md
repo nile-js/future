@@ -190,6 +190,23 @@ const actor = supervisor.spawn(async (self, msg, ctx) => {
 });
 ```
 
+### Modes
+
+`spawn` takes a `mode` — **local is the default**:
+
+| Mode | Where it runs | Scope | Boundary |
+|---|---|---|---|
+| `local` (default) | In-process, async FIFO pump | Full lexical scope (closures work) | None — a throw terminates the actor, not a thread |
+| `worker` | Own worker thread | Serialized callback, no outer scope | Hard thread boundary, independently killable |
+| `remote` | Another Future runtime | — | Throws `not implemented` until Phase 4 |
+
+```typescript
+const local = sup.spawn((self, msg) => { /* closures work */ });
+const isolated = sup.spawn(untrusted, { mode: "worker" });
+```
+
+Worker/remote callbacks are serialized (`fn.toString()` → reconstructed): `let`, objects, functions, and imports are unavailable — with one quirk, Bun inlines `const` primitives into the serialized source, so never rely on captured values. Children inherit the spawner's mode. `match`/`ctx.match` work identically in every mode.
+
 ### Context
 
 Injected into every actor callback. Everything the actor needs:
@@ -282,7 +299,8 @@ actor.subscribe((msg) => {
 - Resource methods must declare input and output validation schemas
 
 **Execution Model:**
-- Actor callbacks are serialized, outer scope is not available
+- Local mode (default): callbacks run in-process with closures; delivery is async (FIFO pump)
+- Worker/remote mode: callbacks are serialized, outer scope is not available (Bun may inline `const` primitives — never rely on it)
 - All state must be passed via message or accessed through context
 - Heartbeat timeout defaults to 5000 milliseconds (configurable)
 
