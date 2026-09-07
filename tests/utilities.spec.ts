@@ -15,7 +15,7 @@ describe("utilities", () => {
       console.log = originalLog;
 
       expect(spy.calls.length).toBe(1);
-      expect(spy.calls[0]).toEqual(["test", 123, true]);
+      expect(spy.calls[0]).toEqual(["test 123 true\n"]);
     });
 
     it("handles multiple arguments", () => {
@@ -29,7 +29,7 @@ describe("utilities", () => {
 
       console.log = originalLog;
 
-      expect(spy.calls[0]).toEqual(["a", "b", "c"]);
+      expect(spy.calls[0]).toEqual(["a b c\n"]);
     });
 
     it("handles no arguments", () => {
@@ -44,7 +44,7 @@ describe("utilities", () => {
       console.log = originalLog;
 
       expect(spy.calls.length).toBe(1);
-      expect(spy.calls[0]).toEqual([]);
+      expect(spy.calls[0]).toEqual(["\n"]);
     });
   });
 });

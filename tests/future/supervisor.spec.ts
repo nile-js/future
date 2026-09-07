@@ -122,6 +122,33 @@ describe("tier 2 shared memory", () => {
   beforeEach(() => { sup = makeSupervisor(); });
   afterEach(async () => { await sup.shutdown(); });
 
+  it("owner share: Tier 2 auto-delivers handle to main-thread subscriber (no self.send)", async () => {
+    const actor = sup.spawn(async (self, _msg, ctx) => {
+      await ctx.write({
+        msg: "auto-data",
+        type: "json",
+        data: ctx.fmt.json.encode({ auto: true, value: 42 }),
+        share: "owner",
+      });
+    });
+
+    const data = await new Promise<unknown>((resolve) => {
+      actor.subscribe((msg) => {
+        const m = msg as Message;
+        if (m.msg === "auto-data" && m.handle) {
+          const reader = actor.read(m);
+          if (reader) {
+            resolve(reader.json());
+            actor.release(m.handle);
+          }
+        }
+      });
+      actor.receive("write");
+    });
+
+    expect(data).toEqual({ auto: true, value: 42 });
+  });
+
   it("ctx.write returns Lock with epoch via Result", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
       const result = await ctx.write({

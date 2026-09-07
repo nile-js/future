@@ -1,6 +1,6 @@
 # Technical Specification: @nilejs/future
 
-> Uses `slang-ts` semantics: `match`, `matchAll`, `Result`, `Option`, `safeTry`, `pipe`, `andThen` instead of if/switch statements.
+> Uses `slang-ts` semantics (`matchAll`, `Result`, `Option`, `safeTry`, `pipe`, `andThen`) plus future's `match(msg, {...})` message-tag dispatch instead of if/switch statements.
 
 ## 1. Vision & Overview
 
@@ -71,7 +71,7 @@ The design follows Erlang's message-passing model: immutable data, per-actor inb
 * **Decision:** Messages are immutable, typed packets routed through per-actor inboxes. The `Message` type carries a matching key, optional format hint, optional SAB handle, and auto-injected sender identity.
 * **Why:** Erlang's model of immutable data with mailbox routing eliminates shared-state bugs. No actor can mutate another actor's data. `from` is always trustworthy because the supervisor injects it.
 * **Strategy:**
-  - `msg` field serves as the matching key for `matchAll` dispatch (equivalent to Erlang message tags).
+  - `msg` field serves as the message tag for dispatch (equivalent to Erlang message tags), consumed by future's `match(msg, {...})` (see Message Dispatch section).
   - `handle` is a supervisor-side `Lock` opaque reference to SAB data, never raw memory addresses.
   - `from` is auto-injected by supervisor at send time, never settable by the sender.
   - Boxes with handles are immutable after commit, mirroring Erlang's "copy on send, read-only on receive."
@@ -234,7 +234,7 @@ const supervisor = createSupervisor({
 type FmtType = "json" | "string" | "binary" | "cbor";
 
 type Message = {
-  msg: string;           // Matching key for matchAll
+  msg: string;           // Tag for match() dispatch
   type?: FmtType;        // Required for Tier 2. Absent for Tier 1 (json assumed)
   data?: Uint8Array;     // Raw bytes. Always raw. No auto-decode.
   handle?: Lock;         // Tier 2 SAB reference. Absent for Tier 1
@@ -299,15 +299,48 @@ const actor = supervisor.spawn(async (self, msg, ctx) => {
 // Main Program: Subscribe to actor messages
 actor.subscribe((msg) => {
   // Handles Tier 1 signals and Tier 2 inbox deliveries
-  matchAll(msg, {
+  match(msg, {
     result: (m) => {
+      if (!m.handle) return;
       const data = actor.read(m).json();
       actor.release(m.handle);
     },
-    _: () => {},
+    _: (m) => console.log("unknown message:", m.msg),
   });
 });
 ```
+
+### Message Dispatch
+
+Messages dispatch on the `msg` tag via future's `match(msg, handlers)` — never
+if/else chains. `match` reads `msg.msg`, delegates primitive-key dispatch to
+slang-ts `matchAll` (which throws on objects — it handles primitives only),
+and passes the FULL message to the matched handler. Return types may differ
+per arm; `match` returns their union.
+
+Three exposures (same function): `import { match }` on the main thread,
+`ctx.match` (no import), and a bare `match` global inside serialized worker/vm
+callbacks (injected by the bootstraps — callbacks have no outer scope, and the
+`globalThis` literal is rejected by callback validation).
+
+The `_` fallback is mandatory (`match` throws `Non-exhaustive match` without
+it) and must EXPLICITLY handle unknown mail — workers reply
+`self.send("error", ...)`, main-thread subscribers log. Silent `_: () => {}`
+arms hide protocol bugs; every actor owns its unknown mail.
+
+```typescript
+// Inside a serialized worker callback — bare match, no import possible
+const actor = supervisor.spawn(async (self, msg, ctx) => {
+  match(msg, {
+    task: (m) => self.send("done", { value: m.data * 2 }),
+    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+  });
+});
+```
+
+> Two `match` functions exist: future's (this section, dispatches on `.msg`)
+> and slang-ts's (dispatches on `.type` for Result/Option). The root barrel
+> exports future's; slang's stays importable directly from `"slang-ts"`.
 
 ### On-Demand Termination
 
@@ -533,9 +566,9 @@ Monitoring sends a notification without killing the monitor. Actor A monitors Ac
 ctx.monitor(actorB);
 
 // Receive monitor notification via message handler
-matchAll(msg, {
-  DOWN: (info) => console.log(`Actor ${info.id} died: ${info.reason}`),
-  _: () => {}
+match(msg, {
+  DOWN: (m) => console.log(`Actor ${m.data.id} died: ${m.data.reason}`),
+  _: (m) => console.log("unknown message:", m.msg),
 });
 ```
 
@@ -720,17 +753,18 @@ const supervisor = createSupervisor({
 ### Usage
 
 ```typescript
-// Periodic reporting
+// Periodic reporting — getDiagnostics returns a Result, so slang-ts's
+// Result match (imported from slang-ts, not future's message match)
+import { match } from "slang-ts";
 setInterval(() => {
   const stats = supervisor.getDiagnostics();
-  matchAll(stats, {
+  match(stats, {
     Ok: (s) => console.log('System health:', {
       writeQueueDepth: s.writeQueueDepth,
       actorCount: s.activeActors,
       poolDistribution: s.bufferUtilization
     }),
     Err: (e) => console.log('Diagnostics unavailable:', e.error),
-    _: () => {}
   });
 }, 5000);
 
@@ -768,8 +802,10 @@ match(someResult, {
   Err: (e) => console.log("Failed:", e.error),
 });
 
-// matchAll - for tagged unions and arbitrary values
-matchAll(msg, {
+// match - for message objects (future's match dispatches on the msg tag;
+// aliased here because this section also demonstrates slang-ts's Result match)
+import { match as matchMsg } from "@nilejs/future";
+matchMsg(msg, {
   progress: (m) => console.log(`Progress: ${m.data.percent * 100}%`),
   result: (m) => {
     const data = ctx.read(m).json();
@@ -925,8 +961,7 @@ ctx.fmt.alloc.f64(length)   // Float64Array
 ### Scenario 1: Real-Time Financial Processor
 
 ```typescript
-import { createSupervisor } from "@nilejs/future";
-import { Ok, matchAll } from "slang-ts";
+import { createSupervisor, match } from "@nilejs/future";
 
 const supervisor = createSupervisor({
   resources: {
@@ -968,14 +1003,14 @@ const reconciler = supervisor.spawn(async (self, msg, ctx) => {
 });
 
 reconciler.subscribe((msg) => {
-  matchAll(msg, {
+  match(msg, {
     progress: (m) => console.log(`Progress: ${m.data.percent * 100}%`),
     reconciled: (m) => {
       const data = reconciler.read(m).binary();
       console.log("Batch reconciled.");
       reconciler.release(m.handle);
     },
-    _: () => {},
+    _: (m) => console.log("unknown message:", m.msg),
   });
 });
 ```
@@ -1021,9 +1056,9 @@ const transcoder = supervisor.spawn(async (self, msg, ctx) => {
 });
 
 transcoder.subscribe((msg) => {
-  matchAll(msg, {
+  match(msg, {
     done: (m) => console.log(`Transcoded: ${m.data.fileId}`),
-    _: () => {}
+    _: (m) => console.log("unknown message:", m.msg)
   });
 });
 ```
@@ -1061,11 +1096,11 @@ const agent = supervisor.spawn(async (self, msg, ctx) => {
   // Then compute something
   const calcResult = await ctx.resources.calculator.compute('2+2');
 
-  matchAll(calcResult, {
-    Ok: (v) => self.send("result", { search: searchResult, calc: v.value }),
-    Err: (e) => self.send("error", { reason: e.error }),
-    _: () => {}
-  });
+  // Resource results are Results — unwrap with isOk (slang-ts match on
+  // Results can't run in serialized worker callbacks; match is for messages)
+  const calc = calcResult as { isOk: boolean; value?: unknown; error?: string };
+  if (calc.isOk) self.send("result", { search: searchResult, calc: calc.value });
+  else self.send("error", { reason: calc.error });
 });
 ```
 
@@ -1094,7 +1129,7 @@ const ingest = pipeline.spawn(async (self, msg, ctx) => {
 
 // Stage 2: Transformer
 const transform = pipeline.spawn(async (self, msg, ctx) => {
-  matchAll(msg, {
+  match(msg, {
     ingested: (m) => {
       // Read the immutable data
       const data = ctx.read(m).json();
@@ -1111,20 +1146,20 @@ const transform = pipeline.spawn(async (self, msg, ctx) => {
         self.send("ready");
       });
     },
-    _: () => {}
+    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` })
   });
 });
 
 // Stage 3: Output
 const output = pipeline.spawn(async (self, msg, ctx) => {
-  matchAll(msg, {
+  match(msg, {
     transformed: async (m) => {
       const result = ctx.read(m).json();
       await ctx.resources.storage.save(msg.outputPath, result);
       ctx.release(m.handle);
       self.send("complete", { outputPath: msg.outputPath });
     },
-    _: () => {}
+    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` })
   });
 });
 ```
@@ -1192,7 +1227,7 @@ const searcher = supervisor.spawn(
 // Analyst Agent (Linked to Searcher)
 const analyst = supervisor.spawn(
   async (self, msg, ctx) => {
-    matchAll(msg, {
+    match(msg, {
       scraped: async (m) => {
         // Read the immutable scraped data
         const htmlData = ctx.read(m).string();
@@ -1201,7 +1236,7 @@ const analyst = supervisor.spawn(
 
         self.send("analysis", { result: analysis });
       },
-      _: () => {}
+      _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` })
     });
   },
   { name: 'analyst' }
@@ -1212,11 +1247,11 @@ await searcher.link(analyst);
 
 // Monitor the swarm from main thread
 supervisor.subscribe((msg) => {
-  matchAll(msg, {
+  match(msg, {
     search_done: () => console.log("Search complete"),
     analysis: (m) => console.log("Swarm result:", m.data.result),
     DOWN: (info) => console.log(`Agent ${info.data.id} died: ${info.data.reason}`),
-    _: () => {}
+    _: (m) => console.log("unknown message:", m.msg)
   });
 });
 ```
@@ -1266,14 +1301,14 @@ const agent = supervisor.spawn(async (self, msg, ctx) => {
 
 // Main thread subscriber reads the generated content
 agent.subscribe((msg) => {
-  matchAll(msg, {
+  match(msg, {
     generated: (m) => {
       const data = agent.read(m).json();
       console.log("Generation result:", data);
       agent.release(m.handle);
     },
     complete: () => console.log("Agent finished"),
-    _: () => {}
+    _: (m) => console.log("unknown message:", m.msg)
   });
 });
 
@@ -1323,7 +1358,7 @@ const notifier = supervisor.spawn(async (self, msg, ctx) => {
 });
 
 notifier.subscribe((msg) => {
-  matchAll(msg, {
+  match(msg, {
     progress: (m) => {
       // No handle - direct data access
       const { percent } = m.data;
@@ -1333,7 +1368,7 @@ notifier.subscribe((msg) => {
     done: (m) => {
       console.log("Result:", m.data.value);
     },
-    _: () => {},
+    _: (m) => console.log("unknown message:", m.msg),
   });
 });
 ```

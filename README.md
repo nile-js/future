@@ -29,7 +29,7 @@ Future is not just actors. It is a complete concurrency system:
 An actor processes data. If it hangs, you terminate it. Resources clean up. Other actors are untouched.
 
 ```typescript
-import { createSupervisor, println, matchAll } from "@nilejs/future";
+import { createSupervisor, match, println } from "@nilejs/future";
 
 const supervisor = createSupervisor({
   maxActors: 10,
@@ -42,8 +42,9 @@ const actor = supervisor.spawn(async (self, msg, ctx) => {
   self.send("started", { input: msg.input });
 
   // Heavy computation or external call that might hang
-  const result = await fragileComputation(msg.input);
-  const encoded = ctx.fmt.encode({ text: result });
+  // (all logic must be inside the callback — outer scope is not available)
+  const result = await (async () => ({ text: msg.input.toUpperCase() }))();
+  const encoded = ctx.fmt.encode({ text: result.text });
 
   // Write result to shared memory, zero-copy, single call
   const writeResult = await ctx.write({
@@ -54,25 +55,28 @@ const actor = supervisor.spawn(async (self, msg, ctx) => {
   });
 
   if (writeResult.isOk) {
-    self.send("result", { handle: writeResult.value });
+    println("written to box", writeResult.value.boxIndex);
   }
 });
 
 // Send work to the actor
 actor.receive({ input: "process me" });
 
-// Read results from the main thread
+// Read results from the main thread. `done` is auto-delivered here because
+// the write used share: "owner" — no self.send needed for the handle.
 actor.subscribe((msg) => {
-  matchAll(msg, {
-    started: (m) => println("Started:", m.data.input),
-    result: (m) => {
+  match(msg, {
+    started: (m) => println("Started:", (m.data as { input: string }).input),
+    done: (m) => {
+      if (!m.handle) return;
       const reader = actor.read(m);
       if (reader) {
         println("Result:", reader.json());
         actor.release(m.handle);
       }
     },
-    _: () => {},
+    // Every actor explicitly handles unknown mail — never drop it silently
+    _: (m) => println("unknown message:", m.msg),
   });
 });
 
@@ -110,9 +114,53 @@ Future draws from three decades of battle-tested concurrency:
 npm install @nilejs/future
 ```
 
-**Requirements:** Bun v1.0+, TypeScript v4.5+
+**Requirements:** Bun v1.4+ (tested on 1.4.2), TypeScript v4.5+
 
 Future is designed for the Bun runtime. Node.js support is planned but not yet available.
+
+## Isolation Model
+
+Actors are **logically isolated**: callbacks are serialized, all state lives in
+`msg`/`ctx`, and each actor runs in its own worker thread. Each worker receives
+Node-compatible `resourceLimits` (default old gen 128MB / young gen 8MB).
+
+> **Known limitation:** Bun 1.4.2 does **not enforce** `resourceLimits` — JSC
+> has no per-VM heap ceiling, so the values are accepted but allocation is not
+> capped (Node behavior lands in upstream PR #32896). For hard memory
+> isolation today, use `createVm`, which gives a real OS process boundary.
+
+For code you cannot trust at all, there is `createVm` — a deliberately minimal
+**OS subprocess** container. It is HEAVY: ~50-100ms spawn, its own process
+memory, serialized (non-zero-copy) IPC. Use it ONLY for untrusted/plugin code,
+multi-tenant bounding, or risky native addons. Everything else should use
+`createSupervisor`.
+
+```typescript
+import { createVm, match, println } from "@nilejs/future";
+
+const vm = createVm(async (self, msg, ctx) => {
+  ctx.match(msg as { msg: string; data?: unknown }, {
+    transform: (m) => {
+      // Inline the logic — outer scope is not available inside the VM
+      self.send("result", { data: { safe: String(m.data) } });
+    },
+    // VMs own their unknown mail too — reply, don't drop
+    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+  });
+});
+
+vm.send({ msg: "transform", data: "..." });
+vm.receive((m) => {
+  match(m, {
+    result: (r) => println("Result:", r.data),
+    _: (r) => println("unknown message:", r.msg),
+  });
+});
+await vm.close(); // kills the subprocess; OS reclaims everything
+```
+
+No actors, no spawn, no supervision inside the VM — one callback, one
+subprocess, send + receive. Limited by design so it is not overused.
 
 ## Core Concepts
 
@@ -158,6 +206,8 @@ Injected into every actor callback. Everything the actor needs:
 | `ctx.monitor(actor)` | 1 | Get a `DOWN` notification when an actor dies |
 | `ctx.spawn(callback)` | 1 | Create a child actor from inside a worker |
 | `ctx.terminate()` | 1 | Stop the actor |
+| `ctx.match(msg, handlers)` | n/a | Tag-dispatch on `msg.msg`; `_` fallback required and must handle unknown mail |
+| `match(msg, handlers)` | n/a | Same helper as import / bare global in callbacks (no outer scope there) |
 | `ctx.isCancelled` | 1 | Check if the actor has been terminated |
 | `ctx.fmt.*` | n/a | Buffer allocation and serialization utilities |
 
@@ -206,11 +256,21 @@ actor.monitor(other);                             // Uni-directional monitor
 
 ### Message Dispatch
 
+Dispatch on the message tag with `match` — it reads `msg.msg` and passes the
+full message to the matched handler (`_` fallback required). It wraps
+slang-ts's `matchAll` (which handles primitives only) for message objects.
+Inside serialized actor/vm callbacks, `match` is a bare global and `ctx.match`
+— no import needed there, since outer scope is unavailable:
+
 ```typescript
-matchAll(msg, {
-  progress: (m) => println("Progress:", m.data.percent),
-  result: (m) => handleResult(m),
-  _: () => {},
+actor.subscribe((msg) => {
+  match(msg, {
+    progress: (m) => println("Progress:", (m.data as { percent: number }).percent),
+    result: (m) => println("Result:", m.data),
+    // Explicit unknown-mail handling is mandatory — match() throws without `_`,
+    // and a silent `_` hides protocol bugs
+    _: (m) => println("unknown message:", m.msg),
+  });
 });
 ```
 
@@ -253,6 +313,27 @@ matchAll(msg, {
 - Run untrusted or unpredictable code safely
 - Plugins and extensions with limited trust
 - Any scenario where hanging code must be killed, not ignored
+
+## Benchmarks
+
+Run the benchmark suite (each benchmark measured 3 times, then averaged):
+
+```
+bun run bench
+```
+
+Individual benchmarks live in `benchmarks/` and can be run directly, e.g.
+`bun run benchmarks/tier1-throughput.ts`. The suite covers:
+
+- Raw worker IPC round-trip (baseline, no actor system)
+- Tier 1: actor sends 100 signals
+- Tier 2: shared-memory write+read at 64B / 256B / 1KB / 4KB
+- Actor spawn + first-signal latency
+- Memory pool: 6 concurrent write+read+release
+
+Close other heavy programs before running — results are machine-dependent and
+noisy on this laptop (4GB RAM). Memory figures report heap growth while
+measuring plus peak process memory.
 
 ## Deep Dives
 

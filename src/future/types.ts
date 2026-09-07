@@ -77,9 +77,34 @@ export type ActorContext = {
   readonly terminate: () => void;
   readonly isCancelled: boolean;
   readonly fmt: FormatUtils;
+  /**
+   * Tag-dispatch on message objects — `match(msg, { tag: (m) => ..., _: (m) => ... })`.
+   * Same helper as the imported/bare-global `match`; on ctx so callbacks skip the import
+   * (serialized callbacks have no outer scope, but ctx travels with them).
+   */
+  readonly match: MatchFn;
 };
 
+/**
+ * Handler map for `match` — string keys dispatch on `msg.msg`, `_` is required fallback.
+ * Handlers receive the full message, not the tag. Return types may differ per
+ * arm; `match` returns their union (same as slang-ts `matchAll`).
+ */
+export type MatchHandlers<M = unknown> = {
+  readonly [tag: string]: (msg: M) => unknown;
+  readonly _: (msg: M) => unknown;
+};
+
+/** Union of a `match` handler map's return types. */
+export type MatchReturn<M, P extends MatchHandlers<M>> = {
+  [K in keyof P]: P[K] extends (msg: M) => infer R ? R : never;
+}[keyof P];
+
+/** Signature of the `match` message-dispatch helper (imported, ctx, or worker global). */
+export type MatchFn = <M, P extends MatchHandlers<M>>(msg: M, handlers: P) => MatchReturn<M, P>;
+
 /** Actor callback — serialized to worker, no outer scope. */
+
 export type ActorCallback = (self: ActorSelf, msg: unknown, ctx: ActorContext) => void | Promise<void>;
 
 /** ActorRef — main-thread handle to a running actor. read/release are synchronous. */
@@ -134,6 +159,19 @@ export type ResourcesConfig = { readonly [resourceName: string]: ResourceConfig 
 export type MemoryConfig = { readonly poolSize: number; readonly boxSize: string | number };
 /** Timeout config — lease prevents indefinite resource holding. */
 export type TimeoutConfig = { readonly defaultLeaseMs: number; readonly actorTimeouts?: Record<string, number> };
+/**
+ * Per-worker heap caps (Node-compatible surface).
+ *
+ * ⚠️ NOT ENFORCED on Bun 1.3.9: JSC has no per-VM heap ceiling, so Bun accepts
+ * these values but does not limit allocation. Kept for API parity with Node's
+ * worker_threads and for forward-compatibility if Bun gains enforcement
+ * (upstream PR #32896). Do not rely on this for isolation today.
+ */
+export type ResourceLimitsConfig = {
+  readonly maxOldGenerationSizeMb?: number;
+  readonly maxYoungGenerationSizeMb?: number;
+  readonly codeRangeSizeMb?: number;
+};
 /** Diagnostics config — zero-cost when disabled. sampleRate controls overhead. */
 export type DiagnosticsConfig = {
   readonly enabled: boolean; readonly sampleRate?: number;
@@ -152,6 +190,8 @@ export type SupervisorConfig = {
   readonly resources?: ResourcesConfig; readonly timeouts?: TimeoutConfig;
   readonly strategy?: SupervisionStrategy; readonly retry?: RetryConfig;
   readonly diagnostics?: DiagnosticsConfig;
+  /** Per-worker resourceLimits (Node parity). NOT enforced on Bun 1.3.9 — see ResourceLimitsConfig. */
+  readonly resourceLimits?: ResourceLimitsConfig;
 };
 
 /** Supervisor — owns all actor refs, manages lifecycle, aggregates diagnostics. */
@@ -213,6 +253,8 @@ export type MonitorMessage = { readonly type: "MONITOR"; readonly actorId: Actor
 export type SpawnChildMessage = { readonly type: "SPAWN_CHILD"; readonly requestId: string; readonly callback: string; readonly config?: ActorConfig };
 /** Worker requests termination of a child actor. */
 export type TerminateChildMessage = { readonly type: "TERMINATE_CHILD"; readonly childId: ActorId };
+/** Worker delivers a message to a child actor's inbox (from parent worker via child.receive). */
+export type ChildMessage = { readonly type: "CHILD_MESSAGE"; readonly childId: ActorId; readonly data: unknown };
 /** Worker reports an error to the supervisor. */
 export type WorkerErrorMessage = { readonly type: "ERROR"; readonly error: string };
 /** Worker signals resource release (cleanup hook). */
@@ -239,10 +281,11 @@ export type ChildSpawnErrorMessage = { readonly type: "CHILD_SPAWN_ERROR"; reado
 export type WorkerToMainMessage =
   | WorkerSendMessage | WriteRequestMessage | CommitMessage | ReleaseMessage
   | ResourceRequestMessage | LinkMessage | MonitorMessage | SpawnChildMessage
-  | TerminateChildMessage | WorkerErrorMessage | ResourceReleaseMessage | HeartbeatMessage;
+  | TerminateChildMessage | ChildMessage | WorkerErrorMessage | ResourceReleaseMessage | HeartbeatMessage;
 /** All messages sent from main thread to worker. */
 export type MainToWorkerMessage =
   | WorkerInitPayload | WorkerSpawnPayload | { readonly type: "TERMINATE" }
+  | { readonly type: "MSG"; readonly data: unknown }
   | WriteGrantedMessage | InboxMessage | ResourceResponseMessage | ResourceErrorMessage
   | ChildSpawnedMessage | ChildSpawnErrorMessage | HeartbeatMessage;
 
@@ -300,3 +343,76 @@ export type DiagnosticsCollector = {
     readonly poolSize: number; readonly boxesInUse: number; readonly actors: readonly ActorDiagnostics[];
   }) => SupervisorDiagnostics;
 };
+
+// ============================================================================
+// Vm — isolated subprocess for untrusted code (deliberately minimal)
+// ============================================================================
+
+/** Unique VM identifier. */
+export type VmId = string;
+
+/**
+ * VmSelf — the callback's handle to talk back to the main process.
+ * Mirrors ActorSelf ergonomics: `send("key", data)` → main receives { msg, data, from }.
+ */
+export type VmSelf = {
+  readonly id: VmId;
+  readonly send: (msg: string, data?: unknown) => void;
+};
+
+/**
+ * VmContext — minimal on purpose. No actors, no Tier 2, no resources.
+ * Just cancellation and self-termination. Keeps the VM limited by design
+ * so it is used only for what it is for: untrusted code.
+ */
+export type VmContext = {
+  readonly isCancelled: boolean;
+  readonly terminate: () => void;
+  /**
+   * Tag-dispatch on message objects — `match(msg, { tag: (m) => ..., _: (m) => ... })`.
+   * Same helper as the bare-global `match`; on ctx so vm callbacks skip the import.
+   */
+  readonly match: MatchFn;
+};
+
+/**
+ * VmCallback — runs inside the subprocess. Signature mirrors supervisor.spawn's
+ * callback (self, msg, ctx) for ergonomic familiarity. `msg` is whatever was
+ * sent via vm.send(); pattern-match it with match like the runtime.
+ */
+export type VmCallback = (self: VmSelf, msg: unknown, ctx: VmContext) => void | Promise<void>;
+
+/** Message delivered to vm.receive() subscribers — shape mirrors Message. */
+export type VmMessage = {
+  readonly msg: string;
+  readonly data?: unknown;
+  readonly from: VmId;
+};
+
+/**
+ * Vm — handle to an isolated OS subprocess running untrusted code.
+ * ⚠️ HEAVY: spawns a real subprocess (~50-100ms), own memory, data serialized
+ * over IPC (no zero-copy). Prefer createSupervisor for normal workloads.
+ */
+export type Vm = {
+  readonly id: VmId;
+  /** Send a message into the VM — delivered to the callback as `msg`. */
+  readonly send: (msg: unknown) => void;
+  /** Subscribe to messages the callback sends via self.send(). Returns unsubscribe. */
+  readonly receive: (fn: (msg: VmMessage) => void) => () => void;
+  /** Kill the subprocess. OS reclaims all its memory. */
+  readonly close: () => Promise<void>;
+};
+
+// IPC protocol between main process and VM subprocess
+/** Main → VM subprocess messages */
+export type MainToVmMessage =
+  | { readonly type: "INIT"; readonly vmId: VmId; readonly callback: string }
+  | { readonly type: "MSG"; readonly msg: unknown }
+  | { readonly type: "CLOSE" };
+/** VM subprocess → main messages */
+export type VmToMainMessage =
+  | { readonly type: "SEND"; readonly msg: string; readonly data?: unknown }
+  | { readonly type: "READY" }
+  | { readonly type: "ERROR"; readonly error: string }
+  | { readonly type: "CLOSED" };

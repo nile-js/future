@@ -100,34 +100,40 @@ All transitions are deterministic and managed by the supervisor in response to w
 future re-exports [slang-ts](https://github.com/Hussseinkizz/slang), an external TypeScript library that provides functional patterns:
 
 - `Result` and `Option` types for explicit error handling
-- `match()` for pattern matching on `Result` types (replaces if/switch)
-- `matchAll()` for message dispatch on `msg.msg` field
+- `match()` from slang-ts for pattern matching on `Result`/`Option` (dispatches on `.type`)
+- `match()` from future for dispatch on message objects (dispatches on `.msg` tag, wraps slang's `matchAll`)
+- `matchAll()` for dispatch on primitive keys (strings/numbers/atoms)
 - `safeTry()` for error propagation without try/catch
 - `println()` for structured logging
 - `pipe()` for function composition
 
-All `ctx.write()` calls return `Result<Lock, string>`, which is handled with `match()`:
+> **Two `match` functions:** our root barrel exports future's message-tag `match`
+> (explicit export wins over the star-re-export). slang-ts's Result/Option
+> `match` stays importable directly from `"slang-ts"`.
+
+All `ctx.write()` calls return `Result<Lock, string>`. Inside a worker, helper
+functions are not in scope (callbacks are serialized), so handle the result
+with plain checks:
 
 ```typescript
-import { match } from "slang-ts";
-
 const writeResult = await ctx.write({ msg: "r", type: "json", data });
-match(writeResult, {
-  Ok: (lock) => { /* use lock */ },
-  Err: (e) => println("Pool exhausted:", e),
-});
+if (writeResult.isOk) {
+  const lock = writeResult.value; /* use lock */
+} else {
+  println("Pool exhausted:", writeResult.error);
+}
 ```
 
-Message dispatch uses `matchAll()` which dispatches on the `msg.msg` field:
+Message dispatch: `Message` objects carry a `msg` tag field. Use future's
+`match` — inside serialized worker callbacks it is a bare global and
+`ctx.match` (no import possible there); on the main thread import it:
 
 ```typescript
-import { matchAll } from "slang-ts";
-
 actor.subscribe((msg) => {
-  matchAll(msg, {
+  match(msg, {
     progress: (m) => println("Progress:", m.data.percent),
     done: (m) => { /* handle done */ },
-    _: () => {},
+    _: (m) => println("unknown message:", m.msg),
   });
 });
 ```

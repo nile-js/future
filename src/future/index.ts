@@ -21,7 +21,11 @@ export type {
   Lock,
   MemoryConfig,
   Message,
+  MatchFn,
+  MatchHandlers,
+  MatchReturn,
   ResourceConfig,
+  ResourceLimitsConfig,
   ResourceMethodConfig,
   ResourcesConfig,
   RetryConfig,
@@ -31,7 +35,15 @@ export type {
   SupervisorDiagnostics,
   SupervisionStrategy,
   TimeoutConfig,
+  Vm,
+  VmCallback,
+  VmContext,
+  VmId,
+  VmMessage,
+  VmSelf,
 } from "./types";
 
 // Public API
 export { createSupervisor } from "./supervisor";
+export { createVm } from "./vm";
+export { match } from "./match-msg";

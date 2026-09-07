@@ -16,6 +16,7 @@
     "test": "bun test",
     "test:watch": "bun test --watch",
     "test:vitest": "vitest run",
+    "bench": "bun run benchmarks/run.ts",
     "typecheck": "tsc --noEmit",
     "build": "bun run test && bun run typecheck && bun run bun-build.ts && tsc -p tsconfig.build.json"
   },
@@ -52,7 +53,7 @@
     "typescript": "^5"
   },
   "dependencies": {
-    "slang-ts": "^0.0.7",
+    "slang-ts": "^0.0.8",
     "zod": "^3.23.0"
   }
 }

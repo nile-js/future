@@ -103,9 +103,9 @@ Subscribers receive a `DOWN` message:
 
 ```typescript
 actor.subscribe((msg) => {
-  matchAll(msg, {
-    DOWN: (m) => console.log(`Actor ${m.data.id} died: ${m.data.reason}`),
-    _: () => {},
+  match(msg, {
+    DOWN: (m) => console.log(`Actor ${(m.data as { id: string; reason: string }).id} died`),
+    _: (m) => console.log("unknown message:", m.msg),
   });
 });
 ```
@@ -116,16 +116,13 @@ Inside an actor callback, `ctx.spawn()` creates a child actor in a new worker th
 
 ```typescript
 const child = await ctx.spawn(async (selfChild, msgChild, ctxChild) => {
-  matchAll(msgChild, {
-    task: (m) => {
-      const result = (m.data as number) * 2;
-      selfChild.send("done", { value: result });
-    },
-    _: () => {},
+  ctxChild.match(msgChild as { msg: string; data?: number }, {
+    task: (m) => selfChild.send("done", { value: (m.data as number) * 2 }),
+    _: (m) => selfChild.send("error", { reason: `unknown message: ${m.msg}` }),
   });
 });
 
-child.receive({ value: 42 });  // Send initial message
+child.receive({ msg: "task", data: 21 });  // Send message to child
 ```
 
 The child `ActorRef` from `ctx.spawn()` has a limited API in the worker context: `receive()`, `terminate()`, `link()`, and `monitor()` work. `subscribe()`, `read()`, and `release()` throw `Not available in worker context`.

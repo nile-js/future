@@ -17,6 +17,8 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/restart.ts` | Backoff calculation + retry orchestration |
 | `src/future/group-manager.ts` | Group state tracking + auto-restart |
 | `src/future/diagnostics.ts` | Configurable metrics collector with sampling |
+| `src/future/vm.ts` | createVm factory — isolated OS subprocess for untrusted code |
+| `src/future/vm-bootstrap.ts` | VM subprocess entry point (process.on("message")/process.send IPC) |
 | `src/future/index.ts` | Barrel export for future domain |
 | `src/index.ts` | Re-exports slang-ts |
 | `index.ts` | Root entry — exports future + slang-ts |
@@ -57,7 +59,7 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 type FmtType = "json" | "string" | "binary" | "cbor";
 
 type Message = {
-  msg: string;           // Matching key for matchAll dispatch
+  msg: string;           // Tag for match() dispatch
   type?: FmtType;        // Required for Tier 2. Absent for Tier 1 (json assumed)
   data?: unknown;        // Tier 1: deserialized JSON. Tier 2: absent (use handle + ctx.read)
   handle?: Lock;         // Tier 2 SAB reference. Absent for Tier 1
@@ -172,21 +174,22 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **`ctx.read(m)`**: Returns chainable decoder `{ json(), string(), binary(), cbor(), raw() }` or `null`. Zero-copy from SAB. No async.
 - **`ctx.release(handle)`**: Decrements ref count. If 0 → FREE.
 - **`from` is always auto-injected** by supervisor. Sender never sets it.
-- **`matchAll(msg, { key: (m) => ... })`**: Works on message objects — dispatches on `msg.msg` field, passes full message to handler.
+- **`match(msg, handlers)`** (ours, `src/future/match-msg.ts`): reads `msg.msg` tag, delegates primitive-key dispatch to slang's `matchAll`, passes FULL message to handler. Required `_` fallback (throws `Non-exhaustive match` without it) must EXPLICITLY handle unknown mail — never silent. Available 3 ways: `import { match }`, `ctx.match`, bare `match` global inside serialized worker/vm callbacks (injected via `Object.assign(globalThis, { match })` in bootstraps; `globalThis` literal is banned by callback validator). Root `match` is ours (explicit barrel export beats star-conflict); slang's Result/Option `match` still importable from `"slang-ts"` directly.
+- **`matchAll(msg, ...)`**: primitives only (strings/numbers/booleans/symbols/atoms) — dispatches on `valueOf()`. Message objects THROW ("Unsupported match all value type"). Never use on messages; use `match`.
 
 ## Testing
 - **Use `bun test`**. Bun has native TypeScript support in worker threads.
 - Tests in `tests/future/*.spec.ts` for future features.
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **739 tests pass, 0 fail.**
+- **417 tests pass, 0 fail** (18 future incl. 6 match-msg + 16 docs-verify + vm suite + slang-ts).
 
 ## Runtime Requirement
-- **Bun v1.0+ only**. Node.js is not supported.
+- **Bun v1.4+ only** (tested on 1.4.2). Node.js is not supported.
 - Worker threads rely on Bun's native `.ts` resolution.
 - If Node.js support is needed, it requires a pre-compiled worker bootstrap or `tsx` loader — not currently implemented.
 
 ## Documentation Status
-- `README.md` — Simplified overview (273 lines). Motivational briefing, featured example, quick features, Erlang inspiration. Deep dives linked.
+- `README.md` — Simplified overview. Motivational briefing, featured example, quick features, Erlang inspiration, Benchmarks, Message Dispatch. Deep dives linked.
 - `docs/architecture.md` — Worker model, memory pool, state machine, performance, slang-ts
 - `docs/shared-memory.md` — Tier 2, write/read/release, authorization, lease, buffer, lock
 - `docs/supervision.md` — Strategies, groups, linking, monitoring, child actors, termination, backoff
@@ -204,8 +207,25 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - CBOR codec not implemented — throws on use. Can be configured via `codecs` in supervisor config.
 - `ctx.fmt.alloc()` creates heap buffers (not SAB-backed). Data is copied into SAB on `ctx.write()`. JSDoc corrected.
 - Resource proxy sends `args[0]` (first argument) to `resourceManager.execute`, not the rest array. Fixed from original `args` spread.
+- **createVm is heavy**: real subprocess, JSON-serialized IPC, no Tier 2 across boundary. Deliberately limited (no actors/supervision) to prevent overuse. Prefer createSupervisor for normal workloads.
+- **Worker resourceLimits** (Node parity): ⚠️ **NOT enforced on Bun 1.4.2** — JSC has no per-VM heap ceiling, values accepted but no capping. Upstream tracking PR #32896. For hard memory isolation use createVm (OS process boundary).
+- **Bun IPC for VMs**: parent `Bun.spawn({ cmd, ipc: (msg) => ..., serialization: "json" })` + `child.send()`. Child side: `process.on("message")` / `process.send()` (Node fork-style). NOT `process.parentPort`.
 
 ## Recent Changes
+- Added `match(msg, handlers)` message-dispatch helper (`src/future/match-msg.ts`): wraps slang's `matchAll`, full message to handlers, `_` required + must explicitly handle unknown mail (workers reply `self.send("error", ...)`, main thread logs). Exposed as import, `ctx.match` (ActorContext + VmContext), and bare global in worker/vm callbacks. Root barrel `match` is ours; slang's Result `match` still from `"slang-ts"` directly (`tests/match.spec.ts` re-pointed).
+- slang-ts 0.0.7 → 0.0.8: `matchAll` still primitives-only (verified dist source + official docs — objects/ arrays/functions throw); `println` now single `console.log` of space-joined args + `\n` (3 tests updated); `setEnvironment` added.
+- Bun 1.3.9 → 1.4.2: resourceLimits still unenforced (test passes); no worker behavior changes observed.
+- Docs reverted from if/else to `match()` (README, architecture, supervision, spec); spec Result-dispatch snippets use slang's `match` (main thread) or isOk unwrap (workers).
+- Docs-verification pass: every README/docs snippet now tested against real implementation (`tests/docs-verify.spec.ts`, 15 tests). Fixed docs: README (Isolation Model honesty, Benchmarks section, featured example inline+if/switch, createVm example inline, Message Dispatch section), architecture.md (removed matchAll-on-objects claims), supervision.md (child example if/switch), shared-memory.md (removed false `codecs` claim), spec.md (implementation-drift note on matchAll + 3 snippets). context.md matchAll claim corrected (primitives only).
+- Fixed child receive bug: `createChildActorRef.receive` was throwCtx; now real — CHILD_MESSAGE worker→main + MSG main→worker + pre-INIT queue in worker-bootstrap (init race). Supervision doc matches reality.
+- Fixed worker boxSize NaN bug: worker did `Number("1mb")` = NaN → SAB offsets NaN → empty writes → `JSON Parse error: Unexpected EOF`. Supervisor INIT now sends resolved numeric `memoryPool.boxSize`.
+- Fixed root `index.ts` missing `createVm` export (named list → `export * from "./src/future"`).
+- Benchmark suite added (`bun run bench`): tier1 100 signals ~1.76ms, tier2 ~310-360µs flat, spawn+first signal ~48ms, pool ~5.25ms, raw worker ~60µs (3× averaged, noisy 4GB box).
+- vm.spec.ts close test de-flaked: fixed 100ms wait → promise with 5s bound (was flaky under load).
+- Added createVm crash detection: onExit handler marks vm closed when subprocess dies unexpectedly (native crash, unhandled rejection); previously send()/close() threw ERR_IPC_CHANNEL_CLOSED after death
+- Added createVm tests: hung subprocess cannot block main/other vms, crash detection, ctx.terminate clean close, callback runtime error path
+- Added createVm: isolated OS subprocess for untrusted code (send/receive/close, no actors/supervision, JSON IPC via Bun.spawn)
+- Added worker resourceLimits plumbing (Node parity; unenforced on Bun 1.3.9 — see Known Limitations)
 - Fixed owner-share refCount leak: `readers.delete(actorId)` in handleCommit excludes writer from readers set
 - Fixed resource proxy args bug: `args` → `args[0]` in worker-bootstrap.ts RESOURCE_REQUEST
 - Fixed misleading fmt.alloc JSDoc: "SAB-backed" → "heap buffers (copied into SAB on write)"

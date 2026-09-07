@@ -143,7 +143,7 @@ const str = ctx.fmt.string.encode("hello");
 const text = ctx.fmt.string.decode(str);
 ```
 
-Note: `ctx.fmt.alloc()` creates heap buffers, not SAB-backed buffers. Data is copied into the SAB on `ctx.write()`. CBOR codec is not implemented by default and will throw on use; it can be configured via the `codecs` option in the supervisor config.
+Note: `ctx.fmt.alloc()` creates heap buffers, not SAB-backed buffers. Data is copied into the SAB on `ctx.write()`. The CBOR codec is not implemented by default — `ctx.fmt.cbor.*` and `reader.cbor()` throw on use. The main-thread reader throws `CBOR not implemented`; inside a worker it throws `CBOR codec not configured`.
 
 ## Lock and Epoch
 

@@ -8,6 +8,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { Ok, Err, safeTry } from "slang-ts";
 import type { Result } from "slang-ts";
+import { match } from "./match-msg";
 import type {
   ActorSelf, ActorContext, ActorCallback, ActorRef, FormatUtils,
   Lock, Message, WorkerInitPayload, WorkerSpawnPayload, SupervisorConfig,
@@ -15,6 +16,10 @@ import type {
 } from "./types";
 
 if (!parentPort) throw new Error("worker-bootstrap must run inside a worker thread");
+
+// Serialized actor callbacks have no outer scope, so message-dispatch helpers
+// must be globals: bare `match` passes callback validation, `globalThis` does not.
+Object.assign(globalThis, { match });
 
 // --- Internal types ---
 
@@ -34,7 +39,7 @@ type PendingEntry = {
 // --- Mutable state ---
 
 let actorId: string;
-let callback: ActorCallback;
+let callback: ActorCallback | undefined;
 let config: Pick<SupervisorConfig, "memory" | "timeouts">;
 let isCancelled = false;
 let sab: SharedArrayBuffer;
@@ -210,6 +215,7 @@ function createActorContext(): ActorContext {
       }),
 
     fmt,
+    match,
   };
 }
 
@@ -219,7 +225,7 @@ function createChildActorRef(childId: string): ActorRef {
   const throwCtx = () => { throw new Error("Not available in worker context"); };
   return {
     id: childId,
-    receive: throwCtx,
+    receive: (msg) => postToMain({ type: "CHILD_MESSAGE", childId, data: msg }),
     subscribe: throwCtx,
     terminate: () => postToMain({ type: "TERMINATE_CHILD", childId }),
     read: throwCtx,
@@ -261,12 +267,18 @@ function handleInit(msg: WorkerInitPayload): void {
     return;
   }
   callback = fn as ActorCallback;
+
+  // Flush messages queued before INIT completed (child.receive race)
+  for (const data of preInitQueue) deliverToCallback(data);
+  preInitQueue = [];
 }
 
 async function handleSpawn(msg: WorkerSpawnPayload): Promise<void> {
+  if (!callback) return;
+  const fn = callback;
   const self = createActorSelf();
   const ctx = createActorContext();
-  const result = await safeTry(() => callback(self, msg.data, ctx));
+  const result = await safeTry(() => fn(self, msg.data, ctx));
   if (result.isErr) postToMain({ type: "ERROR", error: result.error });
 }
 
@@ -281,10 +293,31 @@ function handleWriteGranted(msg: WriteGrantedMessage): void {
 }
 
 function handleInbox(msg: InboxMessage): void {
+  if (!callback) return;
+  const fn = callback;
   const self = createActorSelf();
   const ctx = createActorContext();
   const message: Message = { msg: msg.msg, type: msg.fmt, handle: msg.handle, from: msg.from };
-  safeTry(() => callback(self, message, ctx)).then((result) => {
+  safeTry(() => fn(self, message, ctx)).then((result) => {
+    if (result.isErr) postToMain({ type: "ERROR", error: result.error });
+  });
+}
+
+/** Messages received before INIT completed — buffered, flushed after callback set. */
+let preInitQueue: unknown[] = [];
+
+/** Deliver a generic message to the callback. Queued until INIT completes. */
+function handleIncomingMsg(data: unknown): void {
+  if (callback) deliverToCallback(data);
+  else preInitQueue.push(data);
+}
+
+function deliverToCallback(data: unknown): void {
+  if (!callback) return;
+  const fn = callback;
+  const self = createActorSelf();
+  const ctx = createActorContext();
+  safeTry(() => fn(self, data, ctx)).then((result) => {
     if (result.isErr) postToMain({ type: "ERROR", error: result.error });
   });
 }
@@ -339,6 +372,7 @@ const incomingHandlers: Record<string, (msg: IncomingMessage) => void | Promise<
   },
   CHILD_SPAWNED: (msg) => handleChildSpawned(msg as ChildSpawnedMessage),
   CHILD_SPAWN_ERROR: (msg) => handleChildSpawnError(msg as ChildSpawnErrorMessage),
+  MSG: (msg) => handleIncomingMsg((msg as { readonly data: unknown }).data),
 };
 
 function handleMessage(raw: unknown): void {

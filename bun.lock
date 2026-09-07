@@ -5,7 +5,7 @@
     "": {
       "name": "slang-ts",
       "dependencies": {
-        "slang-ts": "^0.0.7",
+        "slang-ts": "^0.0.8",
         "zod": "^3.23.0",
       },
       "devDependencies": {
@@ -165,7 +165,7 @@
 
     "sirv": ["sirv@3.0.2", "", { "dependencies": { "@polka/url": "^1.0.0-next.24", "mrmime": "^2.0.0", "totalist": "^3.0.0" } }, "sha512-2wcC/oGxHis/BoHkkPwldgiPSYcpZK3JU28WoMVv55yHJgcZ8rlXvuG9iZggz+sU1d4bRgIGASwyWqjxu3FM0g=="],
 
-    "slang-ts": ["slang-ts@0.0.7", "", { "peerDependencies": { "typescript": "^5" } }, "sha512-9UgpSnLbZKlFFwgX2EG8Xc0NyzcvRVySutXYKSLvHHUKOQnCYFxQshBuz/IyzoCxlDst1JCFDoCTUMFBXT0cuQ=="],
+    "slang-ts": ["slang-ts@0.0.8", "", { "peerDependencies": { "typescript": "^5.9.3" } }, "sha512-6mWEZ5efm67A2ZZuoQofujKPdHRDVewjUisfVWsEm6shOPJtTIlrebX8WgFee9+F9GsMLjyAWcCTtgCV0RHTNg=="],
 
     "source-map-js": ["source-map-js@1.2.1", "", {}, "sha512-UXWMKhLOwVKb728IUtQPXxfYU+usdybtUrK/8uGE8CQMvrhOpwvzDBwj0QhSL7MQc7vIsISBG8VQ8+IDQxpfQA=="],
 

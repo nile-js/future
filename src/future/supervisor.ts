@@ -78,6 +78,9 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
   const defaultLeaseMs = config.timeouts?.defaultLeaseMs ?? 5000;
   const actorTimeouts = config.timeouts?.actorTimeouts ?? {};
 
+  /** Sentinel ID for the main-thread reader (always authorized, excluded from refCount) */
+  const MAIN_THREAD = "__main_thread__";
+
   const workerPath = new URL("./worker-bootstrap.ts", import.meta.url).pathname;
 
   // ============================================================================
@@ -197,8 +200,8 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     const readers = new Set<ActorId>();
 
     if (share === "owner") {
-      // Only the writer can read (main-thread subscribers handled separately)
-      readers.add(writerId);
+      // Main-thread subscribers always receive Tier 2 data (ADR 007, ADR 008)
+      readers.add(MAIN_THREAD);
     } else if (share === "group") {
       // All actors in the same supervision group
       const group = groupManager.getGroupForActor(writerId);
@@ -324,6 +327,12 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     // Compute authorized readers (exclude writer — they already have the data)
     const readers = computeReaders(actorId, entry.share);
     readers.delete(actorId); // Writer doesn't need INBOX, never releases
+
+    // Main-thread readers are tracked in readers set but not counted in refCount
+    // (main thread always has access; refCount tracks worker readers only)
+    const mainThreadReader = readers.has(MAIN_THREAD);
+    readers.delete(MAIN_THREAD);
+
     entry.readers = readers;
     entry.refCount = readers.size;
 
@@ -360,6 +369,20 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
         } as MainToWorkerMessage);
       }
 
+      diagCollector.recordAuthorizationEvent(true);
+    }
+
+    // Deliver to main-thread subscribers directly (no worker channel needed)
+    if (mainThreadReader && state.subscribers.size > 0) {
+      const message: Message = {
+        msg: entry.msg,
+        type: entry.type,
+        handle: { boxIndex: lock.boxIndex, epoch: lock.epoch },
+        from: actorId,
+      };
+      for (const fn of state.subscribers) {
+        fn(message);
+      }
       diagCollector.recordAuthorizationEvent(true);
     }
 
@@ -454,6 +477,13 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       }
     },
     TERMINATE_CHILD: (_actorId, msg) => terminateActor((msg as any).childId),
+    CHILD_MESSAGE: (_actorId, msg) => {
+      const { childId, data } = msg as { childId: ActorId; data: unknown };
+      const childChannel = getChannelForActor(childId);
+      if (childChannel) {
+        childChannel.send({ type: "MSG", data } as MainToWorkerMessage);
+      }
+    },
   };
 
   function handleWorkerMessage(
@@ -477,6 +507,13 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     const actorId = generateId("actor");
     const worker = new Worker(workerPath, {
       workerData: { sab: memoryPool.sab },
+      resourceLimits: {
+        maxOldGenerationSizeMb: config.resourceLimits?.maxOldGenerationSizeMb ?? 128,
+        maxYoungGenerationSizeMb: config.resourceLimits?.maxYoungGenerationSizeMb ?? 8,
+        ...(config.resourceLimits?.codeRangeSizeMb !== undefined
+          ? { codeRangeSizeMb: config.resourceLimits.codeRangeSizeMb }
+          : {}),
+      },
     });
     const channel = createMessageChannel(worker);
     actorChannels.set(actorId, channel);
@@ -486,7 +523,9 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       type: "INIT",
       callback: callback.toString(),
       config: {
-        memory: config.memory,
+        // Resolve boxSize to bytes — workers must not re-parse the raw config
+        // (Number("1mb") === NaN silently breaks box offsets)
+        memory: { poolSize: config.memory.poolSize, boxSize: memoryPool.boxSize },
         timeouts: config.timeouts ?? { defaultLeaseMs: 5000 },
       },
       actorId,

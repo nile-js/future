@@ -6,8 +6,12 @@
  */
 
 // Future actor system
-export { createSupervisor } from "./src/future";
-export type * from "./src/future";
+export * from "./src/future";
 
 // Slang functional utilities
 export * from "./src";
+
+// Our `match` (message-tag dispatch on `.msg`) wins over slang-ts `match`
+// (Result/Option dispatch on `.type`) — explicit export beats star-conflict.
+// slang's match stays importable directly from "slang-ts".
+export { match } from "./src/future/match-msg";
