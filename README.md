@@ -201,8 +201,28 @@ const actor = supervisor.spawn(async (self, msg, ctx) => {
 | `remote` | Another Future runtime | — | Throws `not implemented` until Phase 4 |
 
 ```typescript
-const local = sup.spawn((self, msg) => { /* closures work */ });
-const isolated = sup.spawn(untrusted, { mode: "worker" });
+import { createSupervisor, match } from "@nilejs/future";
+
+const supervisor = createSupervisor({
+  maxActors: 10,
+  memory: { poolSize: 5, boxSize: "1mb" },
+  timeouts: { defaultLeaseMs: 5000 },
+});
+
+// Local actors (the default) keep lexical scope — objects, `let`, and
+// functions all resolve; nothing is serialized.
+const config = { prefix: "hello", suffix: "!" };
+const greeter = supervisor.spawn((self, msg) => {
+  match(msg as { msg: string; data?: string }, {
+    greet: (m) => self.send("greeted", { text: `${config.prefix} ${m.data}${config.suffix}` }),
+    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+  });
+});
+
+greeter.receive({ msg: "greet", data: "world" }); // greeted: "hello world!"
+
+// Opt into isolation for code you don't trust
+const isolated = supervisor.spawn(untrusted, { mode: "worker" });
 ```
 
 Worker/remote callbacks are serialized (`fn.toString()` → reconstructed): `let`, objects, functions, and imports are unavailable — with one quirk, Bun inlines `const` primitives into the serialized source, so never rely on captured values. Children inherit the spawner's mode. `match`/`ctx.match` work identically in every mode.
@@ -222,6 +242,8 @@ Injected into every actor callback. Everything the actor needs:
 | `ctx.link(actor)` | 1 | Bi-directional failure propagation |
 | `ctx.monitor(actor)` | 1 | Get a `DOWN` notification when an actor dies |
 | `ctx.spawn(callback)` | 1 | Create a child actor from inside a worker |
+| `ctx.task(name, executor, opts?)` | n/a | Start/replace a named owned SuperPromise; settle auto-sends `task-settled` |
+| `ctx.abortTask(name)` | n/a | Abort a named owned task; returns whether one was running |
 | `ctx.terminate()` | 1 | Stop the actor |
 | `ctx.match(msg, handlers)` | n/a | Tag-dispatch on `msg.msg`; `_` fallback required and must handle unknown mail |
 | `match(msg, handlers)` | n/a | Same helper as import / bare global in callbacks (no outer scope there) |
@@ -290,6 +312,31 @@ actor.subscribe((msg) => {
   });
 });
 ```
+
+### Tasks
+
+Actors coordinate owned computations via slang-ts `SuperPromise` — no separate task abstraction. `ctx.task` registers under a name, starts the lazy executor, and returns it for direct await; settling auto-sends a plain `task-settled` envelope to self:
+
+```typescript
+const agent = supervisor.spawn(async (self, msg, ctx) => {
+  match(msg, {
+    research: (m) => {
+      ctx.task("deep-dive",
+        async (signal) => fetchPaper(m.data.url, { signal }),
+        { timeout: 30_000, retry: 2 });
+    },
+    cancel: (m) => ctx.abortTask(m.data.name),
+    "task-settled": (m) => {
+      const s = m.data as { name: string; ok: boolean; value?: unknown; error?: string };
+      if (s.ok) self.send("summarize", { result: s.value });
+      else println("task failed:", s.name, s.error);
+    },
+    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+  });
+});
+```
+
+Rules: duplicate names replace (previous task aborted); `ctx.abortTask(name)` returns whether a running task was aborted; task failure arrives as a message and never kills the actor; `terminate` aborts owned tasks (worker tasks die with the worker); slang options (`timeout`, `retry`, `delay`) pass straight through — aborts are cooperative, the executor must observe its signal.
 
 ## Constraints
 

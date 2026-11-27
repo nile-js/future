@@ -6,9 +6,11 @@
  */
 
 import { parentPort, workerData } from "node:worker_threads";
-import { Ok, Err, safeTry } from "slang-ts";
+import { Ok, Err, safeTry, superPromise } from "slang-ts";
 import type { Result } from "slang-ts";
+import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
 import { match } from "./match-msg";
+import { watchTaskSettlement } from "./task-notify";
 import { createFormatUtils } from "./fmt-utils";
 import type {
   ActorSelf, ActorContext, ActorCallback, ActorRef, FormatUtils,
@@ -48,6 +50,23 @@ let sab: SharedArrayBuffer;
 const pendingResourceRequests = new Map<string, PendingEntry>();
 let pendingWrite: { resolve: (lock: Lock) => void; reject: (error: string) => void } | null = null;
 const pendingChildSpawns = new Map<string, PendingEntry>();
+/** Actor-owned SuperPromises by task name — aborted on TERMINATE. */
+const ownedTasks = new Map<string, SuperPromise<unknown>>();
+
+/**
+ * Settle-notification for owned tasks (shared helper, same as local ctx).
+ * Uncloneable values yield an error envelope, never an unhandled rejection.
+ */
+const taskWatcher = watchTaskSettlement({
+  send: (envelope) => postToMain({ type: "SEND", msg: "task-settled", data: envelope }),
+  onUndeliverable: (name) => {
+    postToMain({
+      type: "SEND", msg: "task-settled",
+      data: { name, ok: false, error: "task result not cloneable" },
+    });
+  },
+  onSettled: (name) => ownedTasks.delete(name),
+});
 
 // --- Port helper ---
 
@@ -168,6 +187,24 @@ function createActorContext(): ActorContext {
 
     fmt,
     match,
+    // Owned tasks live in-worker and die with it. Settle notifies via SEND —
+    // a plain envelope: Result instances would not survive postMessage cloning.
+    // Uncloneable values yield an error envelope, never an unhandled rejection.
+    task: <T>(name: string, executor: Executor<T>, options?: SuperPromiseOptions): SuperPromise<T> => {
+      const prev = ownedTasks.get(name);
+      if (prev) { prev.abort(); ownedTasks.delete(name); }
+      const sp = superPromise(executor, options);
+      ownedTasks.set(name, sp as SuperPromise<unknown>);
+      taskWatcher.watch(name, sp);
+      return sp;
+    },
+    abortTask: (name: string): boolean => {
+      const sp = ownedTasks.get(name);
+      if (!sp) return false;
+      sp.abort();
+      ownedTasks.delete(name);
+      return true;
+    },
   };
 }
 
@@ -237,6 +274,8 @@ async function handleSpawn(msg: WorkerSpawnPayload): Promise<void> {
 function handleTerminate(): void {
   isCancelled = true;
   rejectAllPending("Actor terminated by main thread");
+  for (const [, sp] of ownedTasks) sp.abort();
+  ownedTasks.clear();
   process.exit(0);
 }
 
@@ -244,15 +283,14 @@ function handleWriteGranted(msg: WriteGrantedMessage): void {
   if (pendingWrite) { pendingWrite.resolve(msg.lock); pendingWrite = null; }
 }
 
-function handleInbox(msg: InboxMessage): void {
+async function handleInbox(msg: InboxMessage): Promise<void> {
   if (!callback) return;
   const fn = callback;
   const self = createActorSelf();
   const ctx = createActorContext();
   const message: Message = { msg: msg.msg, type: msg.fmt, handle: msg.handle, from: msg.from };
-  safeTry(() => fn(self, message, ctx)).then((result) => {
-    if (result.isErr) postToMain({ type: "ERROR", error: result.error });
-  });
+  const result = await safeTry(() => fn(self, message, ctx));
+  if (result.isErr) postToMain({ type: "ERROR", error: result.error });
 }
 
 /** Messages received before INIT completed — buffered, flushed after callback set. */
@@ -264,14 +302,13 @@ function handleIncomingMsg(data: unknown): void {
   else preInitQueue.push(data);
 }
 
-function deliverToCallback(data: unknown): void {
+async function deliverToCallback(data: unknown): Promise<void> {
   if (!callback) return;
   const fn = callback;
   const self = createActorSelf();
   const ctx = createActorContext();
-  safeTry(() => fn(self, data, ctx)).then((result) => {
-    if (result.isErr) postToMain({ type: "ERROR", error: result.error });
-  });
+  const result = await safeTry(() => fn(self, data, ctx));
+  if (result.isErr) postToMain({ type: "ERROR", error: result.error });
 }
 
 function handleResourceResponse(id: string, result: unknown): void {

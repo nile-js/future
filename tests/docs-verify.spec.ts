@@ -608,5 +608,118 @@ describe("README Message Dispatch", () => {
   });
 });
 
+// ============================================================================
+// README — Modes section: local actor with genuine outer-scope reference
+// ============================================================================
+
+describe("README Modes", () => {
+  it("local actor closes over outer scope (object, not inlined const)", async () => {
+    const supervisor = createSupervisor({
+      maxActors: 10,
+      memory: { poolSize: 5, boxSize: "1mb" },
+      timeouts: { defaultLeaseMs: 5000 },
+    });
+
+    const config = { prefix: "hello", suffix: "!" };
+    const greeter = supervisor.spawn((self, msg) => {
+      match(msg as { msg: string; data?: string }, {
+        greet: (m) => self.send("greeted", { text: `${config.prefix} ${m.data}${config.suffix}` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+      });
+    });
+
+    const text = await new Promise<string>((resolve) => {
+      const skipped: string[] = [];
+      greeter.subscribe((msg) => {
+        match(msg, {
+          greeted: (m) => resolve((m.data as { text: string }).text),
+          _: (u) => skipped.push(u.msg),
+        });
+      });
+      greeter.receive({ msg: "greet", data: "world" });
+    });
+    expect(text).toBe("hello world!");
+    expect(config.prefix).toBe("hello");
+
+    await supervisor.shutdown();
+  });
+});
+
+// ============================================================================
+// README — Tasks section: ctx.task settle envelope + abortTask
+// ============================================================================
+
+describe("README Tasks", () => {
+  it("task settles with envelope; abortTask cancels; failure keeps actor alive", async () => {
+    const supervisor = createSupervisor({
+      maxActors: 10,
+      memory: { poolSize: 2, boxSize: 1024 },
+      timeouts: { defaultLeaseMs: 5000 },
+    });
+    const agent = supervisor.spawn(async (self, msg, ctx) => {
+      match(msg as { msg: string; data?: { url?: string; name?: string } }, {
+        research: (m) => {
+          ctx.task("deep-dive", async (signal) => {
+            if (signal.aborted) return "aborted";
+            return `paper:${m.data?.url ?? "unknown"}`;
+          }, { timeout: 30_000, retry: 2 });
+        },
+        cancel: (m) => self.send("abort-result", { value: ctx.abortTask(m.data?.name ?? "") }),
+        fail: () => {
+          ctx.task("bad", async () => { throw new Error("nope"); });
+        },
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+      });
+    });
+
+    const settled = await new Promise<{ name: string; ok: boolean; value?: unknown }>((resolve) => {
+      const skipped: string[] = [];
+      agent.subscribe((msg) => {
+        match(msg, {
+          "task-settled": (m) => {
+            const s = m.data as { name: string; ok: boolean; value?: unknown };
+            if (s.name === "deep-dive") resolve(s);
+          },
+          _: (u) => skipped.push(u.msg),
+        });
+      });
+      agent.receive({ msg: "research", data: { url: "https://example.com/p" } });
+    });
+    expect(settled).toMatchObject({ name: "deep-dive", ok: true, value: "paper:https://example.com/p" });
+
+    // abortTask on unknown name → false, reported via message (no throw)
+    const abortResult = await new Promise<boolean>((resolve) => {
+      const skipped: string[] = [];
+      agent.subscribe((msg) => {
+        match(msg, {
+          "abort-result": (m) => resolve((m.data as { value: boolean }).value),
+          _: (u) => skipped.push(u.msg),
+        });
+      });
+      agent.receive({ msg: "cancel", data: { name: "missing" } });
+    });
+    expect(abortResult).toBe(false);
+
+    // failure arrives as envelope; actor still alive
+    const failed = await new Promise<{ name: string; ok: boolean }>((resolve) => {
+      const skipped: string[] = [];
+      agent.subscribe((msg) => {
+        match(msg, {
+          "task-settled": (m) => {
+            const s = m.data as { name: string; ok: boolean };
+            if (s.name === "bad") resolve(s);
+          },
+          _: (u) => skipped.push(u.msg),
+        });
+      });
+      agent.receive({ msg: "fail" });
+    });
+    expect(failed.ok).toBe(false);
+    expect(agent.getDiagnostics().isOk).toBe(true);
+
+    await supervisor.shutdown();
+  });
+});
+
 // Reference type import to keep ActorRef used
 export type { ActorRef };

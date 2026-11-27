@@ -302,6 +302,11 @@ const actor = supervisor.spawn(async (self, msg, ctx) => {
 
   // Monitor another actor (uni-directional notification)
   ctx.monitor(worker);
+
+  // Owned computations: actor coordinates SuperPromises (Phase 2).
+  // Registers + starts; settle auto-sends task-settled to self; failure never kills.
+  ctx.task("deep-dive", async (signal) => fetchPaper(msg.url, { signal }), { timeout: 30_000 });
+  ctx.abortTask("deep-dive");
 });
 
 // Main Program: Subscribe to actor messages

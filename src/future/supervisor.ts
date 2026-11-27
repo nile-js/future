@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
-import { Ok, Err, safeTry } from "slang-ts";
+import { Ok, Err, safeTry, superPromise } from "slang-ts";
 import type { Result } from "slang-ts";
+import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
 import { createMemoryPool } from "./memory-pool";
 import { createPubSub, createMessageChannel } from "./pubsub";
 import { createResourceManager } from "./resource-manager";
@@ -9,6 +10,7 @@ import { createGroupManager } from "./group-manager";
 import { createDiagnosticsCollector } from "./diagnostics";
 import { createFormatUtils } from "./fmt-utils";
 import { match } from "./match-msg";
+import { watchTaskSettlement } from "./task-notify";
 import type {
   ActorCallback,
   ActorConfig,
@@ -625,6 +627,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       linkedActors: new Set(),
       monitoredActors: new Set(),
       terminated: false,
+      ownedTasks: new Map(),
     };
     actors.set(actorId, state);
     inboxes.set(actorId, []);
@@ -697,6 +700,18 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       handleCommit(id, lock);
     };
 
+    // Settle-notification for owned tasks: plain envelope via handleSend.
+    // A throwing subscriber follows the pump error path (actor terminates
+    // rather than crashing the process on unhandled rejection).
+    const taskWatcher = watchTaskSettlement({
+      send: (envelope) => handleSend(actorId, "task-settled", envelope),
+      onUndeliverable: (name) => handleError(actorId, `task-settled undeliverable: ${name}`),
+      onSettled: (name) => {
+        const live = actors.get(actorId);
+        if (live) live.ownedTasks.delete(name);
+      },
+    });
+
     const ctx: ActorContext = {
       heartbeat: () => handleHeartbeat(actorId),
       terminate: () => terminateActor(actorId),
@@ -741,6 +756,29 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
         spawnActor(childCallback, { mode: "local" }),
       fmt,
       match,
+      // Owned tasks live supervisor-side (same process). Settle notifies via
+      // handleSend — a plain envelope, no cloning involved.
+      task: <T>(name: string, executor: Executor<T>, options?: SuperPromiseOptions): SuperPromise<T> => {
+        const st = actors.get(actorId);
+        if (st) {
+          const prev = st.ownedTasks.get(name);
+          if (prev) { prev.abort(); st.ownedTasks.delete(name); }
+        }
+        const sp = superPromise(executor, options);
+        const st2 = actors.get(actorId);
+        if (st2) st2.ownedTasks.set(name, sp as SuperPromise<unknown>);
+        taskWatcher.watch(name, sp);
+        return sp;
+      },
+      abortTask: (name: string): boolean => {
+        const st = actors.get(actorId);
+        if (!st) return false;
+        const sp = st.ownedTasks.get(name);
+        if (!sp) return false;
+        sp.abort();
+        st.ownedTasks.delete(name);
+        return true;
+      },
     };
 
     // Async FIFO pump — send() returns before delivery, matching worker
@@ -788,6 +826,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       linkedActors: new Set(),
       monitoredActors: new Set(),
       terminated: false,
+      ownedTasks: new Map(),
       local: {
         callback,
         self,
@@ -911,6 +950,12 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     const remaining = writeQueue.filter((req) => req.actorId !== actorId);
     writeQueue.length = 0;
     writeQueue.push(...remaining);
+
+    // Abort actor-owned SuperPromises (local mode; worker tasks die with the
+    // worker below). Abort settles them Err("Aborted") — no settle message is
+    // delivered to a terminated actor.
+    for (const [, sp] of state.ownedTasks) sp.abort();
+    state.ownedTasks.clear();
 
     serveWriteQueue();
 

@@ -15,6 +15,7 @@ const mockState: InternalActorState = {
   monitoredActors: new Set(),
   terminated: false,
   terminationReason: undefined,
+  ownedTasks: new Map(),
 };
 
 function enabledConfig(track: DiagnosticsConfig["track"] = {}): DiagnosticsConfig {

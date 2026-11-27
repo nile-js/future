@@ -53,7 +53,7 @@
     "typescript": "^5"
   },
   "dependencies": {
-    "slang-ts": "^0.0.8",
+    "slang-ts": "^0.2.3",
     "zod": "^3.23.0"
   }
 }

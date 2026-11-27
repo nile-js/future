@@ -176,7 +176,7 @@ export function createMessageChannel(worker: import("node:worker_threads").Worke
       return typeof m === "object" && m !== null && "id" in m && (m as { id: unknown }).id === id;
     });
 
-    const result = await safeTry<T>(() => {
+    const result = await safeTry((): Promise<WorkerToMainMessage> => {
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id);
@@ -198,7 +198,7 @@ export function createMessageChannel(worker: import("node:worker_threads").Worke
       throw new Error(result.error);
     }
 
-    return result.value;
+    return result.value as T;
   }
 
   /**

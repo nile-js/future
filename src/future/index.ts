@@ -34,6 +34,7 @@ export type {
   SupervisorConfig,
   SupervisorDiagnostics,
   SupervisionStrategy,
+  TaskSettled,
   TimeoutConfig,
   Vm,
   VmCallback,

@@ -88,18 +88,18 @@ describe("safeTry", () => {
 
       expect(result.isErr).toBe(true);
       if (result.isErr) {
-        expect(result.error).toBe("[object Object]");
+        expect(result.error).toBe('{"custom":"object"}');
       }
     });
   });
 
   describe("throw option", () => {
-    it("re-throws sync errors when throw is true", async () => {
-      await expect(
+    it("re-throws sync errors when throw is true", () => {
+      expect(() =>
         safeTry(() => {
           throw new Error("should throw");
         }, { throw: true })
-      ).rejects.toThrow("should throw");
+      ).toThrow("should throw");
     });
 
     it("re-throws async errors when throw is true", async () => {

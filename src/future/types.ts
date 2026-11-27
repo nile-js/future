@@ -1,4 +1,5 @@
 import type { Result } from "slang-ts";
+import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
 
 /** Unique actor identifier — string for debuggability and hash-map keys */
 export type ActorId = string;
@@ -77,6 +78,15 @@ export type ActorContext = {
   readonly terminate: () => void;
   readonly isCancelled: boolean;
   readonly fmt: FormatUtils;
+  /**
+   * Start (or replace) a named owned computation. Registers the SuperPromise
+   * under `name` — a duplicate aborts the previous one first — subscribes to
+   * it (which starts the lazy executor), and returns it for direct await.
+   * Settle auto-sends `task-settled` to self; abort via abortTask or terminate.
+   */
+  readonly task: <T>(name: string, executor: Executor<T>, options?: SuperPromiseOptions) => SuperPromise<T>;
+  /** Abort a named owned task. Returns true when a running task was aborted. */
+  readonly abortTask: (name: string) => boolean;
   /**
    * Tag-dispatch on message objects — `match(msg, { tag: (m) => ..., _: (m) => ... })`.
    * Same helper as the imported/bare-global `match`; on ctx so callbacks skip the import
@@ -311,6 +321,19 @@ export type InternalActorState = {
   terminated: boolean; terminationReason?: string;
   /** Local-mode runtime — present only for `mode: "local"` actors. */
   local?: LocalActorRuntime;
+  /**
+   * Actor-owned SuperPromises by task name (local mode only — worker tasks
+   * live in the worker and die with it). Aborted + cleared on terminate.
+   */
+  readonly ownedTasks: Map<string, SuperPromise<unknown>>;
+};
+
+/**
+ * Auto-sent settle notification — plain envelope (Result instances would not
+ * survive worker postMessage cloning). Consume with match() on "task-settled".
+ */
+export type TaskSettled = {
+  readonly name: string; readonly ok: boolean; readonly value?: unknown; readonly error?: string;
 };
 
 /** In-process runtime for local-mode actors: pump + callback + ctx. */

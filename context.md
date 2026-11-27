@@ -20,6 +20,7 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/vm.ts` | createVm factory — isolated OS subprocess for untrusted code |
 | `src/future/vm-bootstrap.ts` | VM subprocess entry point (process.on("message")/process.send IPC) |
 | `src/future/match-msg.ts` | `match()` message-tag dispatch helper (import / ctx.match / worker global) |
+| `src/future/task-notify.ts` | Shared settle-notification for actor-owned SuperPromises (local + worker ctx) |
 | `src/future/fmt-utils.ts` | `createFormatUtils` shared by worker-bootstrap and local-mode ctx |
 | `src/future/index.ts` | Barrel export for future domain |
 | `src/index.ts` | Re-exports slang-ts |
@@ -177,16 +178,17 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **`ctx.release(handle)`**: Decrements ref count. If 0 → FREE.
 - **`from` is always auto-injected** by supervisor. Sender never sets it.
 - **`match(msg, handlers)`** (ours, `src/future/match-msg.ts`): reads `msg.msg` tag, delegates primitive-key dispatch to slang's `matchAll`, passes FULL message to handler. Required `_` fallback (throws `Non-exhaustive match` without it) must EXPLICITLY handle unknown mail — never silent. Available 3 ways: `import { match }`, `ctx.match`, bare `match` global inside serialized worker/vm callbacks (injected via `Object.assign(globalThis, { match })` in bootstraps; `globalThis` literal is banned by callback validator). Root `match` is ours (explicit barrel export beats star-conflict); slang's Result/Option `match` still importable from `"slang-ts"` directly.
+- **`ctx.task(name, executor, opts?)`**: registers + starts a named slang `SuperPromise`, returns it for direct await. Duplicate name aborts + replaces. Settle auto-sends a plain `task-settled { name, ok, value?, error? }` envelope to self; failure is a message, never actor death. `ctx.abortTask(name)` → boolean. Owned tasks are aborted on terminate (worker tasks live in-worker and die with it; local tasks live supervisor-side).
 - **`matchAll(msg, ...)`**: primitives only (strings/numbers/booleans/symbols/atoms) — dispatches on `valueOf()`. Message objects THROW ("Unsupported match all value type"). Never use on messages; use `match`.
 
 ## Testing
 - **Use `bun test`**. Bun has native TypeScript support in worker threads.
 - Tests in `tests/future/*.spec.ts` for future features.
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **427 tests pass, 0 fail** (19 future incl. 10 modes + docs-verify + vm suite + slang-ts).
+- **438 tests pass, 0 fail** (21 files: future incl. 10 modes + 10 tasks, docs-verify incl. Tasks, vm suite, slang-ts). Run on Bun 1.4.4 / slang-ts 0.2.3.
 
 ## Runtime Requirement
-- **Bun v1.4+ only** (tested on 1.4.2). Node.js is not supported.
+- **Bun v1.4+ only** (tested on 1.4.4). Node.js is not supported.
 - Worker threads rely on Bun's native `.ts` resolution.
 - If Node.js support is needed, it requires a pre-compiled worker bootstrap or `tsx` loader — not currently implemented.
 
@@ -211,9 +213,13 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - Resource proxy sends `args[0]` (first argument) to `resourceManager.execute`, not the rest array. Fixed from original `args` spread.
 - **createVm is heavy**: real subprocess, JSON-serialized IPC, no Tier 2 across boundary. Deliberately limited (no actors/supervision) to prevent overuse. Prefer createSupervisor for normal workloads.
 - **Worker resourceLimits** (Node parity): ⚠️ **NOT enforced on Bun 1.4.2** — JSC has no per-VM heap ceiling, values accepted but no capping. Upstream tracking PR #32896. For hard memory isolation use createVm (OS process boundary).
+- **slang-ts SuperPromise abort/timeout is cooperative** (verified in slang source: timeout fires the signal; executors ignoring it hang forever). Noted for upstream fix in slang — do not work around it in future.
+- **slang-ts safeTry `{ throw: true }` re-throws synchronously** for sync callbacks (rejects for async ones). Non-Error thrown values become `Err(JSON.stringify(value))` (0.2.3), not `Err(String(value))`.
 - **Bun IPC for VMs**: parent `Bun.spawn({ cmd, ipc: (msg) => ..., serialization: "json" })` + `child.send()`. Child side: `process.on("message")` / `process.send()` (Node fork-style). NOT `process.parentPort`.
 
 ## Recent Changes
+- slang-ts 0.0.8 → 0.2.3 (latest): `superPromise`/`Executor`/`SuperPromiseOptions` API unchanged for Phase 2 use. Breaking typings: `safeTry` gained `NestedValueGuard`/`AsyncCallbackGuard` rest-parameter guards that reject generic return types — `pubsub.request` now types its promise as the non-generic `WorkerToMainMessage` and casts back to `T`. Runtime changes: `match` non-exhaustive message uses `:` not `—`; non-Error throws serialize via JSON (`Err('{"custom":"object"}')`); `{ throw: true }` re-throws sync errors synchronously. Fixed restored Phase 2 code calling `.then` on a sync `safeTry` Result (local task notify) and worker handlers now `await safeTry`.
+- Phase 2 (additions doc): actor-owned SuperPromises — `ctx.task(name, executor, opts?)` registers/starts/returns; duplicate replaces (aborts previous); settle auto-sends plain `task-settled { name, ok, value?, error? }` to self (Result instances wouldn't survive worker clone); `ctx.abortTask(name)` → boolean; failure arrives as message, actor lives; terminate aborts owned (worker tasks die with worker). slang timeout/retry pass through; aborts cooperative (verified in slang source: timeout fires signal, ignorant executors hang).
 - Phase 1 (additions doc): local actor mode, now the default — `spawn(fn)` runs in-process with closures; `{ mode: "worker" }` opts into serialization+isolation; `{ mode: "remote" }` throws until Phase 4. Children inherit spawner mode. Async FIFO pump preserves send-returns-before-delivery. Full ctx locally (direct SAB/resource calls). Suite migrated (isolation tests pinned to worker mode); 2 latent test races fixed (subscriber attach order, Atomics.wait main-thread freeze).
 - Found empirically: Bun inlines `const` primitives into serialized fn source (`let`/objects/functions stay free) — isolation tests must use `let`; docs note the quirk.
 - Added `match(msg, handlers)` message-dispatch helper (`src/future/match-msg.ts`): wraps slang's `matchAll`, full message to handlers, `_` required + must explicitly handle unknown mail (workers reply `self.send("error", ...)`, main thread logs). Exposed as import, `ctx.match` (ActorContext + VmContext), and bare global in worker/vm callbacks. Root barrel `match` is ours; slang's Result `match` still from `"slang-ts"` directly (`tests/match.spec.ts` re-pointed).

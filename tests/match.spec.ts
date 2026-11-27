@@ -123,7 +123,7 @@ describe("match", () => {
         match(result, {
           Err: () => "err",
         } as any),
-      ).toThrow("Non-exhaustive match — missing handler for 'Ok'");
+      ).toThrow("Non-exhaustive match: missing handler for 'Ok'");
     });
 
     it("throws if missing Err handler", () => {
@@ -132,7 +132,7 @@ describe("match", () => {
         match(result, {
           Ok: () => "ok",
         } as any),
-      ).toThrow("Non-exhaustive match — missing handler for 'Err'");
+      ).toThrow("Non-exhaustive match: missing handler for 'Err'");
     });
 
     it("throws if missing Some handler", () => {
@@ -141,7 +141,7 @@ describe("match", () => {
         match(opt, {
           None: () => "none",
         } as any),
-      ).toThrow("Non-exhaustive match — missing handler for 'Some'");
+      ).toThrow("Non-exhaustive match: missing handler for 'Some'");
     });
 
     it("throws if missing None handler", () => {
@@ -150,7 +150,7 @@ describe("match", () => {
         match(opt as Option<string | null>, {
           Some: () => "some",
         } as any),
-      ).toThrow("Non-exhaustive match — missing handler for 'None'");
+      ).toThrow("Non-exhaustive match: missing handler for 'None'");
     });
   });
 });
