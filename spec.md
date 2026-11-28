@@ -338,6 +338,31 @@ if (reply.isOk) println(reply.value.data);
   code. At-most-once: no automatic retry or offline queue; Socket.IO reconnect is
   the only reconnection.
 
+### Fan-out & Reduction (Phase 6)
+
+One request per target; the originator collects outcomes and owns reduction.
+
+```typescript
+const report = await supervisor.fanOut(workers, "work", {
+  dataFor: (_target, index) => ({ shard: index }),  // or shared `data`
+  timeoutMs: 5000,
+  concurrency: 4,
+  reduce: (replies) => replies.reduce((sum, r) => sum + (r.data as { n: number }).n, 0),
+});
+```
+
+- `fanOut<R>(targets, msg, options?)` returns `Promise<FanOutReport<R>>` and
+  never rejects for target failures. `results` is input-ordered
+  `{ index, ok, reply?, error? }`; `fulfilled`/`failed` are counts.
+- `data` is shared; `dataFor(target, index)` builds per-target payloads. Both run
+  at the originator and are never serialized to peers.
+- `reduce` receives successful replies in input order and only runs when at least
+  one succeeded; reducer exceptions land in `reduceError`.
+- `concurrency` defaults to the target count; invalid values throw.
+- Same API on `ctx.fanOut` (worker callers run the algorithm in the worker).
+- One `request` per target, so all cluster/timeout/auth rules apply. No discovery,
+  capability matching, retries, or code mobility.
+
 ### Actor Callback Interface
 
 Actor callbacks run in the actor's **mode** (default `local`, opt-in `worker`
@@ -505,6 +530,7 @@ Most libraries in TypeScript and JavaScript cannot do this. @nilejs/future and E
 | `ctx.send(to, msg, data?)` | 1 | Directed message to an `ActorAddress`. Returns `Promise<ActorSendResult>`. |
 | `ctx.request(to, msg, data?, opts?)` | 1 | Request/response. Returns `Promise<Result<Message, ActorErrorCode>>`. |
 | `ctx.reply(m, data?)` | 1 | Reply to a request message (`m.id`). |
+| `ctx.fanOut(targets, msg, opts?)` | 1 | One request per target; originator-side reduce. |
 | `ctx.spawn(callback)` | 1 | Spawn a child actor. |
 | `ctx.terminate()` | 1 | Terminate the actor gracefully. |
 | `ctx.isCancelled` | 1 | Check if actor has been terminated. |

@@ -12,10 +12,11 @@ import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
 import { match } from "./match-msg";
 import { watchTaskSettlement } from "./task-notify";
 import { actorErr, actorFail, actorOk } from "./errors";
+import { runFanOut } from "./fan-out";
 import { createFormatUtils } from "./fmt-utils";
 import type {
   ActorAddress, ActorError, ActorErrorCode, ActorSendResult, ActorSelf, ActorContext, ActorCallback,
-  ActorRef, FormatUtils, Lock, Message, WorkerInitPayload, WorkerSpawnPayload, SupervisorConfig,
+  ActorRef, FanOutOptions, FanOutReport, FormatUtils, Lock, Message, WorkerInitPayload, WorkerSpawnPayload, SupervisorConfig,
   ChildSpawnedMessage, ChildSpawnErrorMessage, InboxMessage, WriteGrantedMessage,
   SendResultMessage, RequestResultMessage,
 } from "./types";
@@ -140,6 +141,24 @@ function createActorContext(): ActorContext {
   const resources = createResourcesProxy();
   const decoder = new TextDecoder();
 
+  /** Request/response via supervisor; reply arrives over REQUEST_RESULT. */
+  const requestViaSupervisor = (
+    to: ActorRef | ActorAddress,
+    msg: string,
+    data?: unknown,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<Result<Message, ActorErrorCode>> => new Promise((resolve) => {
+    const target = toAddress(to);
+    const requestId = `request-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const timeoutMs = options?.timeoutMs ?? 5000;
+    const timer = setTimeout(() => {
+      pendingRequests.delete(requestId);
+      resolve(actorFail<Message>("request_timeout", `request timed out: ${target.node}/${target.actor}`));
+    }, timeoutMs + 1000);
+    pendingRequests.set(requestId, { resolve, timer });
+    postToMain({ type: "REQUEST", requestId, to: target, msg, data, timeoutMs });
+  });
+
   return {
     heartbeat: () => postToMain({ type: "HEARTBEAT" }),
     terminate: () => { postToMain({ type: "TERMINATE" }); process.exit(0); },
@@ -205,23 +224,23 @@ function createActorContext(): ActorContext {
       postToMain({ type: "SEND_TO", requestId, to: target, msg, data });
     }),
 
-    /** Request/response via supervisor; reply arrives over REQUEST_RESULT. */
-    request: (to, msg, data, options) => new Promise<Result<Message, ActorErrorCode>>((resolve) => {
-      const target = toAddress(to);
-      const requestId = `request-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const timeoutMs = options?.timeoutMs ?? 5000;
-      const timer = setTimeout(() => {
-        pendingRequests.delete(requestId);
-        resolve(actorFail<Message>("request_timeout", `request timed out: ${target.node}/${target.actor}`));
-      }, timeoutMs + 1000);
-      pendingRequests.set(requestId, { resolve, timer });
-      postToMain({ type: "REQUEST", requestId, to: target, msg, data, timeoutMs });
-    }),
+    request: requestViaSupervisor,
 
     /** Reply to a request message; no-op when the message has no id. */
     reply: (m, data) => {
       if (m.id) postToMain({ type: "REPLY", id: m.id, data });
     },
+
+    fanOut: <R>(
+      targets: readonly (ActorRef | ActorAddress)[],
+      msg: string,
+      options?: FanOutOptions<R>,
+    ): Promise<FanOutReport<R>> =>
+      runFanOut<R>({
+        targets,
+        options,
+        request: (target, data) => requestViaSupervisor(target, msg, data, { timeoutMs: options?.timeoutMs }),
+      }),
 
     spawn: (childCallback: ActorCallback): Promise<ActorRef> =>
       new Promise<ActorRef>((resolve, reject) => {

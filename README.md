@@ -328,6 +328,29 @@ match(msg, {
 
 `request(to, msg, data?, { timeoutMs? })` returns `Promise<Result<Message, ActorErrorCode>>` with the reply (`msg: "reply"`, `from` = target). `ctx.reply(m, data)` works because request messages carry an internal `id`; you never handle it. Timeout → `Err("request_timeout")`. Replies are transport-native: a Socket.IO ack or the HTTP response body, all signed by the same envelope. At-most-once — no automatic retries or offline queue.
 
+### Fan-out & Reduction
+
+One request per target, collected at the originator — local, worker, or remote:
+
+```typescript
+const report = await supervisor.fanOut(workers, "work", {
+  dataFor: (_target, index) => ({ shard: index }),  // or a shared `data` value
+  timeoutMs: 5000,
+  concurrency: 4,
+  reduce: (replies) => replies.reduce((sum, r) => sum + (r.data as { n: number }).n, 0),
+});
+
+report.fulfilled;   // successes
+report.failed;      // failures
+report.results;     // per-target { index, ok, reply?, error? } in input order
+report.reduced;     // reducer output — on the originator, successes in input order
+```
+
+- Never rejects for target failures; each entry carries the typed `ActorError`.
+- `data` is shared by all targets; `dataFor(target, index)` builds per-target payloads. Both run at the originator and are never serialized to peers.
+- `reduce` only runs when at least one target succeeded; a throwing reducer is captured in `report.reduceError`.
+- Same call on `ctx.fanOut` inside any actor (a worker runs the algorithm in the worker). `concurrency` defaults to the target count.
+
 ### Context
 
 Injected into every actor callback. Everything the actor needs:
@@ -345,6 +368,7 @@ Injected into every actor callback. Everything the actor needs:
 | `ctx.send(actor \| address, msg, data?)` | 1 | Directed message; returns `Promise<ActorSendResult>` |
 | `ctx.request(actor \| address, msg, data?, opts?)` | 1 | Request/response; returns `Promise<Result<Message, ActorErrorCode>>` |
 | `ctx.reply(m, data?)` | 1 | Reply to a request message (`m.id` is internal) |
+| `ctx.fanOut(targets, msg, opts?)` | 1 | One request per target; returns `FanOutReport` (originator reduce) |
 | `ctx.spawn(callback)` | 1 | Create a child actor from inside a worker |
 | `ctx.task(name, executor, opts?)` | n/a | Start/replace a named owned SuperPromise; settle auto-sends `task-settled` |
 | `ctx.abortTask(name)` | n/a | Abort a named owned task; returns whether one was running |
@@ -383,6 +407,7 @@ const actor = supervisor.spawn(callback, { name?: string, timeoutMs?: number });
 const group = supervisor.createGroup({ strategy, retry?: { max, backoff, delayMs? } });
 supervisor.node;                                    // Node identity for ActorAddress
 await supervisor.send(actor.address, "msg", data);  // Directed send → ActorSendResult
+await supervisor.fanOut([actor], "work", { reduce }); // One request per target
 supervisor.terminateActor(actor.id);                // id or actor.address
 const unsub = supervisor.subscribe((msg) => { ... });
 await supervisor.shutdown();

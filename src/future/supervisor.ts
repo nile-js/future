@@ -14,6 +14,7 @@ import { match } from "./match-msg";
 import { watchTaskSettlement } from "./task-notify";
 import { actorErr, actorFail, actorOk } from "./errors";
 import { DEFAULT_REQUEST_TIMEOUT_MS, clampRequestTimeout } from "./envelope";
+import { runFanOut } from "./fan-out";
 import type {
   ActorAddress,
   ActorCallback,
@@ -33,6 +34,8 @@ import type {
   ChainableReader,
   ClusterGroup,
   ClusterRuntime,
+  FanOutOptions,
+  FanOutReport,
   FmtType,
   InboxEntry,
   InternalActorState,
@@ -1103,6 +1106,19 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         return routeRequest(address, toAddress(to), msg, data, options);
       },
       reply: (m, data) => handleActorReply(actorId, m.id, data),
+      fanOut: <R>(
+        targets: readonly (ActorRef | ActorAddress)[],
+        msg: string,
+        options?: FanOutOptions<R>,
+      ): Promise<FanOutReport<R>> =>
+        runFanOut<R>({
+          targets,
+          options,
+          request: (target, data) => {
+            checkLeases();
+            return routeRequest(address, toAddress(target), msg, data, { timeoutMs: options?.timeoutMs });
+          },
+        }),
       // Local children stay local (same process, no boundary) — explicit so a
       // future default change cannot silently isolate them. Cluster is inherited.
       spawn: async (childCallback: ActorCallback): Promise<ActorRef> =>
@@ -1476,6 +1492,23 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         : MAIN_THREAD_ADDRESS;
       return routeRequest(from, target, msg, data, options);
     },
+    fanOut: <R>(
+      targets: readonly (ActorRef | ActorAddress)[],
+      msg: string,
+      options?: FanOutOptions<R>,
+    ): Promise<FanOutReport<R>> =>
+      runFanOut<R>({
+        targets,
+        options,
+        request: (target, data) => {
+          checkLeases();
+          const targetAddress = toAddress(target);
+          const from: ActorAddress = targetAddress.cluster
+            ? { cluster: targetAddress.cluster, node: nodeId, actor: MAIN_THREAD }
+            : MAIN_THREAD_ADDRESS;
+          return routeRequest(from, targetAddress, msg, data, { timeoutMs: options?.timeoutMs });
+        },
+      }),
     createGroup,
     terminateActor,
     shutdown: async () => {

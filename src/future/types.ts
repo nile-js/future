@@ -63,6 +63,36 @@ export type RemoteEnvelope = {
 /** Options for `request()`. */
 export type RequestOptions = { readonly timeoutMs?: number };
 
+/** Fan-out options — `data` and `reduce` run at the originator. */
+export type FanOutOptions<R = unknown> = {
+  /** Shared payload for every target (originator-side, never serialized). */
+  readonly data?: unknown;
+  /** Per-target payload builder (originator-side, never serialized). */
+  readonly dataFor?: (target: ActorRef | ActorAddress, index: number) => unknown;
+  readonly timeoutMs?: number;
+  /** Defaults to targets.length; must be a positive integer. */
+  readonly concurrency?: number;
+  /** Called with successful replies in input order; absent when none succeeded. */
+  readonly reduce?: (replies: readonly Message[]) => R;
+};
+
+/** Per-target fan-out outcome, identified by input index. */
+export type FanOutEntry = {
+  readonly index: number;
+  readonly ok: boolean;
+  readonly reply?: Message;
+  readonly error?: ActorError;
+};
+
+/** Fan-out report — never rejects for target failures. */
+export type FanOutReport<R = unknown> = {
+  readonly results: readonly FanOutEntry[];
+  readonly fulfilled: number;
+  readonly failed: number;
+  readonly reduced?: R;
+  readonly reduceError?: ActorError;
+};
+
 export type ClusterTransportConfig =
   | {
       readonly type: "socket.io";
@@ -235,6 +265,12 @@ export type ActorContext = {
   ) => Promise<Result<Message, ActorErrorCode>>;
   /** Reply to a request message (`m.id` present). No-op for other messages. */
   readonly reply: (m: Message, data?: unknown) => void;
+  /** One request per target; collect outcomes and optionally reduce locally. */
+  readonly fanOut: <R = unknown>(
+    targets: readonly (ActorRef | ActorAddress)[],
+    msg: string,
+    options?: FanOutOptions<R>,
+  ) => Promise<FanOutReport<R>>;
   readonly spawn: (callback: ActorCallback) => Promise<ActorRef>;
   readonly terminate: () => void;
   readonly isCancelled: boolean;
@@ -409,6 +445,12 @@ export type Supervisor = {
     data?: unknown,
     options?: RequestOptions,
   ) => Promise<Result<Message, ActorErrorCode>>;
+  /** One request per target; collect outcomes and optionally reduce locally. */
+  readonly fanOut: <R = unknown>(
+    targets: readonly (ActorRef | ActorAddress)[],
+    msg: string,
+    options?: FanOutOptions<R>,
+  ) => Promise<FanOutReport<R>>;
   readonly createGroup: (config: ActorGroupConfig) => ActorGroup;
   /** Accepts either the instance id or the routable address. */
   readonly terminateActor: (target: ActorId | ActorAddress) => void;
