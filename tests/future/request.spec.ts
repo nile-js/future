@@ -27,7 +27,7 @@ async function freePort(): Promise<number> {
 }
 
 function createSup(node: string, cluster?: ClusterGroup): Supervisor {
-  return createSupervisor({ node, cluster, maxActors: 20 });
+  return createSupervisor({ node, cluster, maxActors: 32 });
 }
 
 async function stop(...parts: Array<Supervisor | ClusterGroup>): Promise<void> {
@@ -149,7 +149,7 @@ describe("local requests", () => {
     const sup = createSup("a");
     const target = sup.spawn((self, msg) => {
       match(msg as Message, {
-        ping: (m) => self.emit("seen", { id: m.id, isRequest: isRequestMessage(m) }),
+        ping: (m) => self.emit("seen", { id: m.id, isRequest: m.id !== undefined }),
         _: () => {},
       });
     }, { name: "target" });
@@ -170,16 +170,13 @@ describe("local requests", () => {
     const seen = new Promise<{ id: string; isRequest: boolean }>((resolve) => {
       target.subscribe((m) => { if (m.msg === "seen") resolve(m.data as { id: string; isRequest: boolean }); });
     });
-    const stolen = new Promise<boolean>((resolve) => {
-      intruder.subscribe((m) => { if (m.msg === "stolen") resolve((m.data as { accepted: boolean }).accepted); });
-    });
-
-    const request = sup.request(target, "ping", undefined, { timeoutMs: 100 });
+    const request = sup.request(target, "ping", undefined, { timeoutMs: 150 });
     const details = await seen;
     expect(details.isRequest).toBe(true);
 
+    // The intruder's worker cannot know request ownership locally; the
+    // supervisor must reject the forged reply and leave the request pending.
     intruder.receive({ msg: "steal", data: { id: details.id } });
-    expect(await stolen).toBe(false);
 
     const result = await request;
     expect(result.isErr).toBe(true);
@@ -226,7 +223,7 @@ describe("worker requests", () => {
         },
         _: () => {},
       });
-    }, { name: "caller", mode: "worker" });
+    }, { name: "caller" });
 
     const result = new Promise<{ code: string; data?: unknown }>((resolve) => {
       caller.subscribe((m) => { if (m.msg === "result") resolve(m.data as { code: string; data?: unknown }); });
@@ -245,7 +242,7 @@ describe("worker requests", () => {
         ping: (m) => ctx.reply(m, { pong: m.data }),
         _: () => {},
       });
-    }, { name: "worker-target", mode: "worker" });
+    }, { name: "worker-target" });
 
     const result = await sup.request(target, "ping", { n: 4 }, { timeoutMs: 500 });
     expect(result.isOk).toBe(true);
@@ -322,7 +319,7 @@ describe("remote requests", () => {
         ping: (m) => ctx.reply(m, { pong: m.data }),
         _: () => {},
       });
-    }, { name: "remote-worker", mode: "worker" });
+    }, { name: "remote-worker" });
 
     const caller = supA.spawn(async (self, msg, ctx) => {
       match(msg as { msg: string; data: { to: ActorAddress } }, {

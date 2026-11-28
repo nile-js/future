@@ -28,7 +28,7 @@ async function freePort(): Promise<number> {
 }
 
 function createSup(node: string, cluster?: ClusterGroup): Supervisor {
-  return createSupervisor({ node, cluster, maxActors: 20 });
+  return createSupervisor({ node, cluster, maxActors: 32 });
 }
 
 async function stop(...parts: Array<Supervisor | ClusterGroup>): Promise<void> {
@@ -161,7 +161,7 @@ describe("socket.io cluster", () => {
         },
         _: (m) => self.emit("error", { reason: m.msg }),
       });
-    }, { name: "worker-sender", mode: "worker" });
+    }, { name: "worker-sender" });
 
     const sent = new Promise<{ ok: boolean; code?: string }>((resolve) => {
       worker.subscribe((m) => { if (m.msg === "sent") resolve(m.data as { ok: boolean; code?: string }); });

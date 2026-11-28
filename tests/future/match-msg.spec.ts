@@ -54,12 +54,12 @@ describe("match()", () => {
 
   it("bare match + ctx.match work inside serialized worker callbacks", async () => {
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 5000 },
     });
-    // Worker mode on purpose: proves the injected bare-global + ctx.match
-    // (a local run would resolve `match` via test-file closure instead).
+    // Worker thread on purpose: proves the injected bare-global + ctx.match
+    // (an in-process run would resolve `match` via test-file closure instead).
     const a = sup.spawn(async (self, msg, ctx) => {
       match(msg as { msg: string; data?: number }, {
         task: (m) => self.emit("result", { value: (m.data as number) * 2 }),
@@ -69,7 +69,7 @@ describe("match()", () => {
         ping: () => self.emit("result", { value: "ctx-ok" }),
         _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
-    }, { mode: "worker" });
+    });
 
     const seen: unknown[] = [];
     const errors: unknown[] = [];

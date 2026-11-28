@@ -1,22 +1,19 @@
 import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
-import { Ok, Err, safeTry, superPromise } from "slang-ts";
+import { Ok, Err, safeTry } from "slang-ts";
 import type { Result } from "slang-ts";
-import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
 import { createMemoryPool } from "./memory-pool";
 import { createPubSub, createMessageChannel } from "./pubsub";
 import { createResourceManager } from "./resource-manager";
 import { createActorRef } from "./actor";
 import { createGroupManager } from "./group-manager";
 import { createDiagnosticsCollector } from "./diagnostics";
-import { createFormatUtils } from "./fmt-utils";
 import { match } from "./match-msg";
-import { watchTaskSettlement } from "./task-notify";
 import { actorErr, actorFail, actorOk, describeActorError } from "./errors";
 import { DEFAULT_REQUEST_TIMEOUT_MS, clampRequestTimeout } from "./envelope";
 import { runFanOut } from "./fan-out";
 import { capabilityMatches, capabilityUsable, extendCapability } from "./capability";
-import { createDataCache } from "./data-cache";
+import { resolveMaxActors } from "./limits";
 import type {
   ActorAddress,
   ActorCallback,
@@ -28,7 +25,6 @@ import type {
   ActorGroup,
   ActorGroupConfig,
   ActorId,
-  ActorMode,
   ActorRef,
   ActorSelf,
   ActorSendResult,
@@ -101,6 +97,10 @@ type WriteRequest = {
   readonly enqueuedAt: number;
 };
 
+// The hidden data actor's serialized body resolves this bare global inside its
+// worker. This declaration emits no code in the supervisor.
+declare const dataCache: import("./data-cache").DataCache;
+
 // ============================================================================
 // Supervisor factory
 // ============================================================================
@@ -117,7 +117,7 @@ type WriteRequest = {
 export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   const id = generateId("supervisor");
   const nodeId = config.node ?? generateId("node");
-  const maxActors = config.maxActors ?? 100;
+  const maxActors = resolveMaxActors(config.maxActors);
   const memoryConfig = config.memory ?? { poolSize: 8, boxSize: "1mb" };
   const memoryPool = createMemoryPool({ poolSize: memoryConfig.poolSize, boxSize: memoryConfig.boxSize });
   const resourceManager = createResourceManager(config.resources);
@@ -136,13 +136,9 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     ? { cluster: config.cluster.name, node: nodeId, actor: MAIN_THREAD }
     : MAIN_THREAD_ADDRESS;
 
-  // Bounded JSON data cache served by this node (Phase 8).
+  // Bounded JSON data cache served by this node (Phase 8). The cache lives in
+  // the hidden data actor's worker; the supervisor only carries its policy.
   const dataCachePolicy = config.cluster?.config.policies?.dataCache;
-  const dataCache = createDataCache({
-    maxEntries: dataCachePolicy?.maxEntries,
-    ttlMs: dataCachePolicy?.ttlMs,
-    maxBytes: dataCachePolicy?.maxBytes,
-  });
   let dataActorRef: ActorRef | undefined;
   const stateStore = config.store;
 
@@ -300,13 +296,15 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return Ok(targetId);
   }
 
-  /** Hidden local actor that serves this node's data cache over messages. */
+  /** Hidden worker that serves this node's data cache over messages. */
   function ensureDataActor(): ActorRef | undefined {
     if (!config.cluster) return undefined;
     if (dataActorRef) return dataActorRef;
 
+    // Use ctx.match, not the imported match: this body is serialized, and the
+    // built package is minified, so imported identifiers are not in worker scope.
     const callback: ActorCallback = (_self, msg, ctx) => {
-      match(msg as Message, {
+      ctx.match(msg as Message, {
         __data_put: (m) => {
           const payload = m.data as { key?: unknown; value?: unknown; ttlMs?: unknown };
           if (typeof payload?.key !== "string") {
@@ -338,7 +336,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     };
 
     const spawned = safeTry(() =>
-      spawnActor(callback, { mode: "local", cluster: config.cluster, internal: true }),
+      spawnActor(callback, { cluster: config.cluster, internal: true }),
     );
     if (spawned.isErr) return undefined;
     dataActorRef = spawned.value;
@@ -636,10 +634,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   // Worker message handlers
   // ============================================================================
 
-  /**
-   * Deliver a Tier 1 message into an actor's existing delivery path.
-   * Local actors enqueue on their pump; workers receive a `MSG`.
-   */
+  /** Deliver a Tier 1 message into an actor's worker mailbox. */
   function deliverToActor(targetId: ActorId, message: Message): ActorSendResult {
     const target = actors.get(targetId);
     if (!target || target.terminated) {
@@ -647,16 +642,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     }
 
     const channel = getChannelForActor(targetId);
-    if (channel) {
-      const sent = safeTry(() => channel.send({ type: "MSG", data: message } as MainToWorkerMessage));
-      return sent.isErr ? actorErr("delivery_failed", sent.error) : actorOk();
-    }
-
-    if (!target.local) {
+    if (!channel) {
       return actorErr("delivery_failed", `Actor has no delivery path: ${targetId}`);
     }
-    target.local.enqueue(message);
-    return actorOk();
+    const sent = safeTry(() => channel.send({ type: "MSG", data: message } as MainToWorkerMessage));
+    return sent.isErr ? actorErr("delivery_failed", sent.error) : actorOk();
   }
 
   /** Bind (once) and retain a cluster for this supervisor. */
@@ -672,7 +662,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return runtime;
   }
 
-  /** Inbound cluster envelope → local actor delivery (fire-and-forget). */
+  /** Inbound cluster envelope → node-local actor delivery (fire-and-forget). */
   function handleRemoteEnvelope(envelope: RemoteEnvelope): void {
     if (envelope.to.node !== nodeId) return;
     const targetId = addressToId.get(addressKey(envelope.to));
@@ -869,7 +859,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   }
 
   /**
-   * Claim a FREE box for a writer — shared by worker WRITE_REQUEST and local
+   * Claim a FREE box for a writer — shared by worker WRITE_REQUEST and main-thread
    * ctx.write. Returns the lock, or null when the pool is exhausted (caller
    * queues) or the actor is gone.
    */
@@ -974,8 +964,6 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
       diagCollector.recordInboxDepth(readerId, inboxes.get(readerId)!.length);
 
-      // Post INBOX to reader's worker — or enqueue for local-mode readers
-      // (local callbacks always run via the async pump, never synchronously)
       const readerChannel = getChannelForActor(readerId);
       if (readerChannel) {
         readerChannel.send({
@@ -985,14 +973,6 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
           msg: inboxEntry.msg,
           fmt: inboxEntry.type,
         } as MainToWorkerMessage);
-      } else {
-        const inboxMessage: Message = {
-          msg: inboxEntry.msg,
-          type: inboxEntry.type,
-          handle: inboxEntry.handle,
-          from: inboxEntry.from,
-        };
-        readerState.local?.deliverInbox(inboxMessage);
       }
 
       diagCollector.recordAuthorizationEvent(true);
@@ -1116,10 +1096,10 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         }
         const callback = new Function("return " + callbackString)() as ActorCallback;
         if (typeof callback !== "function") throw new Error("Invalid callback: not a function");
-        // Children inherit the spawner's mode: a worker's children are workers
-        // (CHILD_MESSAGE routing + restricted refs assume a worker child).
+        // Children are workers. They inherit the spawner's cluster.
+        // (CHILD_MESSAGE routing + restricted refs assume a worker child.)
         const cluster = request.cluster ? boundClusters.get(request.cluster) : undefined;
-        const child = spawnActor(callback, { ...request.config, mode: "worker", cluster });
+        const child = spawnActor(callback, { ...request.config, cluster });
         channel.send({
           type: "CHILD_SPAWNED",
           requestId: request.requestId,
@@ -1297,7 +1277,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   // ============================================================================
 
   /**
-   * Zero-copy SAB read shared by main-thread ActorRef.read and local-mode
+   * Zero-copy SAB read shared by main-thread ActorRef.read and worker
    * ctx.read. Returns null for Tier 1 (no handle), stale epochs, and
    * non-READY boxes.
    */
@@ -1344,15 +1324,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       }
     }
 
-    const mode: ActorMode = options?.mode ?? "local";
-    if (mode === "remote") {
-      throw new Error("remote mode not implemented (Phase 4: remote message transport)");
-    }
-    if (mode !== "local" && mode !== "worker") {
-      throw new Error(`Unknown actor mode: ${mode as string}`);
-    }
     bindCluster(options?.cluster);
-    if (mode === "local") return spawnLocalActor(callback, options);
 
     const actorId = generateId("actor");
     const address = registerAddress(actorId, options);
@@ -1379,11 +1351,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         // (Number("1mb") === NaN silently breaks box offsets)
         memory: { poolSize: memoryConfig.poolSize, boxSize: memoryPool.boxSize },
         timeouts: config.timeouts ?? { defaultLeaseMs: 5000 },
+        ...(options?.internal ? { dataCache: dataCachePolicy ?? {} } : {}),
       },
       actorId,
       address,
       cluster: options?.cluster?.name,
-      dataActor: ensureDataActor()?.address,
+      dataActor: options?.internal ? undefined : ensureDataActor()?.address,
     } as MainToWorkerMessage);
 
     // Listen for all worker messages
@@ -1402,7 +1375,6 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       linkedActors: new Set(),
       monitoredActors: new Set(),
       terminated: false,
-      ownedTasks: new Map(),
     };
     actors.set(actorId, state);
     inboxes.set(actorId, []);
@@ -1446,264 +1418,6 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       linkTo: (other) => handleLink(actorId, toAddress(other)),
       monitor: (other) => handleMonitor(actorId, toAddress(other)),
     });
-  }
-
-  /**
-   * Local-mode actor — runs the callback in-process with full lexical scope.
-   * Same ActorRef shape, same supervision, same Tier 1/2 routing as workers;
-   * no serialization, no worker thread, no fault boundary (a throw terminates
-   * the actor via the standard error path — isolation requires mode: "worker").
-   */
-  function spawnLocalActor(callback: ActorCallback, options?: ActorConfig): ActorRef {
-    const actorId = generateId("actor");
-    const address = registerAddress(actorId, options);
-    registerCapabilities(actorId, options?.capabilities);
-    const fmt = createFormatUtils();
-    const queue: unknown[] = [];
-    let pumping = false;
-
-    const self: ActorSelf = {
-      id: actorId,
-      address,
-      emit: (msg, data) => handleSend(actorId, msg, data),
-    };
-
-    const commitLocalWrite = (id: ActorId, lock: Lock, data: Uint8Array): void => {
-      memoryPool.writeBox(lock.boxIndex, data);
-      handleCommit(id, lock);
-    };
-
-    // Settle-notification for owned tasks: plain envelope via handleSend.
-    // A throwing subscriber follows the pump error path (actor terminates
-    // rather than crashing the process on unhandled rejection).
-    const taskWatcher = watchTaskSettlement({
-      send: (envelope) => handleSend(actorId, "task-settled", envelope),
-      onUndeliverable: (name) => handleError(actorId, `task-settled undeliverable: ${name}`),
-      onSettled: (name) => {
-        const live = actors.get(actorId);
-        if (live) live.ownedTasks.delete(name);
-      },
-    });
-
-    const ctx: ActorContext = {
-      heartbeat: () => handleHeartbeat(actorId),
-      terminate: () => terminateActor(actorId),
-      get isCancelled() {
-        const state = actors.get(actorId);
-        return state ? state.terminated : true;
-      },
-      write: (params) => new Promise<Result<Lock, string>>((resolve) => {
-        const { msg, type, data, share = "owner" } = params;
-        const st = actors.get(actorId);
-        if (!st || st.terminated) { resolve(Err("actor terminated")); return; }
-        checkLeases();
-        const lock = claimFreeBox(actorId, { msg, fmt: type, share });
-        if (lock) {
-          commitLocalWrite(actorId, lock, data);
-          resolve(Ok(lock));
-        } else {
-          writeQueue.push({
-            actorId,
-            msg,
-            fmt: type,
-            data,
-            share,
-            resolve: (queuedLock) => {
-              commitLocalWrite(actorId, queuedLock, data);
-              resolve(Ok(queuedLock));
-            },
-            reject: () => {},
-            enqueuedAt: Date.now(),
-          });
-          diagCollector.recordWriteQueueDepth(writeQueue.length);
-        }
-      }),
-      read: (msg: Message) => readReadyBox(msg, options?.name),
-      release: (handle) => handleRelease(actorId, handle),
-      resources: createLocalResourcesProxy(actorId),
-      link: (actor) => handleLink(actorId, toAddress(actor)),
-      monitor: (actor) => handleMonitor(actorId, toAddress(actor)),
-      send: async (to, msg, data) => {
-        checkLeases();
-        return routeSend(address, toAddress(to), msg, data);
-      },
-      request: (to, msg, data, options) => {
-        checkLeases();
-        return routeRequest(address, toAddress(to), msg, data, options);
-      },
-      reply: (m, data) => handleActorReply(actorId, m.id, data),
-      capabilities: createCapabilityNamespace(actorId),
-      data: createDataNamespace(address),
-      state: createStateNamespace(address),
-      fanOut: <R>(
-        targets: readonly (ActorRef | ActorAddress)[],
-        msg: string,
-        options?: FanOutOptions<R>,
-      ): Promise<FanOutReport<R>> =>
-        runFanOut<R>({
-          targets,
-          options,
-          request: (target, data) => {
-            checkLeases();
-            return routeRequest(address, toAddress(target), msg, data, { timeoutMs: options?.timeoutMs });
-          },
-        }),
-      // Local children stay local (same process, no boundary) — explicit so a
-      // future default change cannot silently isolate them. Cluster is inherited.
-      spawn: async (childCallback: ActorCallback): Promise<ActorRef> =>
-        spawnActor(childCallback, { mode: "local", cluster: options?.cluster }),
-      fmt,
-      match,
-      // Owned tasks live supervisor-side (same process). Settle notifies via
-      // handleSend — a plain envelope, no cloning involved.
-      task: <T>(name: string, executor: Executor<T>, options?: SuperPromiseOptions): SuperPromise<T> => {
-        const st = actors.get(actorId);
-        if (st) {
-          const prev = st.ownedTasks.get(name);
-          if (prev) { prev.abort(); st.ownedTasks.delete(name); }
-        }
-        const sp = superPromise(executor, options);
-        const st2 = actors.get(actorId);
-        if (st2) st2.ownedTasks.set(name, sp as SuperPromise<unknown>);
-        taskWatcher.watch(name, sp);
-        return sp;
-      },
-      abortTask: (name: string): boolean => {
-        const st = actors.get(actorId);
-        if (!st) return false;
-        const sp = st.ownedTasks.get(name);
-        if (!sp) return false;
-        sp.abort();
-        st.ownedTasks.delete(name);
-        return true;
-      },
-    };
-
-    // Async FIFO pump — send() returns before delivery, matching worker
-    // semantics. Sequential: each callback settles before the next starts.
-    const pump = (): void => {
-      if (pumping) return;
-      pumping = true;
-      queueMicrotask(async () => {
-        try {
-          while (queue.length > 0) {
-            const state = actors.get(actorId);
-            if (!state || state.terminated) { queue.length = 0; break; }
-            const data = queue.shift();
-            const result = await safeTry(() => callback(self, data, ctx));
-            if (result.isErr) {
-              queue.length = 0;
-              handleError(actorId, result.error);
-              break;
-            }
-          }
-        } finally {
-          pumping = false;
-          const state = actors.get(actorId);
-          if (queue.length > 0) {
-            if (state && !state.terminated) pump();
-            else queue.length = 0;
-          }
-        }
-      });
-    };
-
-    const enqueue = (msg: unknown): void => {
-      queue.push(msg);
-      pump();
-    };
-
-    const state: InternalActorState = {
-      id: actorId,
-      address,
-      config: options ?? {},
-      createdAt: Date.now(),
-      heartbeats: 0,
-      lastHeartbeatAt: Date.now(),
-      messagesSent: 0,
-      subscribers: new Set(),
-      linkedActors: new Set(),
-      monitoredActors: new Set(),
-      terminated: false,
-      ownedTasks: new Map(),
-      local: {
-        callback,
-        self,
-        ctx,
-        enqueue,
-        deliverInbox: (msg: Message) => {
-          queue.push(msg);
-          pump();
-        },
-      },
-    };
-    actors.set(actorId, state);
-    inboxes.set(actorId, []);
-
-    diagCollector.recordActorStart(actorId);
-
-    return createActorRef({
-      id: actorId,
-      address,
-      sendToWorker: (msg) => {
-        const st = actors.get(actorId);
-        if (!st || st.terminated) return;
-        // Only SPAWN reaches here via ActorRef.receive — invoke via pump
-        if (msg.type === "SPAWN") enqueue((msg as WorkerSpawnPayload).data);
-      },
-      subscribeToMessages: (fn) => {
-        state.subscribers.add(fn);
-        return () => state.subscribers.delete(fn);
-      },
-      terminate: () => terminateActor(actorId),
-      readFromBox: (msg: Message): ChainableReader | null => {
-        return readReadyBox(msg, state.config.name);
-      },
-      releaseBox: (handle: Lock) => {
-        handleRelease(actorId, handle);
-      },
-      getDiagnostics: () => getActorDiagnostics(actorId),
-      linkTo: (other) => handleLink(actorId, toAddress(other)),
-      monitor: (other) => handleMonitor(actorId, toAddress(other)),
-    });
-  }
-
-  /** Local-mode resource proxy — direct execute, same timeout semantics as workers. */
-  function createLocalResourcesProxy(actorId: ActorId): ActorContext["resources"] {
-    return new Proxy(
-      {} as Record<string, Record<string, (...args: unknown[]) => Promise<unknown>>>,
-      {
-        get: (_t, resource: string) => new Proxy(
-          {} as Record<string, (...args: unknown[]) => Promise<unknown>>,
-          {
-            get: (_t, method: string) => (...args: unknown[]) =>
-              new Promise<unknown>((resolve, reject) => {
-                const auth = authorizeResource(actorId, resource, method);
-                if (!auth.ok) {
-                  reject(auth.message);
-                  return;
-                }
-                const timeout = config.timeouts?.defaultLeaseMs ?? 30_000;
-                const timer = setTimeout(() => {
-                  reject(`Resource request timeout: ${resource}.${method}`);
-                }, timeout);
-                const start = performance.now();
-                resourceManager.execute(resource, method, args[0]).then(
-                  (value) => {
-                    clearTimeout(timer);
-                    diagCollector.recordResourceCall(performance.now() - start);
-                    resolve(value);
-                  },
-                  (err: unknown) => {
-                    clearTimeout(timer);
-                    reject(err instanceof Error ? err.message : String(err));
-                  },
-                );
-              }),
-          },
-        ),
-      },
-    );
   }
 
   function terminateActor(target: ActorId | ActorAddress, reason?: string): void {
@@ -1756,15 +1470,9 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     writeQueue.length = 0;
     writeQueue.push(...remaining);
 
-    // Abort actor-owned SuperPromises (local mode; worker tasks die with the
-    // worker below). Abort settles them Err("Aborted") — no settle message is
-    // delivered to a terminated actor.
-    for (const [, sp] of state.ownedTasks) sp.abort();
-    state.ownedTasks.clear();
-
     serveWriteQueue();
 
-    // Terminate worker (worker-mode only — local actors have no thread)
+    // Kill the worker. Worker-owned tasks die with it.
     state.worker?.terminate();
     actorChannels.delete(actorId);
 

@@ -14,6 +14,7 @@ import { watchTaskSettlement } from "./task-notify";
 import { actorErr, actorFail, actorOk, describeActorError } from "./errors";
 import { runFanOut } from "./fan-out";
 import { createFormatUtils } from "./fmt-utils";
+import { createDataCache } from "./data-cache";
 import type {
   ActorAddress, ActorError, ActorErrorCode, ActorSendResult, ActorSelf, ActorContext, ActorCallback,
   ActorRef, Capability, CapabilityConstraints, CapabilityResultMessage, DataNamespace, DataRef,
@@ -84,7 +85,7 @@ const pendingStateOps = new Map<string, {
 const ownedTasks = new Map<string, SuperPromise<unknown>>();
 
 /**
- * Settle-notification for owned tasks (shared helper, same as local ctx).
+ * Settle-notification for owned tasks.
  * Uncloneable values yield an error envelope, never an unhandled rejection.
  */
 const taskWatcher = watchTaskSettlement({
@@ -106,7 +107,7 @@ function postToMain(msg: Record<string, unknown>): void {
   port.postMessage(msg);
 }
 
-// --- FormatUtils (shared with main-thread local-mode contexts; see fmt-utils.ts) ---
+// --- FormatUtils (shared with the supervisor; see fmt-utils.ts) ---
 
 // --- ActorSelf ---
 
@@ -535,6 +536,10 @@ function handleInit(msg: WorkerInitPayload): void {
   dataActorAddress = msg.dataActor;
   config = msg.config;
   sab = (workerData as { sab: SharedArrayBuffer }).sab;
+
+  if (msg.config.dataCache) {
+    Object.assign(globalThis, { dataCache: createDataCache(msg.config.dataCache) });
+  }
 
   const dangerous = [/\brequire\s*\(/, /\bprocess\b/, /\bglobalThis\b/, /\bimport\s*\(/, /\beval\s*\(/, /\bFunction\s*\(/];
   if (dangerous.some((p) => p.test(msg.callback))) {

@@ -40,7 +40,7 @@ if (sent.isErr) {
 }
 ```
 
-Inside a callback, use `ctx.send`:
+Inside an actor body, use `ctx.send`:
 
 ```typescript
 const sent = await ctx.send(other, "ping", { n: 1 });
@@ -59,7 +59,7 @@ The receiving message includes `from`, the sender's address. Reply to it with
 ## Broadcast and directed delivery
 
 - `self.emit(msg, data)` publishes a signal to the actor's subscribers.
-- `ctx.send(actor, msg, data)` delivers to another actor's callback.
+- `ctx.send(actor, msg, data)` delivers to another actor body.
 
 Use `emit` for progress and status. Use `send` for work addressed to a specific
 actor.

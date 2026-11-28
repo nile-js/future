@@ -3,9 +3,9 @@ import { z } from "zod";
 import { createSupervisor } from "../../src/future/supervisor";
 import type { Supervisor, ActorRef, Lock, Message } from "../../src/future/types";
 
-function makeSupervisor(config?: { maxActors?: number; poolSize?: number; boxSize?: number; leaseMs?: number }): Supervisor {
+function makeSupervisor(config?: { maxActors?: 2 | 4 | 8 | 16 | 32; poolSize?: number; boxSize?: number; leaseMs?: number }): Supervisor {
   return createSupervisor({
-    maxActors: config?.maxActors ?? 10,
+    maxActors: config?.maxActors ?? 32,
     memory: { poolSize: config?.poolSize ?? 3, boxSize: config?.boxSize ?? 1024 },
     timeouts: { defaultLeaseMs: config?.leaseMs ?? 2000 },
   });
@@ -106,7 +106,7 @@ describe("tier 1 messaging", () => {
       self.emit("broadcast");
     });
     actor.receive("start");
-    await wait(100);
+    await wait(600);
 
     expect(messages.some((m) => m.msg === "broadcast")).toBe(true);
   });
@@ -456,7 +456,7 @@ describe("lifecycle", () => {
 describe("supervision", () => {
   it("one-for-one: only failed actor restarts", async () => {
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 3, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
       strategy: "one-for-one",
@@ -872,7 +872,7 @@ describe("lease expiry kills WRITING actor", () => {
   it("actor holding WRITING box past lease gets terminated", async () => {
     // Sync callback: sends WRITE_REQUEST then blocks, preventing COMMIT.
     // Must run in a worker: Atomics.wait blocks the thread for 10s, which
-    // would freeze the main thread (and the whole suite) in local mode.
+    // would freeze the main thread (and the whole suite) in-process.
     const writer = sup.spawn((self, _msg, ctx) => {
       ctx.write({
         msg: "long-write",
@@ -883,7 +883,7 @@ describe("lease expiry kills WRITING actor", () => {
       self.emit("write-requested");
       // Block worker — prevents processing WRITE_GRANTED → no COMMIT
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
-    }, { mode: "worker" });
+    });
 
     await new Promise<void>((resolve) => {
       writer.subscribe((msg) => {
@@ -1222,7 +1222,7 @@ describe("resource manager integration", () => {
 
   beforeEach(() => {
     sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 3, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
       resources: {
@@ -1307,7 +1307,7 @@ describe("ctx.spawn from worker", () => {
         childSelf.emit("child-ready");
       });
       self.emit("child-id", { childId: child.id });
-    }, { mode: "worker" });
+    });
 
     const childId = await new Promise<string>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("Timeout")), 5000);
@@ -1344,33 +1344,33 @@ describe("callback validation", () => {
   afterEach(async () => { await sup.shutdown(); });
 
   it("rejects callback with require()", async () => {
-    const actor = sup.spawn(async () => { require("fs"); }, { mode: "worker" });
+    const actor = sup.spawn(async () => { require("fs"); });
     actor.receive("start");
-    await wait(300);
+    await wait(800);
     const diag = actor.getDiagnostics();
     expect(diag.isErr).toBe(true);
   });
 
   it("rejects callback with process global", async () => {
-    const actor = sup.spawn(async () => { process.exit(1); }, { mode: "worker" });
+    const actor = sup.spawn(async () => { process.exit(1); });
     actor.receive("start");
-    await wait(300);
+    await wait(800);
     const diag = actor.getDiagnostics();
     expect(diag.isErr).toBe(true);
   });
 
   it("rejects callback with eval()", async () => {
-    const actor = sup.spawn(async () => { eval("1+1"); }, { mode: "worker" });
+    const actor = sup.spawn(async () => { eval("1+1"); });
     actor.receive("start");
-    await wait(300);
+    await wait(800);
     const diag = actor.getDiagnostics();
     expect(diag.isErr).toBe(true);
   });
 
   it("rejects callback with Function constructor", async () => {
-    const actor = sup.spawn(async () => { new Function("return 1")(); }, { mode: "worker" });
+    const actor = sup.spawn(async () => { new Function("return 1")(); });
     actor.receive("start");
-    await wait(300);
+    await wait(800);
     const diag = actor.getDiagnostics();
     expect(diag.isErr).toBe(true);
   });
@@ -1382,7 +1382,7 @@ describe("callback validation", () => {
     });
     actor.subscribe((msg) => messages.push(msg as Message));
     actor.receive("start");
-    await wait(200);
+    await wait(800);
 
     const safe = messages.find((m) => m.msg === "safe");
     expect(safe).toBeDefined();
@@ -1483,14 +1483,14 @@ describe("per-actor timeout overrides", () => {
   it("named actor uses custom lease duration", async () => {
     // Default lease 5000ms, but "fast-actor" gets 200ms
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 3, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 5000, actorTimeouts: { "fast-actor": 200 } },
     });
 
-    // Actor that writes but never commits (blocks worker). Worker mode is
-    // required: Atomics.wait blocks the thread for 10s — locally that would
-    // freeze the main thread and the whole suite.
+    // Actor that writes but never commits (blocks worker). A worker is
+    // required: Atomics.wait blocks the thread for 10s. In-process execution
+    // would freeze the main thread and the whole suite.
     const slowWriter = sup.spawn(
       (self, _msg, ctx) => {
         ctx.write({
@@ -1503,7 +1503,7 @@ describe("per-actor timeout overrides", () => {
         // Block worker — prevents COMMIT
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
       },
-      { name: "fast-actor", mode: "worker" },
+      { name: "fast-actor" },
     );
 
     await new Promise<void>((resolve) => {
@@ -1547,7 +1547,7 @@ describe("resource cleanup on shutdown", () => {
     let releaseCalled = false;
 
     const sup = createSupervisor({
-      maxActors: 5,
+      maxActors: 32,
       memory: { poolSize: 3, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 5000 },
       resources: {

@@ -45,7 +45,7 @@ const supervisor = createSupervisor({
   },
 });
 
-// Inside actor callback
+// Inside an actor body
 const results = await ctx.resources.database.query({ sql: "SELECT 1" });
 ```
 

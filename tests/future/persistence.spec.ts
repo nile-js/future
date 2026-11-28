@@ -10,7 +10,7 @@ import { createStore, createSupervisor } from "../../index";
 import type { Store, Supervisor } from "../../index";
 
 function createSup(store?: Store): Supervisor {
-  return createSupervisor({ node: "a", store, maxActors: 20 });
+  return createSupervisor({ node: "a", store, maxActors: 32 });
 }
 
 describe("actor state", () => {
@@ -46,22 +46,22 @@ describe("actor state", () => {
     const store = createStore({ path: ":memory:" });
     const sup = createSup(store);
 
-    const make = (name: string, value: number) => sup.spawn(async (self, _msg, ctx) => {
-      await ctx.state.set("shared", value);
+    const make = (name: string) => sup.spawn(async (self, msg, ctx) => {
+      await ctx.state.set("shared", msg);
       const got = await ctx.state.get("shared");
       self.emit("value", got.isOk ? got.value : "error");
     }, { name });
 
-    const first = make("one", 1);
-    const second = make("two", 2);
+    const first = make("one");
+    const second = make("two");
 
     const read = (actor: typeof first) => new Promise<unknown>((resolve) => {
       actor.subscribe((m) => { if (m.msg === "value") resolve(m.data); });
     });
     const one = read(first);
     const two = read(second);
-    first.receive("go");
-    second.receive("go");
+    first.receive(1);
+    second.receive(2);
 
     expect(await one).toBe(1);
     expect(await two).toBe(2);
@@ -81,7 +81,7 @@ describe("actor state", () => {
         value: got.isOk ? got.value : undefined,
         keys: (await ctx.state.keys()).isOk ? "yes" : "no",
       });
-    }, { name: "worker-state", mode: "worker" });
+    }, { name: "worker-state" });
 
     const result = new Promise<{ ok: boolean; value?: unknown; keys: string }>((resolve) => {
       actor.subscribe((m) => { if (m.msg === "state") resolve(m.data as never); });

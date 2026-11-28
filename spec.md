@@ -12,12 +12,12 @@ The design follows Erlang's message-passing model: immutable data, per-actor inb
 
 ## 2. Architecture Decision Records (ADR)
 
-### ADR 001: Callback-Based Spawning
+### ADR 001: In-Code Actor Bodies
 
-* **Decision:** Actors are spawned via serialized callbacks rather than external files.
+* **Decision:** Actors are spawned from an in-code body rather than external files. Supervisor actors run in worker threads; VM bodies run in an OS process. The isolation level is fixed at spawn.
 * **Why:** Allows the Supervisor to inject Resource Manager proxies and context (`ctx`) automatically. Improves Developer Experience (DX) by keeping logic co-located. Enables safe concurrent execution with automatic cleanup.
-* **Trade-off:** Closures are lost, outer scope is not inherited. All state must be passed explicitly via `msg` or accessed through `ctx.resources`. This isolation prevents memory leaks and ensures actors can be terminated safely.
-* **Benefits:** Any actor can be terminated on demand. Hanging code is automatically killed. One actor's failure cannot corrupt another's state.
+* **Trade-off:** Bodies are serialized, so outer scope is not inherited. State passed explicitly via `msg` or `ctx` works at both isolation levels.
+* **Benefits:** Worker and VM actors can be terminated on demand, including hanging code. One actor's state cannot leak into another through the actor contract.
 
 ### ADR 002: Two-Tier Communication with Immutable Boxes
 
@@ -170,14 +170,16 @@ When an actor completes its current message handler, the supervisor delivers the
 ## 4. Supervisor Configuration
 
 Every field is optional: `createSupervisor()` is valid. Defaults are
-`maxActors: 100` and `memory: { poolSize: 8, boxSize: "1mb" }`. Set an explicit
-`node` when enabling a cluster; `cluster` is the default binding for all actors
-(see Clusters & Remote Transport below).
+`maxActors` set from the machine's usable parallelism and
+`memory: { poolSize: 8, boxSize: "1mb" }`. `maxActors` is one of 2, 4, 8, 16,
+or 32 workers per supervisor node. Set an explicit `node` when enabling a
+cluster; `cluster` is the default binding for all actors (see Clusters & Remote
+Transport below).
 
 ```typescript
 const supervisor = createSupervisor({
-  // Maximum concurrent actors allowed (default 100)
-  maxActors: 20,
+  // Worker budget for this supervisor node: 2, 4, 8, 16, or 32
+  maxActors: 32,
 
   // Resources available to actors (each can have a release method)
   // All methods must specify Zod input/output schemas
@@ -283,7 +285,7 @@ resolved only by the supervisor that owns it; other `node` values return
 
 A cluster group binds transport, auth, and policies. It is declared on a
 supervisor, a supervision group, or an actor (`actor → group → supervisor`
-resolution). Actors without a cluster are local-only.
+resolution). Actors without a cluster are node-local.
 
 ```typescript
 const compute = createClusterGroup({
@@ -399,7 +401,7 @@ await supervisor.send(remote, "use", { ref });
 const value = await ctx.data.get(ref);
 ```
 
-- `DataRef = { cluster, node, actor, key }`; the `actor` is a hidden local data
+- `DataRef = { cluster, node, actor, key }`; the `actor` is a hidden worker data
   actor (internal).
 - Cache bounds come from `ClusterPolicies.dataCache` (`maxEntries`, `ttlMs`,
   `maxBytes`); values are JSON only.
@@ -445,27 +447,21 @@ const count = await ctx.state.get("count");
 - The store is user-owned: supervisors never close it. No event sourcing, no
   replay of arbitrary closures, no automatic persistence of actor memory.
 
-### Actor Callback Interface
+### Actor Body Interface
 
-Actor callbacks run in the actor's **mode** (default `local`, opt-in `worker`
-via `spawn(callback, { mode: "worker" })`; remote spawn is not supported).
-Worker/remote callbacks are **serialized** and do **not inherit the outer
-scope** — `let`, objects, functions, and imports are unavailable (Bun may
-inline `const` primitives into the serialized source; never rely on it).
-Local callbacks run in-process with full lexical scope. All modes share the
-same ActorRef, message, lifecycle, and supervision semantics; children inherit
-the spawner's mode. All state must be passed via `msg` or accessed through
-`ctx`. This isolation enables safe concurrent execution.
+Supervisor actors run in **worker threads**. VM bodies run through `createVm`.
+Both **serialize** the body and do **not inherit outer scope**: `let`, objects,
+functions, and imports are unavailable (Bun may inline `const` primitives into
+the serialized source; never rely on it). Children are workers and inherit the
+spawner's cluster. State travels via `msg` or `ctx`. An actor's isolation level
+is fixed at spawn; moving to a stricter level means a new declaration.
 
 ```typescript
-// WRONG: Outer scope is NOT available in actor
+// WRONG: serialization removes outer captures.
 const config = { timeout: 5000 };
 const data = heavyPayload;
 
 const actor = supervisor.spawn(async (self, msg, ctx) => {
-  // config === undefined  (outer scope lost on serialization)
-  // data === undefined     (outer scope lost on serialization)
-
   // RIGHT: Pass via msg, access via ctx
   const timeout = msg.timeout;          // From message
   const payload = ctx.resources.db.get(msg.dataId);  // From resources
@@ -1603,7 +1599,7 @@ notifier.subscribe((msg) => {
 
 | Feature | Description |
 | --- | --- |
-| **Actor Isolation** | Callbacks are serialized, outer scope not inherited. All state via `msg` or `ctx`. Enables safe termination. |
+| **Actor Isolation** | Actor bodies are serialized into a worker thread or VM process, so outer scope is not inherited. State via `msg` or `ctx`. |
 | **On-Demand Termination** | Any actor can be terminated from userland via `actor.terminate()` or `supervisor.terminateActor(idOrAddress)`. |
 | **Two-Tier Communication** | Tier 1: PubSub (signals, heartbeats, resource intents). Tier 2: Immutable SAB boxes (zero-copy data). |
 | **Memory Pool** | Fixed-size boxes (configurable `poolSize` and `boxSize`). Queue-based assignment. No CAS. |

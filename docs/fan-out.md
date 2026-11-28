@@ -31,7 +31,7 @@ report.results;   // one entry per target, in input order
 report.reduced;   // reducer output, when at least one target succeeded
 ```
 
-Inside a callback, use `ctx.fanOut` with the same arguments.
+Inside an actor body, use `ctx.fanOut` with the same arguments.
 
 ## Payloads
 
@@ -68,7 +68,7 @@ and no `reduced` value.
 
 ## Remote targets
 
-Targets can be local, worker, or remote actors. Each call is a normal request, so
+Targets can be same-node or remote actors. Each call is a normal request, so
 a target in another cluster or without a peer returns a typed error in its entry.
 See [Request and Response](./request-response.md).
 

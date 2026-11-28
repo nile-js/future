@@ -30,7 +30,7 @@ function waitForMessage(
 
 export async function tier1Throughput(): Promise<BenchResult> {
   const sup = createSupervisor({
-    maxActors: 5,
+    maxActors: 32,
     memory: { poolSize: 2, boxSize: 64 },
     timeouts: { defaultLeaseMs: 5000 },
   });
@@ -40,7 +40,7 @@ export async function tier1Throughput(): Promise<BenchResult> {
       self.emit("tick", { i });
     }
     self.emit("done");
-  }, { mode: "worker" });
+  });
 
   const result = await bench("tier1: 100 signals dispatched", async () => {
     // Wait for all 100 ticks + 1 done = 101 messages

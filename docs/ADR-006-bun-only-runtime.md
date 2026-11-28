@@ -4,7 +4,7 @@
 Accepted
 
 ## Context
-`@nilejs/future` uses worker threads for actor isolation. The worker bootstrap is written in TypeScript (`src/future/worker-bootstrap.ts`) and emitted as `dist/worker-bootstrap.js` for the published package. The actor resolves the source `.ts` file in development and the built `.js` file from `dist`. The callback serialization model (`fn.toString()` → `new Function()` in worker) runs inside the bootstrap either way.
+`@nilejs/future` runs every supervisor actor in a worker thread and uses VM processes when work needs a stronger boundary. The worker bootstrap is written in TypeScript (`src/future/worker-bootstrap.ts`) and emitted as `dist/worker-bootstrap.js` for the published package. The actor resolves the source `.ts` file in development and the built `.js` file from `dist`. The callback serialization model (`fn.toString()` → `new Function()` in worker) runs inside the bootstrap either way.
 
 ## Decision
 Target **Bun exclusively** as the runtime. Drop official Node.js support.

@@ -73,6 +73,8 @@ export type {
 
 // Public API
 export { createSupervisor } from "./supervisor";
+export { MAX_ACTORS_OPTIONS, defaultMaxActors } from "./limits";
+export type { MaxActors } from "./limits";
 export { describeActorError } from "./errors";
 export { isRequestMessage } from "./messages";
 export { createCapability } from "./capability";

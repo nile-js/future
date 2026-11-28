@@ -38,6 +38,14 @@
 - [x] docs-verify covers phases 4–10; stale docs corrected
 - [x] vitest removed; all tests on `bun:test`; `.backup`/`.commandcode` ignored
 
+## Execution Model
+- [x] Worker thread is the only supervisor actor placement; in-process runtime removed
+- [x] Every actor body serialized; outer scope unavailable
+- [x] Isolation fixed at spawn; stricter isolates are new declarations
+- [x] VM remains the process-level option via `createVm`
+- [x] Actor cap is 2/4/8/16/32 per supervisor node, defaulted from CPU parallelism
+- [x] Hidden data actor runs in a worker and stays outside the cap
+
 ## Toolchain
 - [x] Bun 1.4.4 → 1.4.5
 - [x] TypeScript 7.0.2 (`types: ["bun"]` in tsconfig)
@@ -47,7 +55,7 @@
 - [x] Peer TypeScript `^5.9.3 || ^7.0.2` (optional)
 
 ## Verification
-- typecheck clean, **532/532 tests** across 29 files, build clean.
+- typecheck clean, **532/532 tests** across 30 files, build clean.
 - Docs: README sections and deep links, spec §5 additions, context.md, docs-verify phases 4–10, and new `docs/` pages for addressing, request/reply, fan-out, tasks, capabilities, data, scheduling, and persistence.
 - README rewritten for approachability: one actor, feature table, isolation levels, Tier 1/Tier 2, remote actors, supervision, resources/capabilities, API summary, constraints, deep links.
 

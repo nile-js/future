@@ -19,7 +19,7 @@ Document the supervision system in future: strategies, groups, linking, monitori
 ## Non-Goals
 
 - Does not cover shared memory or Tier 2 (see [Shared Memory](https://github.com/nile-js/future/blob/main/docs/shared-memory.md))
-- Does not cover worker model (see [Architecture](https://github.com/nile-js/future/blob/main/docs/architecture.md))
+- Does not cover the execution model (see [Architecture](https://github.com/nile-js/future/blob/main/docs/architecture.md))
 
 ## Supervision Strategies
 
@@ -78,7 +78,7 @@ const group = supervisor.createGroup({
 Linking creates a bi-directional suicide pact. When either linked actor dies, the other is terminated immediately. Termination cascades through the link graph.
 
 ```typescript
-// Inside actor callback
+// Inside an actor body
 ctx.link(child);
 
 // On main thread
@@ -92,7 +92,7 @@ Under the hood, `ctx.link()` adds each actor ID to the other's `linkedActors` se
 Monitoring is uni-directional. The monitor receives a `DOWN` message when the monitored actor terminates, but the monitored actor is unaffected.
 
 ```typescript
-// Inside actor callback
+// Inside an actor body
 ctx.monitor(child);              // ActorRef
 ctx.monitor(childAddress);       // or ActorAddress
 
@@ -120,9 +120,9 @@ actor.subscribe((msg) => {
 
 ## Child Actors
 
-Inside an actor callback, `ctx.spawn()` creates a child actor. The child receives a parent-child relationship with the spawning actor.
+Inside an actor body, `ctx.spawn()` creates a child actor. The child receives a parent-child relationship with the spawning actor.
 
-Children inherit the spawner's mode: a worker's children are workers (restricted ref), a local actor's children are local (full ref).
+Children are workers and inherit the spawner's cluster. A child ref is restricted: it can receive messages but cannot subscribe or read.
 
 ```typescript
 const child = await ctx.spawn(async (selfChild, msgChild, ctxChild) => {

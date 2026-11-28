@@ -57,7 +57,7 @@ const echo = supervisor.spawn(handler, { name: "echo" });
 const sent = await supervisor.send(echo, "ping", { n: 1 });
 ```
 
-Inside a callback, use `ctx.send(other, "ping", { n: 1 })`. The call accepts an
+Inside an actor body, use `ctx.send(other, "ping", { n: 1 })`. The call accepts an
 actor handle or an address. A message includes `from`, the sender's address. See
 [Addressing](./addressing.md).
 

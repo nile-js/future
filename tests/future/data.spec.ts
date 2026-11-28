@@ -28,7 +28,7 @@ async function freePort(): Promise<number> {
 }
 
 function createSup(node: string, cluster?: ClusterGroup): Supervisor {
-  return createSupervisor({ node, cluster, maxActors: 20 });
+  return createSupervisor({ node, cluster, maxActors: 32 });
 }
 
 async function stop(...parts: Array<Supervisor | ClusterGroup>): Promise<void> {
@@ -130,7 +130,7 @@ describe("local data refs", () => {
       if (!put.isOk) { self.emit("worker", { ok: false, code: put.error }); return; }
       const got = await ctx.data.get(put.value);
       self.emit("worker", { ok: got.isOk, data: got.isOk ? got.value : undefined });
-    }, { name: "worker-data", mode: "worker" });
+    }, { name: "worker-data" });
 
     const workerResult = new Promise<{ ok: boolean; data?: unknown; code?: string }>((resolve) => {
       workerActor.subscribe((m) => { if (m.msg === "worker") resolve(m.data as { ok: boolean; data?: unknown; code?: string }); });
@@ -143,12 +143,14 @@ describe("local data refs", () => {
 
   it("does not consume the user actor budget", async () => {
     const cluster = await soloCluster();
-    const sup = createSupervisor({ node: "a", cluster, maxActors: 1 });
+    const sup = createSupervisor({ node: "a", cluster, maxActors: 2 });
 
     expect((await sup.data.put({ ok: true })).isOk).toBe(true);
     const user = sup.spawn(() => {}, { name: "user" });
+    const second = sup.spawn(() => {}, { name: "user-2" });
     expect(user.id).toBeDefined();
-    expect(() => sup.spawn(() => {}, { name: "user-2" })).toThrow(/Max actors/);
+    expect(second.id).toBeDefined();
+    expect(() => sup.spawn(() => {}, { name: "user-3" })).toThrow(/Max actors/);
 
     await stop(sup, cluster);
   });

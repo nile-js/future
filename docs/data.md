@@ -23,7 +23,7 @@ if (ref.isErr) {
 }
 ```
 
-Inside a callback, use `ctx.data` with the same methods. Send the reference as
+Inside an actor body, use `ctx.data` with the same methods. Send the reference as
 message data:
 
 ```typescript

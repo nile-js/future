@@ -36,7 +36,7 @@ const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 describe("README featured example", () => {
   it("runs the full actor write/read/release flow", async () => {
     const supervisor = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 5, boxSize: "1mb" },
       timeouts: { defaultLeaseMs: 5000 },
     });
@@ -126,7 +126,7 @@ describe("README createVm example", () => {
 describe("README API reference", () => {
   it("supervisor.spawn/createGroup/terminateActor/subscribe/shutdown/getDiagnostics", async () => {
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
       strategy: "one-for-one",
@@ -160,7 +160,7 @@ describe("README API reference", () => {
 
   it("actor.receive/subscribe/terminate/getDiagnostics/link/monitor", async () => {
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
@@ -216,7 +216,7 @@ describe("README API reference", () => {
 describe("docs/shared-memory.md", () => {
   it("read flow: ctx.write in actor; actor.read/release on main", async () => {
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 4, boxSize: 4096 },
       timeouts: { defaultLeaseMs: 3000 },
     });
@@ -248,7 +248,7 @@ describe("docs/shared-memory.md", () => {
 
   it("fmt: alloc/encode/decode/from/json/string; cbor throws", async () => {
     const sup = createSupervisor({
-      maxActors: 5,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
@@ -302,7 +302,7 @@ describe("docs/shared-memory.md", () => {
 describe("docs/architecture.md", () => {
   it("isOk unwrap on ctx.write Result; match() dispatches messages", async () => {
     const sup = createSupervisor({
-      maxActors: 5,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
@@ -340,7 +340,7 @@ describe("docs/architecture.md", () => {
 describe("docs/supervision.md", () => {
   it("createGroup + group.spawn + terminateAll", async () => {
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
@@ -356,7 +356,7 @@ describe("docs/supervision.md", () => {
 
   it("DOWN message delivered to monitoring actor's subscribers with address + reason", async () => {
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
@@ -381,7 +381,7 @@ describe("docs/supervision.md", () => {
 
   it("ctx.spawn child actor: receive works; subscribe/read throw", async () => {
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
@@ -407,7 +407,7 @@ describe("docs/supervision.md", () => {
           },
           _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
         });
-      }, { mode: "worker" });
+      });
       const skipped: string[] = [];
       parent.subscribe((msg) => {
         match(msg, {
@@ -442,7 +442,7 @@ describe("docs/supervision.md", () => {
 
   it("termination: actor.terminate / ctx.terminate / supervisor.terminateActor", async () => {
     const sup = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
@@ -469,7 +469,7 @@ describe("docs/resources.md", () => {
     };
 
     const sup = createSupervisor({
-      maxActors: 5,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
       resources: {
@@ -513,7 +513,7 @@ describe("docs/resources.md", () => {
 describe("docs/diagnostics.md", () => {
   it("configures diagnostics and reads per-actor + supervisor shapes", async () => {
     const sup = createSupervisor({
-      maxActors: 5,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
       diagnostics: {
@@ -567,7 +567,7 @@ describe("docs/diagnostics.md", () => {
 describe("README owner-share delivery", () => {
   it("owner share auto-delivers handle to the writer's subscribers", async () => {
     const sup = createSupervisor({
-      maxActors: 5,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
@@ -619,37 +619,19 @@ describe("README Message Dispatch", () => {
 });
 
 // ============================================================================
-// README — Modes section: local actor with genuine outer-scope reference
+// README — Execution model: worker default
 // ============================================================================
 
-describe("README Modes", () => {
-  it("local actor closes over outer scope (object, not inlined const)", async () => {
+describe("README Execution model", () => {
+  it("defaults to a worker", async () => {
     const supervisor = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 5, boxSize: "1mb" },
       timeouts: { defaultLeaseMs: 5000 },
     });
 
-    const config = { prefix: "hello", suffix: "!" };
-    const greeter = supervisor.spawn((self, msg) => {
-      match(msg as { msg: string; data?: string }, {
-        greet: (m) => self.emit("greeted", { text: `${config.prefix} ${m.data}${config.suffix}` }),
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
-      });
-    });
-
-    const text = await new Promise<string>((resolve) => {
-      const skipped: string[] = [];
-      greeter.subscribe((msg) => {
-        match(msg, {
-          greeted: (m) => resolve((m.data as { text: string }).text),
-          _: (u) => skipped.push(u.msg),
-        });
-      });
-      greeter.receive({ msg: "greet", data: "world" });
-    });
-    expect(text).toBe("hello world!");
-    expect(config.prefix).toBe("hello");
+    const actor = supervisor.spawn((self) => self.emit("ready", {}));
+    expect(actor.address.actor).toBe(actor.id);
 
     await supervisor.shutdown();
   });
@@ -662,7 +644,7 @@ describe("README Modes", () => {
 describe("README Tasks", () => {
   it("task settles with envelope; abortTask cancels; failure keeps actor alive", async () => {
     const supervisor = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 5000 },
     });
@@ -738,7 +720,7 @@ describe("README Tasks", () => {
 describe("README Addressing", () => {
   it("named address resolves and unclustered remote nodes are rejected", async () => {
     const supervisor = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
@@ -784,7 +766,7 @@ describe("README Clusters & Remote", () => {
     });
     await cluster.ready();
 
-    const supervisor = createSupervisor({ node: "node-a", cluster, maxActors: 10 });
+    const supervisor = createSupervisor({ node: "node-a", cluster, maxActors: 32 });
     const echo = supervisor.spawn((self, msg) => {
       match(msg as Message, {
         ping: (m) => self.emit("pong", m.data),
@@ -806,7 +788,7 @@ describe("README Clusters & Remote", () => {
 
 describe("README Request / Response", () => {
   it("requests a reply with ctx.reply", async () => {
-    const supervisor = createSupervisor({ maxActors: 10 });
+    const supervisor = createSupervisor({ maxActors: 32 });
     const echo = supervisor.spawn((_self, msg, ctx) => {
       match(msg as Message, {
         greet: (m) => ctx.reply(m, { text: `hi ${(m.data as { name: string }).name}` }),
@@ -824,15 +806,16 @@ describe("README Request / Response", () => {
 
 describe("README Fan-out", () => {
   it("collects and reduces replies at the originator", async () => {
-    const supervisor = createSupervisor({ maxActors: 10 });
+    const supervisor = createSupervisor({ maxActors: 32 });
     const workers = [1, 2].map((n) => supervisor.spawn((_self, msg, ctx) => {
       match(msg as Message, {
-        work: (m) => ctx.reply(m, { n }),
+        work: (m) => ctx.reply(m, { n: (m.data as { n: number }).n }),
         _: () => {},
       });
     }, { name: `worker-${n}` }));
 
     const report = await supervisor.fanOut(workers, "work", {
+      dataFor: (_target, index) => ({ n: index + 1 }),
       reduce: (replies) => replies.reduce((sum, r) => sum + (r.data as { n: number }).n, 0),
     });
 
@@ -856,14 +839,18 @@ describe("README Capabilities", () => {
     };
     const readDb = createCapability({ resource: "db", methods: ["query"], maxUses: 10 });
     const supervisor = createSupervisor({
-      maxActors: 10,
+      maxActors: 32,
       resources,
       capabilities: { enforce: true },
     });
 
     const reader = supervisor.spawn(async (self, _msg, ctx) => {
-      const result = await safeTry(() => ctx.resources.db!.query!({}));
-      self.emit("result", { ok: result.isOk });
+      try {
+        await ctx.resources.db!.query!({});
+        self.emit("result", { ok: true });
+      } catch {
+        self.emit("result", { ok: false });
+      }
     }, { name: "reader", capabilities: [readDb] });
 
     const result = new Promise<boolean>((resolve) => {
@@ -885,7 +872,7 @@ describe("README Data refs", () => {
     });
     await cluster.ready();
 
-    const supervisor = createSupervisor({ node: "node-a", cluster, maxActors: 10 });
+    const supervisor = createSupervisor({ node: "node-a", cluster, maxActors: 32 });
     const put = await supervisor.data.put({ report: "..." });
     expect(put.isOk).toBe(true);
     if (put.isOk) {
@@ -914,7 +901,7 @@ describe("README Scheduling", () => {
 describe("README Persistence", () => {
   it("persists actor state through ctx.state", async () => {
     const store = createStore({ path: ":memory:" });
-    const supervisor = createSupervisor({ node: "a", store, maxActors: 10 });
+    const supervisor = createSupervisor({ node: "a", store, maxActors: 32 });
 
     const counter = supervisor.spawn(async (self, _msg, ctx) => {
       await ctx.state.set("count", 1);

@@ -8,7 +8,7 @@ Imagine you have a function that processes a file. It works. Then one day it han
 
 In a standard JavaScript runtime, you have no way to stop it. No way to reclaim the memory. No way to know what went wrong. You restart the process and hope it does not happen again.
 
-Future changes this. Every piece of work runs in its own threads called actors with its own memory. If it hangs, you kill it on demand like a trigger, the thread dies, memory is freed, and the rest of your system keeps running. You can do this from anywhere: a timeout, a user action, a monitoring signal. The actor stops, resources clean up, and nothing else is affected.
+Future changes this. Every actor runs in its own worker thread with its own mailbox, heap, and lifecycle. If it hangs, you kill it on demand like a trigger, the thread dies, memory is freed, and the rest of your system keeps running. You can do this from anywhere: a timeout, a user action, a monitoring signal. The actor stops, resources clean up, and nothing else is affected. When work needs an OS process boundary, declare it with `createVm` instead.
 
 Future makes sure the actors are light and pretty optimized so the system doesn't become so memory hungry and we lose the benefits of doing all this to begin with. This is achieved via 2 tier communication mechanisms between actors where 1 is lighter and default and 2 is zero copy shared immuatable memory strategy which maximum optimization and control and predictable scaling.
 
@@ -21,6 +21,23 @@ bun add @nilejs/future
 ```
 
 Requires Bun 1.4.5 or newer. TypeScript 7 is the development toolchain; TypeScript 5.9.3 or newer is supported as a peer.
+
+## Execution model
+
+An actor is a worker thread with its own mailbox, address, state, and lifecycle.
+The function you pass to `spawn` is the actor body. The runtime serializes it
+into the worker, owns the mailbox, and supervises it.
+
+Actor state moves through messages and `self`/`ctx`. The body cannot capture
+outer variables; worker serialization removes them. Keep state in the message or
+context.
+
+One supervisor is one cluster node. `maxActors` is its worker budget, one of
+`2`, `4`, `8`, `16`, or `32`, defaulting to the machine's usable parallelism
+rounded up to that set. Run more clusters by creating more supervisor nodes.
+
+When work needs an OS process boundary, declare it with `createVm`. The isolation
+level is fixed at spawn; moving to a stricter level means a new declaration.
 
 ## One actor
 
@@ -46,17 +63,16 @@ greeter.subscribe((msg) => {
 greeter.receive({ msg: "greet", data: { name: "Ada" } });
 ```
 
-Local actors are the default. Their callbacks keep lexical scope, so closures,
-objects, and functions work. A message enters through `receive`. Results leave
-through `self.emit` or a reply.
+Actors run in worker threads. The body receives each message with `self` and
+`ctx`. Results leave through `self.emit` or a reply.
 
 ## At a glance
 
 | Feature | What it gives you |
 |---|---|
-| Local actors | In-process callbacks with closures. The default |
-| Worker actors | One isolated thread per actor, serialized callback, independently stoppable |
-| OS process VMs | A separate process for code you cannot trust, heavier than a worker |
+| Worker actors | One worker thread per actor. The default |
+| OS process VMs | The same body declared in a separate process for code you cannot trust |
+| Actor caps | `2`, `4`, `8`, `16`, or `32` workers per supervisor node |
 | Clusters | Connect runtimes over Socket.IO or HTTP |
 | Tier 1 messages | Small JSON signals and directed messages |
 | Tier 2 shared memory | Zero-copy immutable payloads for large data, local to one runtime |
@@ -71,20 +87,14 @@ through `self.emit` or a reply.
 
 ## Isolation levels
 
-| Level | Runs in | Scope | Stop behavior |
+| Level | Runs in | State boundary | Stop behavior |
 |---|---|---|---|
-| Local | The calling process | Full lexical scope | A throw ends the actor |
-| Worker | Its own thread | Serialized callback, no outer scope | The thread stops, memory is reclaimed |
-| VM | Its own OS process | Serialized callback, no outer scope | Closing the VM reclaims the process |
+| Worker | Its own thread | Serialized body; no outer variables | The thread stops, memory is reclaimed |
+| VM | Its own OS process | Serialized body; no outer variables | Closing the VM reclaims the process |
 
-```typescript
-const isolated = supervisor.spawn(async (self, msg) => {
-  self.emit("done", { value: String(msg) });
-}, { mode: "worker" });
-```
-
-Start with local actors. Use a worker when you need a fault boundary. Use
-`createVm` for code you cannot trust at all.
+Every supervisor actor is a worker. Use `createVm` when code needs an OS process
+boundary. The isolation level is fixed when the actor spawns; a body with no
+outer captures works unchanged at the stricter level.
 
 ```typescript
 import { createVm } from "@nilejs/future";
@@ -112,7 +122,7 @@ const sent = await ctx.send(other, "ping", { n: 1 });
 ```
 
 Tier 1 messages are JSON, small, and work across a cluster. `self.emit` reaches
-subscribers. `ctx.send` reaches one actor's callback.
+subscribers. `ctx.send` delivers to one actor body.
 
 ### Tier 2: shared memory
 
@@ -134,12 +144,12 @@ if (msg.handle) {
 
 Tier 2 payloads live in shared memory, are immutable after commit, and are free
 to read. They stay inside one runtime. Use them for buffers, documents, and
-model output read by local actors.
+model output read by actors on the same node.
 
 ## Remote actors
 
 Remote messaging is declared once with a cluster. After binding, `send` and
-`request` take the same actor handles you use locally.
+`request` take the same actor handles on any node.
 
 ```typescript
 import { createClusterGroup, createSupervisor } from "@nilejs/future";
@@ -241,7 +251,7 @@ resources on one supervisor.
 
 ```typescript
 // Supervisor
-const actor = supervisor.spawn(callback, { name, mode, cluster, capabilities });
+const actor = supervisor.spawn(callback, { name, cluster, capabilities });
 await supervisor.send(actor, "msg", data);
 await supervisor.request(actor, "msg", data, { timeoutMs });
 await supervisor.fanOut(actors, "msg", options);
@@ -313,7 +323,8 @@ Results depend on the machine. Close other heavy programs before running.
 
 ## Constraints
 
-- Local callbacks keep closures. Worker and VM callbacks cannot capture outer values.
+- Actor bodies cannot capture outer variables. State arrives through messages,
+  `self`, or `ctx`.
 - Tier 2 shared memory stays inside one runtime. Remote payloads are JSON.
 - Message data must be cloneable.
 - Resource methods declare input and output validation.
@@ -323,7 +334,7 @@ Results depend on the machine. Close other heavy programs before running.
 
 ## Deep Dives
 
-- [Architecture](https://github.com/nile-js/future/blob/main/docs/architecture.md): Worker model, memory pool, state machine, performance
+- [Architecture](https://github.com/nile-js/future/blob/main/docs/architecture.md): Execution model, memory pool, state machine, performance
 - [Shared Memory](https://github.com/nile-js/future/blob/main/docs/shared-memory.md): Tier 2, write, read, release, leases
 - [Supervision](https://github.com/nile-js/future/blob/main/docs/supervision.md): Strategies, groups, linking, monitoring, termination
 - [Diagnostics](https://github.com/nile-js/future/blob/main/docs/diagnostics.md): Configuration, sampling, metrics

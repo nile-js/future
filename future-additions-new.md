@@ -30,15 +30,15 @@ Before implementing any addition:
 
 ## Decision
 
-`spawn()` supports three actor placements:
+`spawn()` runs a worker actor. Stricter placement is a process VM, and remote actors are reached through a cluster.
 
 ```text
-local
 worker
-remote
+vm (createVm)
+remote (cluster)
 ```
 
-All three use the same actor/message semantics.
+All placements use the same actor/message semantics.
 
 ## Why
 
@@ -52,39 +52,26 @@ without changing the fundamental actor programming model.
 
 Placement determines **where execution happens**, not what an actor is.
 
-## Local Actor
+## Worker Actor
 
-A local actor is a normal function with actor semantics.
+Every supervisor actor is a normal function with actor semantics, serialized into its own worker thread.
 
 It:
 
-* runs in the local runtime
-* retains normal lexical/closure access
+* runs in a dedicated worker thread
+* has no outer lexical/closure access
 * has actor identity
 * participates in message handling
 * participates in lifecycle and supervision
-* can communicate with worker and remote actors
+* can communicate with same-node and remote actors
 
-Local actors exist primarily to provide lightweight actor semantics for ordinary application logic.
-
-## Worker Actor
-
-Worker actors retain the existing isolated worker execution model.
-
-They:
-
-* execute behind a worker boundary
-* do not access the parent's lexical scope
-* can be independently terminated
-* provide the hard execution/fault boundary
-
-Worker isolation must not be weakened merely to make the actor API uniform.
+Workers are the only supervisor actor placement. VM adds a process boundary for untrusted code, and remote actors are reached through a cluster. Actor isolation must not be weakened merely to make the API uniform.
 
 ## Remote Actor
 
 A remote actor represents an actor hosted by another Future runtime.
 
-The caller does not need to know whether the remote actor is implemented as a local or worker actor on its host.
+The caller does not need to know which node hosts the actor; the remote actor is a worker on its host.
 
 ## Where
 
@@ -108,12 +95,12 @@ The exact implementation seam must be established by inspecting the current sour
 
 ## Do Not
 
-* Create separate fundamental actor abstractions for local/worker/remote.
-* Make local actors secretly create workers.
-* Give worker actors parent lexical scope.
+* Create separate fundamental actor abstractions for worker/VM/remote.
+* Add an in-process actor path; workers are the only supervisor actor placement.
+* Give actor bodies parent lexical scope.
 * Make remote actors remote JavaScript objects.
 * Leak placement-specific semantics into application messages.
-* Create `spawnLocal`, `spawnWorker`, and `spawnRemote` unless repository inspection proves the existing API cannot express placement cleanly.
+* Create `spawnWorker`, `spawnVm`, and `spawnRemote`; use `spawn` for workers, `createVm` for a process, and a cluster for remote actors.
 
 ---
 
@@ -981,7 +968,7 @@ These must remain implementation techniques.
 
 ## Decision
 
-Local, worker, and remote actors integrate with Future's existing supervision/lifecycle mechanisms.
+Worker, VM, and remote actors integrate with Future's existing supervision/lifecycle mechanisms.
 
 ## Why
 
@@ -1176,7 +1163,7 @@ Initial order:
 
 ```text
 Phase 1
-Local actor semantics
+Worker actor semantics
         ↓
 Phase 2
 Actor-owned SuperPromises
@@ -1296,7 +1283,7 @@ The resulting architecture should preserve this hierarchy:
                            │
               ┌────────────┼────────────┐
               │            │            │
-            Local        Worker       Remote
+            Worker        VM         Remote
               │            │            │
               └────────────┼────────────┘
                            │
@@ -1332,9 +1319,9 @@ The resulting architecture should preserve this hierarchy:
 
 The following are architectural invariants.
 
-1. **One actor model across local, worker, and remote placement.**
-2. **Local actors retain lexical scope.**
-3. **Worker actors retain the hard execution/fault boundary.**
+1. **One actor model across worker, VM, and remote placement.**
+2. **Actor bodies have no outer lexical scope.**
+3. **Worker actors retain the hard execution/fault boundary; VM adds a process boundary.**
 4. **SuperPromise is computation, not an actor replacement.**
 5. **Promise failure does not inherently terminate execution.**
 6. **Remote actors communicate through messages.**
@@ -1367,7 +1354,7 @@ The objective is **not** to build all of these systems inside Future.
 The objective is to make Future's existing actor runtime capable of naturally growing into:
 
 ```text
-local computation
+single-node computation
       ↓
 isolated computation
       ↓

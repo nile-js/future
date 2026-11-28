@@ -16,7 +16,7 @@
  * per-actor isolation at thread cost.
  *
  * The VM is deliberately simple: NO actors, NO spawn, NO groups, NO links,
- * NO supervision, NO Tier 2, NO memory pool. One callback, one subprocess,
+ * NO supervision, NO Tier 2, NO memory pool. One actor body, one subprocess,
  * send + receive. Limited by design to prevent overuse.
  *
  * @example

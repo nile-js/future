@@ -1,6 +1,6 @@
 /**
  * Shared buffer/format utilities for actor contexts (ctx.fmt).
- * Moved out of worker-bootstrap so main-thread (local-mode) contexts share
+ * Moved out of worker-bootstrap so the worker bootstrap and tests share
  * the exact same encode/decode/alloc semantics — no duplicated behavior.
  * @module fmt-utils
  */

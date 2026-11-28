@@ -4,11 +4,13 @@
 
 ## Intent
 
-Document the internal architecture of future: the worker execution model, memory pool design, state machine, performance characteristics, and integration with slang-ts.
+Document the internal architecture of future: worker-thread actor execution, VM processes, actor caps, memory pool design, state machine, performance characteristics, and integration with slang-ts.
 
 ## Responsibilities
 
-- Worker thread execution and callback serialization
+- Worker-thread actor execution and VM processes
+- Serialized actor bodies for worker and VM
+- Actor caps per supervisor node
 - Shared memory pool management (data boxes, no state board)
 - State machine (FREE to WRITING to READY to FREE)
 - Performance characteristics and isolation guarantees
@@ -20,14 +22,18 @@ Document the internal architecture of future: the worker execution model, memory
 - Does not cover supervision strategies (see [Supervision](https://github.com/nile-js/future/blob/main/docs/supervision.md))
 - Does not cover diagnostics configuration (see [Diagnostics](https://github.com/nile-js/future/blob/main/docs/diagnostics.md))
 
-## Worker Model
+## Execution Model
 
-Actors run in dedicated worker threads. The supervisor serializes each actor callback string via `fn.toString()` and sends it to a worker bootstrap file. The worker reconstructs the callback using `new Function('return ' + serialized)()`.
+An actor is a mailbox-driven unit of execution with its own address, lifecycle, and supervision record. The function passed to `spawn` is its body.
+
+Every supervisor actor runs in its own worker thread. The supervisor serializes the body with `fn.toString()` and sends it to a worker bootstrap file. The worker reconstructs the body with `new Function('return ' + serialized)()`. `createVm` declares it in an OS process through the same serialization. An actor's isolation level is fixed at spawn; moving to a stricter level means a new declaration.
+
+A supervisor node, one cluster member, allows 2, 4, 8, 16, or 32 user actors. The default is the machine's usable parallelism rounded up to that set. The hidden data actor is outside the budget. Additional clusters run as additional supervisor nodes with their own caps.
 
 Key properties:
-- Outer scope is lost by design. All state must be passed via message or accessed through context.
+- Actor bodies are closure-free: serialization removes outer variables, so state arrives through the message, `self`, and `ctx`.
 - The worker bootstrap file is at `src/future/worker-bootstrap.ts`
-- Callback validation: both the initial worker init and child spawn requests validate callback strings against dangerous patterns (`require(`, `process`, `globalThis`, `import(`, `eval(`, `Function(`)) before evaluation. This prevents code injection.
+- Body validation: both the initial worker init and child spawn requests validate serialized bodies against dangerous patterns (`require(`, `process`, `globalThis`, `import(`, `eval(`, `Function(`)) before evaluation. This prevents code injection.
 - Worker crash detection: `worker.on("exit")` and `worker.on("error")` handlers in the spawn path automatically terminate the actor and clean up resources if the worker thread crashes (uncaught exception, OOM, segfault).
 
 ## Memory Pool
@@ -75,7 +81,7 @@ All transitions are deterministic and managed by the supervisor in response to w
 ## Performance Characteristics
 
 **Concurrency Model:**
-- N isolated threads with their own event loops
+- Every actor gets its own worker thread and event loop; VMs get their own process.
 - Write-once shared memory removes atomic contention entirely
 - No CAS operations on the SAB
 - Box state tracked in plain `BoxEntry[]` objects on the supervisor side
@@ -86,10 +92,10 @@ All transitions are deterministic and managed by the supervisor in response to w
 - Supervision strategies control failure blast radius
 - Linking enables cascading termination for dependent actors
 - Monitoring provides failure notification without forced termination
-- Resource isolation prevents main-thread crashes from affecting actors
+- Worker and VM isolation keeps actor crashes away from the main process.
 
 **Isolation Guarantees:**
-- Each actor runs in a separate thread with isolated memory space
+- Worker and VM actors run with serialized bodies in a separate thread or process.
 - Resource access mediated through serialized intent packets
 - Immutable shared memory after commit
 - Actor termination includes guaranteed buffer cleanup
@@ -111,8 +117,8 @@ future re-exports [slang-ts](https://github.com/Hussseinkizz/slang), an external
 > (explicit export wins over the star-re-export). slang-ts's Result/Option
 > `match` stays importable directly from `"slang-ts"`.
 
-All `ctx.write()` calls return `Result<Lock, string>`. Inside a worker, helper
-functions are not in scope (callbacks are serialized), so handle the result
+All `ctx.write()` calls return `Result<Lock, string>`. Inside a worker or VM,
+helper functions are not in scope (the body is serialized), so handle the result
 with plain checks:
 
 ```typescript
@@ -125,7 +131,7 @@ if (writeResult.isOk) {
 ```
 
 Message dispatch: `Message` objects carry a `msg` tag field. Use future's
-`match`. Inside serialized worker callbacks it is a bare global, as is
+`match`. Inside serialized worker and VM bodies it is a bare global, as is
 `ctx.match`, since no import is possible there. On the main thread, import it:
 
 ```typescript

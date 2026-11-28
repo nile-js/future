@@ -1,5 +1,6 @@
 import type { Result } from "slang-ts";
 import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
+import type { MaxActors } from "./limits";
 
 /** Unique actor identifier — string for debuggability and hash-map keys */
 export type ActorId = string;
@@ -10,7 +11,7 @@ export type ActorId = string;
  * `actor` is the stable `ActorConfig.name` when set, else the instance id.
  */
 export type ActorAddress = {
-  /** Cluster scope — absent for local-only actors. Opaque to user code. */
+  /** Cluster scope — absent for unclustered actors. Opaque to user code. */
   readonly cluster?: string;
   readonly node: string;
   readonly actor: string;
@@ -444,8 +445,15 @@ export type MatchReturn<M, P extends MatchHandlers<M>> = {
 /** Signature of the `match` message-dispatch helper (imported, ctx, or worker global). */
 export type MatchFn = <M, P extends MatchHandlers<M>>(msg: M, handlers: P) => MatchReturn<M, P>;
 
-/** Actor callback — serialized to worker, no outer scope. */
-
+/**
+ * Actor body. The runtime gives it a mailbox, address, lifecycle, and
+ * supervision, and runs it in its own worker thread.
+ *
+ * The body is serialized into the worker, so outer variables are unavailable.
+ * State arrives through the message, `self`, or `ctx`.
+ *
+ * VM bodies use the same serialization through `createVm`.
+ */
 export type ActorCallback = (self: ActorSelf, msg: unknown, ctx: ActorContext) => void | Promise<void>;
 
 /** ActorRef — main-thread handle to a running actor. read/release are synchronous. */
@@ -475,16 +483,7 @@ export type ActorConfig = {
   readonly capabilities?: readonly Capability[];
   /** @internal Framework-owned actors (data cache) bypass the maxActors budget. */
   readonly internal?: boolean;
-  /**
-   * Execution mode — where the actor runs. `local` (default) runs the callback
-   * in-process with full lexical scope; `worker` serializes it into an isolated
-   * worker thread; `remote` (Phase 4, throws until implemented).
-   */
-  readonly mode?: ActorMode;
 };
-
-/** Actor execution mode: local (in-process, default), worker (isolated thread), remote (future). */
-export type ActorMode = "local" | "worker" | "remote";
 
 /** Strategy — controls failure blast radius: one-for-one, one-for-all, rest-for-one */
 export type SupervisionStrategy = "one-for-one" | "one-for-all" | "rest-for-one";
@@ -553,8 +552,11 @@ export type DiagnosticsConfig = {
 };
 /** Supervisor config — core settings for actor system. */
 export type SupervisorConfig = {
-  /** Default 100. */
-  readonly maxActors?: number;
+  /**
+   * Worker budget for this supervisor node. One of 2, 4, 8, 16, or 32.
+   * Defaults to the machine's usable parallelism rounded up to that set.
+   */
+  readonly maxActors?: MaxActors;
   /** Defaults to `{ poolSize: 8, boxSize: "1mb" }`. */
   readonly memory?: MemoryConfig;
   /** Node identity used in `ActorAddress.node`. Defaults to a generated id. */
@@ -626,7 +628,11 @@ export type SupervisorDiagnostics = {
 export type WorkerInitPayload = {
   readonly type: "INIT"; readonly callback: string;
   /** `memory` is always resolved to concrete numbers by the supervisor. */
-  readonly config: { readonly memory: MemoryConfig; readonly timeouts?: TimeoutConfig };
+  readonly config: {
+    readonly memory: MemoryConfig; readonly timeouts?: TimeoutConfig;
+    /** Present only for the hidden data actor. */
+    readonly dataCache?: { readonly maxEntries?: number; readonly ttlMs?: number; readonly maxBytes?: number };
+  };
   readonly actorId: ActorId;
   readonly address: ActorAddress;
   /** Cluster name inherited by children spawned from this worker. */
@@ -634,7 +640,7 @@ export type WorkerInitPayload = {
   /** Address of the supervisor's hidden data actor (Phase 8). */
   readonly dataActor?: ActorAddress;
 };
-/** Worker spawn payload — delivers initial message to actor callback. */
+/** Worker spawn payload — delivers the initial message to the actor body. */
 export type WorkerSpawnPayload = { readonly type: "SPAWN"; readonly data: unknown };
 /** Worker control messages — lifecycle management (INIT, SPAWN, TERMINATE). */
 export type WorkerControlMessage = WorkerInitPayload | WorkerSpawnPayload | { readonly type: "TERMINATE" };
@@ -772,13 +778,6 @@ export type InternalActorState = {
   readonly subscribers: Set<(msg: Message) => void>;
   readonly linkedActors: Set<ActorId>; readonly monitoredActors: Set<ActorId>;
   terminated: boolean; terminationReason?: string;
-  /** Local-mode runtime — present only for `mode: "local"` actors. */
-  local?: LocalActorRuntime;
-  /**
-   * Actor-owned SuperPromises by task name (local mode only — worker tasks
-   * live in the worker and die with it). Aborted + cleared on terminate.
-   */
-  readonly ownedTasks: Map<string, SuperPromise<unknown>>;
 };
 
 /**
@@ -789,16 +788,6 @@ export type TaskSettled = {
   readonly name: string; readonly ok: boolean; readonly value?: unknown; readonly error?: string;
 };
 
-/** In-process runtime for local-mode actors: pump + callback + ctx. */
-export type LocalActorRuntime = {
-  readonly callback: ActorCallback;
-  readonly self: ActorSelf;
-  readonly ctx: ActorContext;
-  /** Enqueue a Tier 1 message for async pump delivery. */
-  readonly enqueue: (msg: unknown) => void;
-  /** Deliver a Tier 2 inbox message to the callback. */
-  readonly deliverInbox: (msg: Message) => void;
-};
 /** Pending resource request — bridges async worker request to main-thread handler. */
 export type PendingResourceRequest = {
   readonly resolve: (value: unknown) => void; readonly reject: (error: string) => void;

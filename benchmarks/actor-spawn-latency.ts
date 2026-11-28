@@ -8,7 +8,7 @@ import { createSupervisor } from "../src/future/supervisor";
 
 export async function actorSpawnLatency(): Promise<BenchResult> {
   const sup = createSupervisor({
-    maxActors: 50,
+    maxActors: 32,
     memory: { poolSize: 2, boxSize: 64 },
     timeouts: { defaultLeaseMs: 5000 },
   });
@@ -16,7 +16,7 @@ export async function actorSpawnLatency(): Promise<BenchResult> {
   const result = await bench("actor: spawn + first signal", async () => {
     const actor = sup.spawn(async (self) => {
       self.emit("ready");
-    }, { mode: "worker" });
+    });
 
     await new Promise<void>((resolve) => {
       const unsub = actor.subscribe((msg) => {

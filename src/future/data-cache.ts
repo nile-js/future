@@ -15,16 +15,18 @@ export type CacheGetResult =
  * Bounded JSON cache used by data refs (Phase 8). Values are serialized so a
  * ref can be resolved on another node without sharing memory.
  */
-export function createDataCache(options: {
-  readonly maxEntries?: number;
-  readonly ttlMs?: number;
-  readonly maxBytes?: number;
-}): {
+export type DataCache = {
   readonly put: (key: string, value: unknown, ttlMs?: number) => CachePutResult;
   readonly get: (key: string) => CacheGetResult;
   readonly delete: (key: string) => boolean;
   readonly size: () => number;
-} {
+};
+
+export function createDataCache(options: {
+  readonly maxEntries?: number;
+  readonly ttlMs?: number;
+  readonly maxBytes?: number;
+}): DataCache {
   const maxEntries = options.maxEntries ?? 1000;
   const defaultTtlMs = options.ttlMs ?? 300_000;
   const maxBytes = options.maxBytes ?? 1_048_576;

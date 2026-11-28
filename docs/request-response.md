@@ -22,7 +22,7 @@ if (greeting.isOk) {
 }
 ```
 
-Inside a callback:
+Inside an actor body:
 
 ```typescript
 const reply = await ctx.request(other, "ping", { n: 1 });

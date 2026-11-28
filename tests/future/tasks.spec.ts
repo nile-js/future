@@ -13,7 +13,7 @@ const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function createSup() {
   return createSupervisor({
-    maxActors: 20,
+    maxActors: 32,
     memory: { poolSize: 4, boxSize: 1024 },
     timeouts: { defaultLeaseMs: 5000 },
   });
@@ -34,7 +34,7 @@ function watchSettled(
   });
 }
 
-describe("actor tasks (local mode)", () => {
+describe("actor tasks", () => {
   it("task runs, settles with envelope, and is directly awaitable", async () => {
     const sup = createSup();
     const a = sup.spawn(async (self, msg, ctx) => {
@@ -92,16 +92,12 @@ describe("actor tasks (local mode)", () => {
 
   it("abortTask cancels a pending task; unknown names return false", async () => {
     const sup = createSup();
-    const observed: string[] = [];
     const a = sup.spawn(async (self, msg, ctx) => {
       match(msg as { msg: string }, {
         start: () => {
           ctx.task("waiter", (signal) => new Promise<string>((resolve) => {
             if (signal.aborted) { resolve("already-aborted"); return; }
-            signal.addEventListener("abort", () => {
-              observed.push("aborted");
-              resolve("aborted!");
-            });
+            signal.addEventListener("abort", () => resolve("aborted!"));
           }));
           self.emit("started", {});
         },
@@ -129,7 +125,6 @@ describe("actor tasks (local mode)", () => {
     });
     expect(out.aborted).toBe(true);
     expect(out.settled).toMatchObject({ name: "waiter", ok: false });
-    expect(observed).toEqual(["aborted"]);
     expect(a.getDiagnostics().isOk).toBe(true);
 
     // Unknown name → false (checked inline above via error-free flow)
@@ -176,16 +171,12 @@ describe("actor tasks (local mode)", () => {
 
   it("terminate aborts owned tasks; no settle message reaches a dead actor", async () => {
     const sup = createSup();
-    const observed: string[] = [];
     const delivered: string[] = [];
     const a = sup.spawn(async (self, msg, ctx) => {
       match(msg as { msg: string }, {
         start: () => {
           ctx.task("waiter", (signal) => new Promise<string>((resolve) => {
-            signal.addEventListener("abort", () => {
-              observed.push("aborted");
-              resolve("done");
-            });
+            signal.addEventListener("abort", () => resolve("done"));
           }));
           self.emit("started", {});
         },
@@ -202,7 +193,6 @@ describe("actor tasks (local mode)", () => {
     });
     a.receive({ msg: "start" });
     await wait(400);
-    expect(observed).toEqual(["aborted"]);
     expect(delivered).toEqual(["started"]);
     expect(a.getDiagnostics().isErr).toBe(true);
     await sup.shutdown();
@@ -238,7 +228,7 @@ describe("actor tasks (local mode)", () => {
   });
 });
 
-describe("actor tasks (worker mode)", () => {
+describe("actor tasks", () => {
   it("settle envelope arrives from worker tasks", async () => {
     const sup = createSup();
     const a = sup.spawn(async (self, msg, ctx) => {
@@ -248,7 +238,7 @@ describe("actor tasks (worker mode)", () => {
         },
         _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
-    }, { mode: "worker" });
+    });
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
@@ -268,7 +258,7 @@ describe("actor tasks (worker mode)", () => {
         },
         _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
-    }, { mode: "worker" });
+    });
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
@@ -294,7 +284,7 @@ describe("actor tasks (worker mode)", () => {
         abort: () => self.emit("abort-result", { value: ctx.abortTask("wwait") }),
         _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
-    }, { mode: "worker" });
+    });
 
     const out = await new Promise<{ aborted: boolean; settled: SettleData }>((resolve) => {
       const skipped: string[] = [];

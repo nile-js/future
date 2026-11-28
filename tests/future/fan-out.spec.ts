@@ -30,7 +30,7 @@ async function freePort(): Promise<number> {
 }
 
 function createSup(node: string, cluster?: ClusterGroup): Supervisor {
-  return createSupervisor({ node, cluster, maxActors: 30 });
+  return createSupervisor({ node, cluster, maxActors: 32 });
 }
 
 async function stop(...parts: Array<Supervisor | ClusterGroup>): Promise<void> {
@@ -71,9 +71,12 @@ async function httpPair() {
   return { a, b };
 }
 
-const worker = (index: number) => (_self: ActorSelf, msg: unknown, ctx: ActorContext): void => {
+const worker = () => (_self: ActorSelf, msg: unknown, ctx: ActorContext): void => {
   match(msg as Message, {
-    work: (m) => ctx.reply(m, { index, got: m.data }),
+    work: (m) => ctx.reply(m, {
+      index: (m.data as { shard?: number })?.shard,
+      got: m.data,
+    }),
     _: () => {},
   });
 };
@@ -81,7 +84,7 @@ const worker = (index: number) => (_self: ActorSelf, msg: unknown, ctx: ActorCon
 describe("local fan-out", () => {
   it("collects ordered per-target results", async () => {
     const sup = createSup("a");
-    const targets = [0, 1, 2].map((i) => sup.spawn(worker(i), { name: `w${i}` }));
+    const targets = [0, 1, 2].map((i) => sup.spawn(worker(), { name: `w${i}` }));
 
     const report = await sup.fanOut(targets, "work", {
       dataFor: (_target, index) => ({ shard: index }),
@@ -102,11 +105,11 @@ describe("local fan-out", () => {
 
   it("captures mixed failures without rejecting", async () => {
     const sup = createSup("a");
-    const ok = sup.spawn(worker(0), { name: "ok" });
+    const ok = sup.spawn(worker(), { name: "ok" });
     const silent = sup.spawn(() => {}, { name: "silent" });
     const missing: ActorAddress = { node: sup.node, actor: "missing" };
 
-    const report = await sup.fanOut([ok, silent, missing], "work", { timeoutMs: 60 });
+    const report = await sup.fanOut([ok, silent, missing], "work", { timeoutMs: 500 });
 
     expect(report.fulfilled).toBe(1);
     expect(report.failed).toBe(2);
@@ -121,13 +124,14 @@ describe("local fan-out", () => {
     const sup = createSup("a");
     const targets = [1, 2, 3].map((n) => sup.spawn((_self, msg, ctx) => {
       match(msg as Message, {
-        work: (m) => ctx.reply(m, { n }),
+        work: (m) => ctx.reply(m, { n: (m.data as { n: number }).n }),
         _: () => {},
       });
     }, { name: `n${n}` }));
 
     const report = await sup.fanOut(targets, "work", {
       timeoutMs: 500,
+      dataFor: (_target, index) => ({ n: index + 1 }),
       reduce: (replies) => replies.reduce((sum, r) => sum + (r.data as { n: number }).n, 0),
     });
 
@@ -135,6 +139,7 @@ describe("local fan-out", () => {
 
     const throwing = await sup.fanOut(targets, "work", {
       timeoutMs: 500,
+      dataFor: (_target, index) => ({ n: index + 1 }),
       reduce: () => { throw new Error("reducer broke"); },
     });
     expect(throwing.reduced).toBeUndefined();
@@ -146,26 +151,27 @@ describe("local fan-out", () => {
 
   it("honors the concurrency limit", async () => {
     const sup = createSup("a");
-    let active = 0;
-    let maxActive = 0;
 
     const targets = [0, 1, 2, 3].map((i) => sup.spawn(async (_self, msg, ctx) => {
       match(msg as Message, {
         work: async (m) => {
-          active++;
-          maxActive = Math.max(maxActive, active);
-          await wait(20);
-          active--;
-          ctx.reply(m, { i });
+          await new Promise<void>((resolve) => setTimeout(resolve, 40));
+          ctx.reply(m, { i: (m.data as { i: number }).i });
         },
         _: () => {},
       });
     }, { name: `w${i}` }));
 
-    const report = await sup.fanOut(targets, "work", { concurrency: 2, timeoutMs: 1000 });
+    const started = Date.now();
+    const report = await sup.fanOut(targets, "work", {
+      concurrency: 2,
+      timeoutMs: 1000,
+      dataFor: (_target, index) => ({ i: index }),
+    });
+    const elapsed = Date.now() - started;
 
     expect(report.fulfilled).toBe(4);
-    expect(maxActive).toBe(2);
+    expect(elapsed).toBeGreaterThanOrEqual(70);
 
     await stop(sup);
   });
@@ -191,7 +197,7 @@ describe("local fan-out", () => {
 
   it("rejects invalid concurrency", async () => {
     const sup = createSup("a");
-    const target = sup.spawn(worker(0), { name: "w" });
+    const target = sup.spawn(worker(), { name: "w" });
 
     await expect(sup.fanOut([target], "work", { concurrency: 0 })).rejects.toThrow(/concurrency/);
 
@@ -202,7 +208,7 @@ describe("local fan-out", () => {
 describe("worker and remote fan-out", () => {
   it("worker caller fans out to local actors", async () => {
     const sup = createSup("a");
-    const targets = [0, 1].map((i) => sup.spawn(worker(i), { name: `w${i}` }));
+    const targets = [0, 1].map((i) => sup.spawn(worker(), { name: `w${i}` }));
     const caller = sup.spawn(async (self, msg, ctx) => {
       match(msg as { msg: string; data: { targets: ActorAddress[] } }, {
         go: async (m) => {
@@ -214,7 +220,7 @@ describe("worker and remote fan-out", () => {
         },
         _: () => {},
       });
-    }, { name: "caller", mode: "worker" });
+    }, { name: "caller" });
 
     const result = new Promise<{ fulfilled: number; failed: number }>((resolve) => {
       caller.subscribe((m) => { if (m.msg === "report") resolve(m.data as { fulfilled: number; failed: number }); });
@@ -230,7 +236,7 @@ describe("worker and remote fan-out", () => {
     const { a, b } = await socketPair();
     const supA = createSup("a", a);
     const supB = createSup("b", b);
-    const targets = [0, 1].map((i) => supB.spawn(worker(i), { name: `remote-${i}` }));
+    const targets = [0, 1].map((i) => supB.spawn(worker(), { name: `remote-${i}` }));
 
     const report = await supA.fanOut(targets, "work", {
       dataFor: (_t, index) => ({ shard: index }),
@@ -247,7 +253,7 @@ describe("worker and remote fan-out", () => {
     const { a, b } = await httpPair();
     const supA = createSup("a", a);
     const supB = createSup("b", b);
-    const targets = [0, 1].map((i) => supB.spawn(worker(i), { name: `remote-${i}` }));
+    const targets = [0, 1].map((i) => supB.spawn(worker(), { name: `remote-${i}` }));
 
     const report = await supA.fanOut(targets, "work", {
       dataFor: (_t, index) => ({ shard: index }),
@@ -274,7 +280,7 @@ describe("worker and remote fan-out", () => {
     await two.ready();
 
     const sup = createSup("a", one);
-    const target = sup.spawn(worker(0), { name: "target", cluster: two });
+    const target = sup.spawn(worker(), { name: "target", cluster: two });
     const caller = sup.spawn(async (self, msg, ctx) => {
       match(msg as { msg: string; data: { targets: ActorAddress[] } }, {
         go: async (m) => {

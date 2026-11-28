@@ -251,14 +251,14 @@ describe("createVm", () => {
 describe("resourceLimits", () => {
   it("accepts default resourceLimits config without breaking actors", async () => {
     const sup = createSupervisor({
-      maxActors: 5,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 2000 },
     });
 
     const actor = sup.spawn(async (self) => {
       self.emit("ok", { data: "hello" });
-    }, { mode: "worker" });
+    });
 
     const msg = await new Promise<VmMessage>((resolve) => {
       actor.subscribe((m) => {
@@ -273,7 +273,7 @@ describe("resourceLimits", () => {
 
   it("accepts custom resourceLimits", async () => {
     const sup = createSupervisor({
-      maxActors: 5,
+      maxActors: 32,
       memory: { poolSize: 2, boxSize: 1024 },
       resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 16 },
       timeouts: { defaultLeaseMs: 2000 },
@@ -281,7 +281,7 @@ describe("resourceLimits", () => {
 
     const actor = sup.spawn(async (self) => {
       self.emit("ok", { data: "custom" });
-    }, { mode: "worker" });
+    });
 
     const msg = await new Promise<VmMessage>((resolve) => {
       actor.subscribe((m) => {

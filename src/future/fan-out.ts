@@ -1,6 +1,6 @@
 /**
  * Distributed fan-out — one request per target, ordered outcomes, originator-side
- * reduction. Shared by main-thread, local, and worker callers so the algorithm
+ * reduction. Shared by main-thread and worker callers so the algorithm
  * (and its ordering/concurrency semantics) exists exactly once.
  * @module fan-out
  */

@@ -60,8 +60,7 @@ A failed task arrives as a message. It does not stop the actor.
 - `ctx.abortTask(name)` returns `true` when a running task was stopped.
 - `terminate()` stops every task owned by the actor.
 
-A worker actor's tasks run in the worker and stop with it. A local actor's tasks
-run in the supervisor process and are stopped on termination.
+An actor's tasks run in its worker and stop with it.
 
 ## Options
 

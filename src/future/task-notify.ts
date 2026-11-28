@@ -1,7 +1,7 @@
 /**
  * Shared settle-notification for actor-owned tasks (Phase 2).
  * Listens to a SuperPromise and auto-fires the self message — one
- * implementation used by local (supervisor) and worker (bootstrap) ctx,
+ * implementation used by the worker bootstrap ctx,
  * instead of duplicating the listen/envelope/deliver logic per path.
  * Uses SuperPromise's own lifecycle (.then starts lazy executors, settle
  * arrives as Result) — no raw Promise construction.

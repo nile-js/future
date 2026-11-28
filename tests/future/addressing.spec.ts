@@ -12,7 +12,7 @@ const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function createSup(node?: string) {
   return createSupervisor({
-    maxActors: 20,
+    maxActors: 32,
     memory: { poolSize: 4, boxSize: 1024 },
     timeouts: { defaultLeaseMs: 5000 },
     ...(node === undefined ? {} : { node }),
@@ -157,7 +157,7 @@ describe("directed sends", () => {
         ping: (m) => self.emit("pong", { from: m.from, data: m.data }),
         _: (m) => self.emit("error", { reason: m.msg }),
       });
-    }, { name: "worker-receiver", mode: "worker" });
+    }, { name: "worker-receiver" });
 
     const sender = sup.spawn(async (self, msg, ctx) => {
       match(msg as { msg: string; data: { to: ActorAddress } }, {
@@ -204,7 +204,7 @@ describe("directed sends", () => {
         },
         _: (m) => self.emit("error", { reason: m.msg }),
       });
-    }, { name: "worker-sender", mode: "worker" });
+    }, { name: "worker-sender" });
 
     const sent = new Promise<{ ok: boolean; error?: string }>((resolve) => {
       sender.subscribe((m) => {
