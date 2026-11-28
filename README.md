@@ -351,6 +351,81 @@ report.reduced;     // reducer output — on the originator, successes in input 
 - `reduce` only runs when at least one target succeeded; a throwing reducer is captured in `report.reduceError`.
 - Same call on `ctx.fanOut` inside any actor (a worker runs the algorithm in the worker). `concurrency` defaults to the target count.
 
+### Capabilities
+
+Capabilities are explicit resource authority above the resource manager. Enforcement is opt-in; `share`, `transfer`, and `extend` are the only operations:
+
+```typescript
+import { createCapability, createSupervisor } from "@nilejs/future";
+
+const readDb = createCapability({ resource: "db", methods: ["query"], maxUses: 100 });
+
+const supervisor = createSupervisor({
+  resources,
+  capabilities: { enforce: true },   // default false = legacy behavior
+});
+
+const reader = supervisor.spawn(handler, { name: "reader", capabilities: [readDb] });
+
+// Inside any actor:
+await ctx.capabilities.extend(readDb.id, { methods: ["query"], maxUses: 10 }); // narrower only
+await ctx.capabilities.share(readDb.id, otherActor);                            // both keep it
+await ctx.capabilities.transfer(readDb.id, otherActor);                         // sender loses it
+```
+
+Derivation is monotonic: a derived capability can only narrow resource/methods/expiry/uses and can only disable transfer/share. Capabilities are local to a supervisor (the resource owner); cluster envelopes still use node-level HMAC.
+
+### Data refs
+
+Large-ish values can be cached per node and passed as serializable refs instead of repeated payloads:
+
+```typescript
+const ref = await supervisor.data.put({ report: "..." }, { ttlMs: 60_000 });
+await supervisor.send(remoteActor, "use-report", { ref });
+
+// Receiver, local or remote:
+const value = await ctx.data.get(ref);
+```
+
+The cache is bounded (`maxEntries`, `ttlMs`, `maxBytes` under cluster `policies.dataCache`), JSON-only, and served by a hidden local actor over normal request/reply. A ref requires a supervisor cluster; refs are bearer tokens (unguessable keys), not an authorization boundary.
+
+### Scheduling
+
+Optional, above actors — scheduling triggers normal Future work:
+
+```typescript
+import { createScheduler } from "@nilejs/future";
+
+const scheduler = createScheduler();
+scheduler.every(60_000, () => supervisor.send(worker, "tick"));
+scheduler.at(Date.now() + 5_000, () => supervisor.send(worker, "once"));
+scheduler.cron("0 9 * * MON", () => supervisor.send(worker, "weekly"), {
+  timezone: "America/New_York",
+});
+scheduler.stop();
+```
+
+Cron uses `node-cron` (optional seconds field, `timezone` option, no-overlap prevention). Handlers that throw do not stop the schedule.
+
+### Persistence
+
+Durable actor state is opt-in and backed by `bun:sqlite`:
+
+```typescript
+import { createStore, createSupervisor } from "@nilejs/future";
+
+const store = createStore({ path: "./future.db" });
+const supervisor = createSupervisor({ node: "a", store });
+
+supervisor.spawn(async (self, msg, ctx) => {
+  const count = (await ctx.state.get("count")) as number | undefined ?? 0;
+  await ctx.state.set("count", count + 1);
+  self.emit("count", { count: count + 1 });
+}, { name: "counter" });
+```
+
+State is namespaced by actor address, so a named actor sees its state again after a supervised restart or a new supervisor with the same store/node/name. Unnamed actors do not recover (their address changes). Values are JSON; the store is user-owned and never closed by the supervisor.
+
 ### Context
 
 Injected into every actor callback. Everything the actor needs:
@@ -369,6 +444,9 @@ Injected into every actor callback. Everything the actor needs:
 | `ctx.request(actor \| address, msg, data?, opts?)` | 1 | Request/response; returns `Promise<Result<Message, ActorErrorCode>>` |
 | `ctx.reply(m, data?)` | 1 | Reply to a request message (`m.id` is internal) |
 | `ctx.fanOut(targets, msg, opts?)` | 1 | One request per target; returns `FanOutReport` (originator reduce) |
+| `ctx.capabilities.*` | n/a | `share` / `transfer` / `extend` held capabilities |
+| `ctx.data.*` | n/a | Cluster cache `put` / `get` / `delete` (JSON refs) |
+| `ctx.state.*` | n/a | Durable actor state `get` / `set` / `delete` / `keys` (needs a store) |
 | `ctx.spawn(callback)` | 1 | Create a child actor from inside a worker |
 | `ctx.task(name, executor, opts?)` | n/a | Start/replace a named owned SuperPromise; settle auto-sends `task-settled` |
 | `ctx.abortTask(name)` | n/a | Abort a named owned task; returns whether one was running |
@@ -408,6 +486,7 @@ const group = supervisor.createGroup({ strategy, retry?: { max, backoff, delayMs
 supervisor.node;                                    // Node identity for ActorAddress
 await supervisor.send(actor.address, "msg", data);  // Directed send → ActorSendResult
 await supervisor.fanOut([actor], "work", { reduce }); // One request per target
+await supervisor.data.put(value);                   // Cluster data ref
 supervisor.terminateActor(actor.id);                // id or actor.address
 const unsub = supervisor.subscribe((msg) => { ... });
 await supervisor.shutdown();

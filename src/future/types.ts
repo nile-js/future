@@ -29,6 +29,8 @@ export type ActorErrorCode =
   | "rate_limited"
   | "send_timeout"
   | "request_timeout"
+  | "data_not_found"
+  | "store_unavailable"
   | "delivery_failed";
 export type ActorError = { readonly code: ActorErrorCode; readonly message: string };
 /**
@@ -62,6 +64,120 @@ export type RemoteEnvelope = {
 
 /** Options for `request()`. */
 export type RequestOptions = { readonly timeoutMs?: number };
+
+// ============================================================================
+// Capabilities (Phase 7)
+// ============================================================================
+
+/** Explicit authority over resources. Serializable; never widens on derivation. */
+export type Capability = {
+  readonly id: string;
+  /** Resource name, or `"*"` for every resource. */
+  readonly resource: string;
+  /** Method allowlist; absent = every method. */
+  readonly methods?: readonly string[];
+  readonly expiresAt?: number;
+  readonly maxUses?: number;
+  readonly transferable: boolean;
+  readonly shareable: boolean;
+};
+
+/** Narrowing constraints for `extend` — cannot exceed the source. */
+export type CapabilityConstraints = {
+  readonly resource?: string;
+  readonly methods?: readonly string[];
+  readonly expiresAt?: number;
+  readonly maxUses?: number;
+  readonly transferable?: boolean;
+  readonly shareable?: boolean;
+};
+
+/** Actor-facing capability operations. Capabilities are local to a supervisor. */
+export type CapabilityNamespace = {
+  readonly share: (
+    capability: Capability | string,
+    to: ActorRef | ActorAddress,
+  ) => Promise<Result<Capability, ActorErrorCode>>;
+  readonly transfer: (
+    capability: Capability | string,
+    to: ActorRef | ActorAddress,
+  ) => Promise<Result<void, ActorErrorCode>>;
+  readonly extend: (
+    capability: Capability | string,
+    constraints: CapabilityConstraints,
+  ) => Promise<Result<Capability, ActorErrorCode>>;
+};
+
+// ============================================================================
+// Distributed data (Phase 8)
+// ============================================================================
+
+/** Serializable reference to a cached value on a cluster node. */
+export type DataRef = {
+  readonly cluster: string;
+  readonly node: string;
+  /** Hidden data actor on that node (internal). */
+  readonly actor: string;
+  readonly key: string;
+};
+
+export type DataOptions = { readonly ttlMs?: number };
+
+/** Cluster-scoped data cache access. Values are JSON, not Tier 2 handles. */
+export type DataNamespace = {
+  readonly put: (value: unknown, options?: DataOptions) => Promise<Result<DataRef, ActorErrorCode>>;
+  readonly get: (ref: DataRef) => Promise<Result<unknown, ActorErrorCode>>;
+  readonly delete: (ref: DataRef) => Promise<Result<void, ActorErrorCode>>;
+};
+
+// ============================================================================
+// Scheduler (Phase 9)
+// ============================================================================
+
+export type ScheduledJobKind = "every" | "at" | "cron";
+
+export type ScheduledJob = {
+  readonly id: string;
+  readonly kind: ScheduledJobKind;
+  /** Stops the job and removes it from the scheduler. */
+  readonly cancel: () => void;
+};
+
+/** Optional scheduling facility above actors — not part of actor identity. */
+export type Scheduler = {
+  readonly every: (ms: number, handler: () => void | Promise<void>) => ScheduledJob;
+  readonly at: (when: Date | number, handler: () => void | Promise<void>) => ScheduledJob;
+  /** 5-field cron with timezone-aware matching. */
+  readonly cron: (
+    expression: string,
+    handler: () => void | Promise<void>,
+    options?: { readonly timezone?: string },
+  ) => ScheduledJob;
+  readonly cancel: (id: string) => boolean;
+  readonly stop: () => void;
+  readonly size: () => number;
+};
+
+// ============================================================================
+// Persistence (Phase 10)
+// ============================================================================
+
+/** Minimal durable key-value store (SQLite-backed implementation provided). */
+export type Store = {
+  readonly get: <T = unknown>(key: string) => T | undefined;
+  readonly set: (key: string, value: unknown) => void;
+  readonly delete: (key: string) => boolean;
+  readonly keys: (prefix?: string) => readonly string[];
+  readonly close: () => void;
+};
+
+/** Actor-scoped durable state. Keys are namespaced by the actor's address. */
+export type StateNamespace = {
+  readonly get: (key: string) => Promise<Result<unknown, ActorErrorCode>>;
+  readonly set: (key: string, value: unknown) => Promise<Result<void, ActorErrorCode>>;
+  readonly delete: (key: string) => Promise<Result<void, ActorErrorCode>>;
+  readonly keys: () => Promise<Result<readonly string[], ActorErrorCode>>;
+};
 
 /** Fan-out options — `data` and `reduce` run at the originator. */
 export type FanOutOptions<R = unknown> = {
@@ -113,6 +229,12 @@ export type ClusterPolicies = {
   readonly rateLimit?: { readonly perSecond: number; readonly burst: number };
   /** Addressable actor names in this cluster. Omit to allow all. */
   readonly allowActors?: readonly string[];
+  /** Bounded JSON data cache served by each node (Phase 8). */
+  readonly dataCache?: {
+    readonly maxEntries?: number;
+    readonly ttlMs?: number;
+    readonly maxBytes?: number;
+  };
 };
 
 export type ClusterConfig = {
@@ -265,6 +387,12 @@ export type ActorContext = {
   ) => Promise<Result<Message, ActorErrorCode>>;
   /** Reply to a request message (`m.id` present). No-op for other messages. */
   readonly reply: (m: Message, data?: unknown) => void;
+  /** Capability share/transfer/extend for this actor's held capabilities. */
+  readonly capabilities: CapabilityNamespace;
+  /** Cluster data cache access (refs travel in messages; values are JSON). */
+  readonly data: DataNamespace;
+  /** Durable actor state (requires `SupervisorConfig.store`). */
+  readonly state: StateNamespace;
   /** One request per target; collect outcomes and optionally reduce locally. */
   readonly fanOut: <R = unknown>(
     targets: readonly (ActorRef | ActorAddress)[],
@@ -337,6 +465,8 @@ export type ActorConfig = {
   readonly name?: string; readonly timeoutMs?: number;
   /** Cluster override for this actor (falls back to group/supervisor binding). */
   readonly cluster?: ClusterGroup;
+  /** Initial capabilities held by this actor (enforced when configured). */
+  readonly capabilities?: readonly Capability[];
   /**
    * Execution mode — where the actor runs. `local` (default) runs the callback
    * in-process with full lexical scope; `worker` serializes it into an isolated
@@ -423,6 +553,10 @@ export type SupervisorConfig = {
   readonly node?: string;
   /** Default cluster for every actor spawned by this supervisor. */
   readonly cluster?: ClusterGroup;
+  /** Capability enforcement — opt-in; default allows resource calls without caps. */
+  readonly capabilities?: { readonly enforce?: boolean };
+  /** Optional durable store enabling actor-scoped `ctx.state`. */
+  readonly store?: Store;
   readonly resources?: ResourcesConfig; readonly timeouts?: TimeoutConfig;
   readonly strategy?: SupervisionStrategy; readonly retry?: RetryConfig;
   readonly diagnostics?: DiagnosticsConfig;
@@ -451,6 +585,8 @@ export type Supervisor = {
     msg: string,
     options?: FanOutOptions<R>,
   ) => Promise<FanOutReport<R>>;
+  /** Cluster data cache access (requires a supervisor cluster). */
+  readonly data: DataNamespace;
   readonly createGroup: (config: ActorGroupConfig) => ActorGroup;
   /** Accepts either the instance id or the routable address. */
   readonly terminateActor: (target: ActorId | ActorAddress) => void;
@@ -487,6 +623,8 @@ export type WorkerInitPayload = {
   readonly address: ActorAddress;
   /** Cluster name inherited by children spawned from this worker. */
   readonly cluster?: string;
+  /** Address of the supervisor's hidden data actor (Phase 8). */
+  readonly dataActor?: ActorAddress;
 };
 /** Worker spawn payload — delivers initial message to actor callback. */
 export type WorkerSpawnPayload = { readonly type: "SPAWN"; readonly data: unknown };
@@ -541,6 +679,34 @@ export type RequestResultMessage = {
   readonly reply?: { readonly msg: string; readonly data?: unknown; readonly from: ActorAddress };
   readonly error?: ActorError;
 };
+/** Worker state operation (durable actor state). */
+export type StateOpMessage = {
+  readonly type: "STATE_OP"; readonly requestId: string;
+  readonly op: "get" | "set" | "delete" | "keys";
+  readonly key?: string;
+  readonly value?: unknown;
+};
+/** Supervisor resolves a worker state operation. */
+export type StateResultMessage = {
+  readonly type: "STATE_RESULT"; readonly requestId: string;
+  readonly value?: unknown;
+  readonly keys?: readonly string[];
+  readonly error?: ActorError;
+};
+/** Worker capability operation (share/transfer/extend). */
+export type CapabilityOpMessage = {
+  readonly type: "CAPABILITY_OP"; readonly requestId: string;
+  readonly op: "share" | "transfer" | "extend";
+  readonly capabilityId: string;
+  readonly to?: ActorAddress;
+  readonly constraints?: CapabilityConstraints;
+};
+/** Supervisor resolves a worker capability operation. */
+export type CapabilityResultMessage = {
+  readonly type: "CAPABILITY_RESULT"; readonly requestId: string;
+  readonly capability?: Capability;
+  readonly error?: ActorError;
+};
 /** Worker requests termination of a child actor. */
 export type TerminateChildMessage = { readonly type: "TERMINATE_CHILD"; readonly childId: ActorId };
 /** Worker delivers a message to a child actor's inbox (from parent worker via child.receive). */
@@ -579,14 +745,14 @@ export type WorkerToMainMessage =
   | WorkerSendMessage | WriteRequestMessage | CommitMessage | ReleaseMessage
   | ResourceRequestMessage | LinkMessage | MonitorMessage | SpawnChildMessage
   | TerminateChildMessage | ChildMessage | WorkerErrorMessage | ResourceReleaseMessage | HeartbeatMessage
-  | SendToMessage | RequestToMessage | ReplyMessage;
+  | SendToMessage | RequestToMessage | ReplyMessage | CapabilityOpMessage | StateOpMessage;
 /** All messages sent from main thread to worker. */
 export type MainToWorkerMessage =
   | WorkerInitPayload | WorkerSpawnPayload | { readonly type: "TERMINATE" }
   | { readonly type: "MSG"; readonly data: unknown }
   | WriteGrantedMessage | InboxMessage | ResourceResponseMessage | ResourceErrorMessage
   | ChildSpawnedMessage | ChildSpawnErrorMessage | HeartbeatMessage | SendResultMessage
-  | RequestResultMessage;
+  | RequestResultMessage | CapabilityResultMessage | StateResultMessage;
 
 // Internal state
 /** Internal actor state — mutable fields for lifecycle bookkeeping. */

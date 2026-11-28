@@ -363,6 +363,86 @@ const report = await supervisor.fanOut(workers, "work", {
 - One `request` per target, so all cluster/timeout/auth rules apply. No discovery,
   capability matching, retries, or code mobility.
 
+### Capabilities (Phase 7)
+
+Explicit resource authority above the resource manager; enforcement is opt-in
+(`SupervisorConfig.capabilities.enforce`, default false).
+
+```typescript
+const cap = createCapability({ resource: "db", methods: ["query"], maxUses: 100 });
+const actor = supervisor.spawn(handler, { name: "reader", capabilities: [cap] });
+await ctx.capabilities.extend(cap.id, { maxUses: 10, methods: ["query"] });
+await ctx.capabilities.share(cap.id, other);
+await ctx.capabilities.transfer(cap.id, other);
+```
+
+- `Capability`: `{ id, resource | "*", methods?, expiresAt?, maxUses?,
+  transferable, shareable }`; `share` keeps both holders, `transfer` moves it,
+  `extend` derives a new one.
+- Derivation is monotonic: resource only `"*"`→concrete, methods/expiry/uses may
+  only shrink, transfer/share may only be disabled — otherwise `auth_failed`.
+- `maxUses` is consumed per resource call; expiry is checked on use. Terminating
+  an actor drops its holdings.
+- Capabilities are local to a supervisor (the resource owner). Cross-supervisor
+  targets are `cluster_mismatch`; remote authority remains node-level HMAC.
+
+### Distributed Data (Phase 8)
+
+`supervisor.data` / `ctx.data` store bounded JSON values per node and pass
+serializable refs in messages.
+
+```typescript
+const ref = await supervisor.data.put({ report }, { ttlMs: 60_000 });
+await supervisor.send(remote, "use", { ref });
+const value = await ctx.data.get(ref);
+```
+
+- `DataRef = { cluster, node, actor, key }`; the `actor` is a hidden local data
+  actor (internal).
+- Cache bounds come from `ClusterPolicies.dataCache` (`maxEntries`, `ttlMs`,
+  `maxBytes`); values are JSON only.
+- Requires a supervisor cluster; refs are bearer tokens (unguessable keys), not
+  an authorization boundary. Missing keys → `data_not_found`.
+- Remote fetches are normal request/reply over the cluster; the value travels as
+  JSON, not Tier 2.
+
+### Scheduler (Phase 9)
+
+Optional, above actors.
+
+```typescript
+const scheduler = createScheduler();
+scheduler.every(60_000, () => supervisor.send(worker, "tick"));
+scheduler.at(Date.now() + 5_000, () => supervisor.send(worker, "once"));
+scheduler.cron("0 9 * * MON", () => supervisor.send(worker, "weekly"), {
+  timezone: "America/New_York",
+});
+scheduler.stop();
+```
+
+- `every`/`at` use timers; `cron` delegates to `node-cron` (expression validation,
+  `timezone` option, no-overlap prevention).
+- Handler errors are swallowed so schedules keep running; `cancel(id)`/`stop()`
+  are idempotent; invalid intervals/expressions throw at registration.
+
+### Persistence (Phase 10)
+
+Opt-in durable actor state, SQLite-backed (`bun:sqlite`).
+
+```typescript
+const store = createStore({ path: "./future.db" });
+const supervisor = createSupervisor({ node: "a", store });
+await ctx.state.set("count", 1);
+const count = await ctx.state.get("count");
+```
+
+- `ctx.state` (`get`/`set`/`delete`/`keys`) is namespaced by actor address, so a
+  named actor recovers state after restart or a new supervisor with the same
+  store/node/name. Unnamed actors do not recover (address changes).
+- Values are JSON; non-serializable values error. No store → `store_unavailable`.
+- The store is user-owned: supervisors never close it. No event sourcing, no
+  replay of arbitrary closures, no automatic persistence of actor memory.
+
 ### Actor Callback Interface
 
 Actor callbacks run in the actor's **mode** (default `local`, opt-in `worker`

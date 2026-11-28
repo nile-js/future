@@ -18,11 +18,17 @@ export type {
   ActorSelf,
   ActorSendResult,
   BoxEntry,
+  Capability,
+  CapabilityConstraints,
+  CapabilityNamespace,
   ClusterConfig,
   ClusterGroup,
   ClusterPolicies,
   ClusterTransportConfig,
   ChainableReader,
+  DataNamespace,
+  DataOptions,
+  DataRef,
   FanOutEntry,
   FanOutOptions,
   FanOutReport,
@@ -41,6 +47,11 @@ export type {
   RequestOptions,
   ResourceConfig,
   ResourceLimitsConfig,
+  StateNamespace,
+  Store,
+  Scheduler,
+  ScheduledJob,
+  ScheduledJobKind,
   ResourceMethodConfig,
   ResourcesConfig,
   RetryConfig,
@@ -61,6 +72,9 @@ export type {
 
 // Public API
 export { createSupervisor } from "./supervisor";
+export { createCapability } from "./capability";
 export { createClusterGroup } from "./cluster";
+export { createScheduler } from "./scheduler";
+export { createStore } from "./store";
 export { createVm } from "./vm";
 export { match } from "./match-msg";

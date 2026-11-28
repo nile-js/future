@@ -25,6 +25,10 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/envelope.ts` | zod wire schema, canonical JSON, HMAC sign/verify, replay cache, rate limiter |
 | `src/future/cluster.ts` | `createClusterGroup` — Socket.IO + HTTP transports, auth handshake, routing |
 | `src/future/fan-out.ts` | `runFanOut` — bounded concurrency, ordered outcomes, originator-side reduce |
+| `src/future/capability.ts` | `createCapability`, matching/usable checks, monotonic `extendCapability` |
+| `src/future/data-cache.ts` | Bounded TTL JSON cache backing data refs |
+| `src/future/scheduler.ts` | `createScheduler` — timers + node-cron schedules |
+| `src/future/store.ts` | `createStore` — `bun:sqlite` key-value store for `ctx.state` |
 | `src/future/fmt-utils.ts` | `createFormatUtils` shared by worker-bootstrap and local-mode ctx |
 | `src/future/index.ts` | Barrel export for future domain |
 | `src/index.ts` | Re-exports slang-ts |
@@ -45,8 +49,10 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 - `slang-ts` — Result, Option, match, matchAll, safeTry, pipe, atom, println, panic
 - `zod` — resource schema validation + remote envelope schema
 - `socket.io` / `socket.io-client` — WebSocket cluster transport (works on Bun 1.4.4)
+- `node-cron` — cron schedules in the optional scheduler
 - `node:worker_threads` — worker threads (Bun has full compatibility)
-- `node:crypto` — HMAC envelope auth
+- `node:crypto` — HMAC envelope auth + capability ids
+- `bun:sqlite` — opt-in durable `ctx.state` store (Bun built-in)
 - `node:http` + `Bun.serve` — cluster listeners
 
 ## Architecture
@@ -193,6 +199,10 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Clusters (Phase 4)**: `createClusterGroup({ name, transport, auth, policies })`; binding resolution actor → group → supervisor → none. Unclustered actors are local-only; cross-cluster sends Err `cluster_mismatch`. Same-node targets stay local. Remote targets go through Socket.IO or HTTP using one zod-validated, HMAC-signed `RemoteEnvelope`; receivers check sig, ts (±30s), replay id, cluster, allowlist. Error codes add `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`; `foreign_node` removed.
 - **Remote capability gap**: Tier 2/SAB never crosses a transport (wire `data` is JSON). Cross-node link/monitor/DOWN, retries, and node discovery are later phases. Transport failures are delivery errors, never actor deaths.
 - **`ctx.request` / `ctx.reply` (Phase 5)**: request/response over messaging. `request(to, msg, data?, { timeoutMs? })` → `Promise<Result<Message, ActorErrorCode>>`; request `Message.id` is internal and `ctx.reply(m, data)` uses it. Local: supervisor outbound/inbound pending maps. Worker: `REQUEST`/`REQUEST_RESULT`/`REPLY` protocol. Remote: `kind: "request"` envelope answered transport-natively (Socket.IO ack / HTTP 200 body), reply envelope HMAC-validated against id + target. Adds `request_timeout` (caller 5s default, receiver 30s clamp). At-most-once; no retries/offline queue.
+- **Capabilities (Phase 7)**: `createCapability({ resource, methods?, expiresAt?, maxUses?, transferable?, shareable? })`; `ActorConfig.capabilities` grants at spawn; `SupervisorConfig.capabilities.enforce` opts into resource checks (default off). `ctx.capabilities.share/transfer/extend` — extension is monotonic (resource `"*"`→concrete, methods/expiry/uses shrink, transfer/share can only be disabled). `maxUses` consumed per resource call; holdings dropped on terminate. Capabilities are supervisor-local; remote targets → `cluster_mismatch`; cluster auth stays node-level HMAC.
+- **Data refs (Phase 8)**: `supervisor.data` / `ctx.data` `put/get/delete`; bounded JSON cache (`ClusterPolicies.dataCache`), served by a hidden local actor over request/reply; `DataRef { cluster, node, actor, key }` travels in messages. Cluster required; refs are bearer tokens; `data_not_found`. Remote values travel as JSON (no Tier 2).
+- **Scheduler (Phase 9)**: `createScheduler()` with `every`, `at`, `cron(expr, handler, { timezone })`; `cron` delegates to `node-cron` (`timezone`, no-overlap); handler errors swallowed; `cancel`/`stop`.
+- **Persistence (Phase 10)**: `createStore({ path })` (`bun:sqlite`); `SupervisorConfig.store` enables `ctx.state.get/set/delete/keys`, namespaced by actor address (named actors recover; unnamed don't). JSON values; user-owned store; `store_unavailable` when absent. No event sourcing/automatic memory persistence.
 - **`fanOut` (Phase 6)**: `supervisor.fanOut` / `ctx.fanOut(targets, msg, { data | dataFor, timeoutMs, concurrency, reduce })` → `FanOutReport`. One `request` per target; entries input-ordered with typed errors; never rejects for target failures; `reduce` runs at the originator over successes in input order (exceptions captured in `reduceError`). `data`/`dataFor`/`reduce` run locally (workers run the loop in-worker). Defaults to full concurrency; invalid values throw. No discovery/selection (capabilities Phase 7).
 - **DOWN payload** is `{ address, reason }`; its envelope `from` is `{ node, actor: "__system__" }`.
 - **`match(msg, handlers)`** (ours, `src/future/match-msg.ts`): reads `msg.msg` tag, delegates primitive-key dispatch to slang's `matchAll`, passes FULL message to handler. Required `_` fallback (throws `Non-exhaustive match` without it) must EXPLICITLY handle unknown mail — never silent. Available 3 ways: `import { match }`, `ctx.match`, bare `match` global inside serialized worker/vm callbacks (injected via `Object.assign(globalThis, { match })` in bootstraps; `globalThis` literal is banned by callback validator). Root `match` is ours (explicit barrel export beats star-conflict); slang's Result/Option `match` still importable from `"slang-ts"` directly.
@@ -203,7 +213,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Use `bun test`**. Bun has native TypeScript support in worker threads.
 - Tests in `tests/future/*.spec.ts` for future features.
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **492 tests pass, 0 fail** (25 files: future incl. 10 modes + 10 tasks + 15 addressing + 12 transport + 15 request + 11 fan-out, docs-verify incl. Tasks/Addressing, vm suite, slang-ts). Run on Bun 1.4.4 / slang-ts 0.2.3 / socket.io 4.8.4. All tests use `bun:test`.
+- **521 tests pass, 0 fail** (29 files: future incl. 10 modes + 10 tasks + 15 addressing + 12 transport + 15 request + 11 fan-out + 9 capabilities + 7 data + 6 scheduler + 7 persistence, docs-verify incl. Tasks/Addressing, vm suite, slang-ts). Run on Bun 1.4.4 / slang-ts 0.2.3 / socket.io 4.8.4 / node-cron 4.6.0. All tests use `bun:test`.
 
 ## Runtime Requirement
 - **Bun v1.4+ only** (tested on 1.4.4). Node.js is not supported.
@@ -241,6 +251,10 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **No offline queue/retry**: sends while a peer is disconnected fail (`transport_failed`); HTTP replies require explicit `peers`. Requests are at-most-once — no automatic retry/queue; in-flight requests fail with `request_timeout`/`transport_failed`.
 
 ## Recent Changes
+- Phase 10 (additions doc): opt-in persistence. `createStore({ path })` wraps `bun:sqlite` (WAL, JSON values, key prefix queries). `SupervisorConfig.store` enables `ctx.state.get/set/delete/keys`, namespaced by actor address — named actors recover across restarts/new supervisors; unnamed don't. Worker state ops use `STATE_OP`/`STATE_RESULT`. Store is user-owned; JSON only; `store_unavailable` when absent.
+- Phase 9 (additions doc): `createScheduler()` with `every`/`at`/`cron(expr, handler, { timezone })`. Cron delegates to `node-cron` (timezone option, no-overlap); handler errors swallowed; cancel/stop; tasks unref'd.
+- Phase 8 (additions doc): cluster data refs. `supervisor.data` / `ctx.data` (`put/get/delete`) back a bounded TTL JSON cache per node (`ClusterPolicies.dataCache`), served by a hidden local data actor over request/reply. `DataRef { cluster, node, actor, key }` is passed in messages and resolved locally or remotely. Cluster required; refs are bearer tokens; `data_not_found`; no Tier 2 across the wire.
+- Phase 7 (additions doc): capabilities. `createCapability` + `ActorConfig.capabilities`; opt-in `capabilities.enforce` resource checks; `ctx.capabilities.share/transfer/extend` with monotonic derivation (resource/methods/expiry/uses shrink; transfer/share only disabled); maxUses consumed per call; holdings dropped on terminate. Capabilities are supervisor-local (`cluster_mismatch` across supervisors); cluster auth stays node-level HMAC. Worker ops use `CAPABILITY_OP`/`CAPABILITY_RESULT`.
 - Phase 6 (additions doc): distributed fan-out + originator-side reduction. `supervisor.fanOut` / `ctx.fanOut(targets, msg, { data | dataFor, timeoutMs, concurrency, reduce })` → `FanOutReport` (input-ordered entries, counts, optional `reduced`/`reduceError`). One `request` per target so cluster/auth/timeout rules apply; target failures are captured per entry and the call never rejects. Shared `runFanOut` helper (main/local/worker; workers run it in-worker). No discovery, retries, or code mobility.
 - Phase 5 (additions doc): request/response over messaging. `ctx.request`/`supervisor.request` return the reply `Message`; request messages carry an internal `id` and `ctx.reply(m, data)` uses it. Local/worker uses supervisor pending maps + `REQUEST`/`REQUEST_RESULT`/`REPLY` worker protocol; remote uses `kind: "request"` envelopes answered by Socket.IO ack or HTTP 200 body, with the reply envelope HMAC-validated against request id + target. `request_timeout` added (5s caller default, 30s receiver clamp). At-most-once: no retries/offline queue. Pending requests fail on terminate/shutdown.
 - Phase 4 (additions doc): cluster groups + remote transport. `createClusterGroup` binds a transport (`socket.io` via socket.io/socket.io-client, or `http` via Bun.serve), HMAC auth, and policies; declare it on a supervisor, group, or actor (actor → group → supervisor). One strict zod `RemoteEnvelope` for both transports, canonical JSON + HMAC-SHA256, ±30s timestamp, bounded replay cache, allowlist, token-bucket rate limit, 1 MiB frame cap. Same-node sends stay local; remote sends go through the cluster; unclustered actors are local-only; cross-cluster → `cluster_mismatch`. Socket.IO inbound connections double as reply routes. Worker SEND_TO and children carry cluster binding. Tier 2 stays local; no cross-node DOWN/retries/request yet. Docs: README Clusters & Remote, `docs/transport.md`, spec §5.
