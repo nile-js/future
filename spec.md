@@ -307,6 +307,8 @@ const supervisor = createSupervisor({ node: "node-a", cluster: compute });
   ±30 s timestamp window, bounded replay cache, optional actor allowlist.
 - **Auth is node-level.** A cluster member can claim any actor within its
   cluster; per-actor capabilities are a later phase.
+- Secrets must be at least 16 bytes (32+ recommended). Signature auth does not
+  encrypt: terminate TLS in front of the transport.
 - **Same semantics.** `send` accepts a ref or address everywhere; `Ok` means
   handed to the transport, not handled. Transport failures never kill actors.
 - **Tier 2 stays local.** No SAB/handles cross a transport; wire `data` is JSON.
@@ -446,7 +448,7 @@ const count = await ctx.state.get("count");
 ### Actor Callback Interface
 
 Actor callbacks run in the actor's **mode** (default `local`, opt-in `worker`
-via `spawn(callback, { mode: "worker" })`, `remote` throws until Phase 4).
+via `spawn(callback, { mode: "worker" })`; remote spawn is not supported).
 Worker/remote callbacks are **serialized** and do **not inherit the outer
 scope** — `let`, objects, functions, and imports are unavailable (Bun may
 inline `const` primitives into the serialized source; never rely on it).
@@ -855,8 +857,8 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 
 1. **Phase 1:** Tier 1 PubSub with `self.emit()` and callback serialization (Bun).
 2. **Phase 2:** Tier 2 SAB pool with `ctx.write()`, immutable boxes, `COMMIT`/`RELEASE` protocol.
-3. **Phase 3:** Per-actor inbox routing, `INBOX` delivery, and `ctx.read()` chainable decoder.
-4. **Phase 4:** Authorization model (`ShareConfig`: owner/group/linked/explicit).
+3. **Milestone 3:** Per-actor inbox routing, `INBOX` delivery, and `ctx.read()` chainable decoder.
+4. **Milestone 4:** Authorization model (`ShareConfig`: owner/group/linked/explicit).
 5. **Phase 5:** Resource Manager Proxy, opportunistic lease cleanup, and embedded diagnostics.
 
 ---

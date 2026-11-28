@@ -8,6 +8,14 @@
 import { Database } from "bun:sqlite";
 import type { Store } from "./types";
 
+/**
+ * Opt-in durable key-value store on `bun:sqlite`. Pass it to a supervisor as
+ * `store` to enable `ctx.state`; the store stays user-owned (never auto-closed).
+ *
+ * @example
+ * const store = createStore({ path: "./future.db" });
+ * const supervisor = createSupervisor({ node: "a", store });
+ */
 export function createStore(options: { readonly path: string }): Store {
   if (typeof options.path !== "string" || options.path.length === 0) {
     throw new Error("createStore: path is required");

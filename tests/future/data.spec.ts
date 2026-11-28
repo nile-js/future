@@ -141,6 +141,18 @@ describe("local data refs", () => {
     await stop(sup, cluster);
   });
 
+  it("does not consume the user actor budget", async () => {
+    const cluster = await soloCluster();
+    const sup = createSupervisor({ node: "a", cluster, maxActors: 1 });
+
+    expect((await sup.data.put({ ok: true })).isOk).toBe(true);
+    const user = sup.spawn(() => {}, { name: "user" });
+    expect(user.id).toBeDefined();
+    expect(() => sup.spawn(() => {}, { name: "user-2" })).toThrow(/Max actors/);
+
+    await stop(sup, cluster);
+  });
+
   it("requires a cluster", async () => {
     const sup = createSup("a");
     const result = await sup.data.put({ n: 1 });

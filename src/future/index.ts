@@ -44,6 +44,7 @@ export type {
   MatchReturn,
   RemoteActorAddress,
   RemoteEnvelope,
+  RequestMessage,
   RequestOptions,
   ResourceConfig,
   ResourceLimitsConfig,
@@ -72,6 +73,8 @@ export type {
 
 // Public API
 export { createSupervisor } from "./supervisor";
+export { describeActorError } from "./errors";
+export { isRequestMessage } from "./messages";
 export { createCapability } from "./capability";
 export { createClusterGroup } from "./cluster";
 export { createScheduler } from "./scheduler";

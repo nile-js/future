@@ -243,6 +243,16 @@ describe("socket.io cluster", () => {
     await stop(sup, one, two);
   });
 
+  it("requires a reasonably sized cluster secret", () => {
+    expect(() =>
+      createClusterGroup({
+        name: CLUSTER,
+        transport: { type: "http", listen: { port: 0 } },
+        auth: { secret: "short" },
+      }),
+    ).toThrow(/16 bytes/);
+  });
+
   it("rejects a wrong cluster secret at handshake", async () => {
     const b = createClusterGroup({
       name: CLUSTER,
@@ -263,7 +273,7 @@ describe("socket.io cluster", () => {
 
     const result = await supA.send(actor, "ping");
     expect(result.isErr).toBe(true);
-    if (result.isErr) expect(result.error).toBe("transport_failed");
+    if (result.isErr) expect(result.error).toBe("auth_failed");
 
     await stop(supA, supB, a, b);
   });

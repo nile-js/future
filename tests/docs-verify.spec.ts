@@ -14,7 +14,17 @@
 
 import { describe, expect, it } from "bun:test";
 import { z } from "zod";
-import { createSupervisor, createVm, match, matchAll } from "../index";
+import { safeTry } from "slang-ts";
+import {
+  createCapability,
+  createClusterGroup,
+  createScheduler,
+  createStore,
+  createSupervisor,
+  createVm,
+  match,
+  matchAll,
+} from "../index";
 import type { ActorRef, Message } from "../index";
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -758,6 +768,168 @@ describe("README Addressing", () => {
     }
 
     await supervisor.shutdown();
+  });
+});
+
+// ============================================================================
+// README — phases 4-10 snippets
+// ============================================================================
+
+describe("README Clusters & Remote", () => {
+  it("sends to a cluster-bound actor with the local call shape", async () => {
+    const cluster = createClusterGroup({
+      name: "compute",
+      transport: { type: "socket.io", listen: { port: 0 } },
+      auth: { secret: "docs-cluster-secret-value" },
+    });
+    await cluster.ready();
+
+    const supervisor = createSupervisor({ node: "node-a", cluster, maxActors: 10 });
+    const echo = supervisor.spawn((self, msg) => {
+      match(msg as Message, {
+        ping: (m) => self.emit("pong", m.data),
+        _: () => {},
+      });
+    }, { name: "echo" });
+
+    const reply = new Promise<Message>((resolve) => {
+      echo.subscribe((m) => { if (m.msg === "pong") resolve(m); });
+    });
+
+    expect((await supervisor.send(echo, "ping", { n: 1 })).isOk).toBe(true);
+    expect((await reply).data).toEqual({ n: 1 });
+
+    await supervisor.shutdown();
+    await cluster.close();
+  });
+});
+
+describe("README Request / Response", () => {
+  it("requests a reply with ctx.reply", async () => {
+    const supervisor = createSupervisor({ maxActors: 10 });
+    const echo = supervisor.spawn((_self, msg, ctx) => {
+      match(msg as Message, {
+        greet: (m) => ctx.reply(m, { text: `hi ${(m.data as { name: string }).name}` }),
+        _: () => {},
+      });
+    }, { name: "echo" });
+
+    const result = await supervisor.request(echo, "greet", { name: "Ada" });
+    expect(result.isOk).toBe(true);
+    if (result.isOk) expect(result.value.data).toEqual({ text: "hi Ada" });
+
+    await supervisor.shutdown();
+  });
+});
+
+describe("README Fan-out", () => {
+  it("collects and reduces replies at the originator", async () => {
+    const supervisor = createSupervisor({ maxActors: 10 });
+    const workers = [1, 2].map((n) => supervisor.spawn((_self, msg, ctx) => {
+      match(msg as Message, {
+        work: (m) => ctx.reply(m, { n }),
+        _: () => {},
+      });
+    }, { name: `worker-${n}` }));
+
+    const report = await supervisor.fanOut(workers, "work", {
+      reduce: (replies) => replies.reduce((sum, r) => sum + (r.data as { n: number }).n, 0),
+    });
+
+    expect(report.fulfilled).toBe(2);
+    expect(report.reduced).toBe(3);
+
+    await supervisor.shutdown();
+  });
+});
+
+describe("README Capabilities", () => {
+  it("enforces resource calls through a capability", async () => {
+    const resources = {
+      db: {
+        query: {
+          input: z.object({}).passthrough(),
+          output: z.any(),
+          handler: () => ({ ok: true }),
+        },
+      },
+    };
+    const readDb = createCapability({ resource: "db", methods: ["query"], maxUses: 10 });
+    const supervisor = createSupervisor({
+      maxActors: 10,
+      resources,
+      capabilities: { enforce: true },
+    });
+
+    const reader = supervisor.spawn(async (self, _msg, ctx) => {
+      const result = await safeTry(() => ctx.resources.db!.query!({}));
+      self.emit("result", { ok: result.isOk });
+    }, { name: "reader", capabilities: [readDb] });
+
+    const result = new Promise<boolean>((resolve) => {
+      reader.subscribe((m) => { if (m.msg === "result") resolve((m.data as { ok: boolean }).ok); });
+    });
+    reader.receive("go");
+
+    expect(await result).toBe(true);
+    await supervisor.shutdown();
+  });
+});
+
+describe("README Data refs", () => {
+  it("puts and gets a data ref with a cluster", async () => {
+    const cluster = createClusterGroup({
+      name: "compute",
+      transport: { type: "socket.io", listen: { port: 0 } },
+      auth: { secret: "docs-cluster-secret-value" },
+    });
+    await cluster.ready();
+
+    const supervisor = createSupervisor({ node: "node-a", cluster, maxActors: 10 });
+    const put = await supervisor.data.put({ report: "..." });
+    expect(put.isOk).toBe(true);
+    if (put.isOk) {
+      const value = await supervisor.data.get(put.value);
+      expect(value.isOk).toBe(true);
+      if (value.isOk) expect(value.value).toEqual({ report: "..." });
+    }
+
+    await supervisor.shutdown();
+    await cluster.close();
+  });
+});
+
+describe("README Scheduling", () => {
+  it("runs a one-shot job and stops", async () => {
+    const scheduler = createScheduler();
+    let fired = false;
+
+    scheduler.at(Date.now() + 15, () => { fired = true; });
+    await wait(60);
+    expect(fired).toBe(true);
+    scheduler.stop();
+  });
+});
+
+describe("README Persistence", () => {
+  it("persists actor state through ctx.state", async () => {
+    const store = createStore({ path: ":memory:" });
+    const supervisor = createSupervisor({ node: "a", store, maxActors: 10 });
+
+    const counter = supervisor.spawn(async (self, _msg, ctx) => {
+      await ctx.state.set("count", 1);
+      const got = await ctx.state.get("count");
+      self.emit("count", { value: got.isOk ? got.value : undefined });
+    }, { name: "counter" });
+
+    const result = new Promise<unknown>((resolve) => {
+      counter.subscribe((m) => { if (m.msg === "count") resolve((m.data as { value: unknown }).value); });
+    });
+    counter.receive("go");
+
+    expect(await result).toBe(1);
+    await supervisor.shutdown();
+    store.close();
   });
 });
 

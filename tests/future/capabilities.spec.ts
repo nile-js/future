@@ -200,6 +200,45 @@ describe("share, transfer, extend", () => {
     await sup.shutdown();
   });
 
+  it("cannot mint extra uses through extension", async () => {
+    const sup = createSup(true);
+    const cap = createCapability({ resource: "db", methods: ["query"], maxUses: 2 });
+
+    const actor = sup.spawn(async (self, msg, ctx) => {
+      match(msg as { msg: string }, {
+        first: async () => self.emit("first", await callResource(ctx)),
+        extend: async () => {
+          const result = await ctx.capabilities.extend(cap.id, {});
+          self.emit("extended", { ok: result.isOk, maxUses: result.isOk ? result.value.maxUses : undefined });
+        },
+        twice: async () => {
+          const one = await callResource(ctx);
+          const two = await callResource(ctx);
+          self.emit("twice", { one: one.ok, two: two.ok });
+        },
+        _: () => {},
+      });
+    }, { name: "budget", capabilities: [cap] });
+
+    const next = <T>(name: string) => new Promise<T>((resolve) => {
+      actor.subscribe((m) => { if (m.msg === name) resolve(m.data as T); });
+    });
+
+    const first = next<{ ok: boolean }>("first");
+    actor.receive({ msg: "first" });
+    expect((await first).ok).toBe(true);
+
+    const extended = next<{ ok: boolean; maxUses?: number }>("extended");
+    actor.receive({ msg: "extend" });
+    expect(await extended).toEqual({ ok: true, maxUses: 1 });
+
+    const twice = next<{ one: boolean; two: boolean }>("twice");
+    actor.receive({ msg: "twice" });
+    expect(await twice).toEqual({ one: true, two: false });
+
+    await sup.shutdown();
+  });
+
   it("extends monotonically and rejects widening", async () => {
     const sup = createSup(true);
     const cap = createCapability({ resource: "db", methods: ["query", "insert"] });

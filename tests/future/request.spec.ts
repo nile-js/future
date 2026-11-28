@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { createServer } from "node:net";
-import { createClusterGroup, createSupervisor, match } from "../../index";
+import { createClusterGroup, createSupervisor, describeActorError, isRequestMessage, match } from "../../index";
 import type { ActorAddress, ActorContext, ActorSelf, ClusterGroup, Message, Supervisor } from "../../index";
 import {
   createRemoteEnvelope,
@@ -130,12 +130,60 @@ describe("local requests", () => {
 
     const unknown = await sup.request({ node: sup.node, actor: "missing" }, "x");
     expect(unknown.isErr).toBe(true);
-    if (unknown.isErr) expect(unknown.error).toBe("unknown_address");
+    if (unknown.isErr) {
+      expect(unknown.error).toBe("unknown_address");
+      const detail = describeActorError(unknown);
+      expect(detail.code).toBe("unknown_address");
+      expect(detail.message).toContain("Unknown actor address");
+    }
 
     sup.terminateActor(actor.address);
     const terminated = await sup.request(actor, "x");
     expect(terminated.isErr).toBe(true);
     if (terminated.isErr) expect(terminated.error).toBe("unknown_address");
+
+    await stop(sup);
+  });
+
+  it("only the request target can resolve the reply", async () => {
+    const sup = createSup("a");
+    const target = sup.spawn((self, msg) => {
+      match(msg as Message, {
+        ping: (m) => self.emit("seen", { id: m.id, isRequest: isRequestMessage(m) }),
+        _: () => {},
+      });
+    }, { name: "target" });
+
+    const intruder = sup.spawn((self, msg, ctx) => {
+      match(msg as { msg: string; data: { id: string } }, {
+        steal: (m) => {
+          const accepted = ctx.reply(
+            { msg: "reply", from: self.address, id: m.data.id },
+            { stolen: true },
+          );
+          self.emit("stolen", { accepted });
+        },
+        _: () => {},
+      });
+    }, { name: "intruder" });
+
+    const seen = new Promise<{ id: string; isRequest: boolean }>((resolve) => {
+      target.subscribe((m) => { if (m.msg === "seen") resolve(m.data as { id: string; isRequest: boolean }); });
+    });
+    const stolen = new Promise<boolean>((resolve) => {
+      intruder.subscribe((m) => { if (m.msg === "stolen") resolve((m.data as { accepted: boolean }).accepted); });
+    });
+
+    const request = sup.request(target, "ping", undefined, { timeoutMs: 100 });
+    const details = await seen;
+    expect(details.isRequest).toBe(true);
+
+    intruder.receive({ msg: "steal", data: { id: details.id } });
+    expect(await stolen).toBe(false);
+
+    const result = await request;
+    expect(result.isErr).toBe(true);
+    if (result.isErr) expect(result.error).toBe("request_timeout");
 
     await stop(sup);
   });

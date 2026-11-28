@@ -125,8 +125,8 @@ if (writeResult.isOk) {
 ```
 
 Message dispatch: `Message` objects carry a `msg` tag field. Use future's
-`match` — inside serialized worker callbacks it is a bare global and
-`ctx.match` (no import possible there); on the main thread import it:
+`match`. Inside serialized worker callbacks it is a bare global, as is
+`ctx.match`, since no import is possible there. On the main thread, import it:
 
 ```typescript
 actor.subscribe((msg) => {

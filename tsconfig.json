@@ -13,6 +13,7 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "noEmit": true,
+    "types": ["bun"],
 
     // Best practices
     "strict": true,
@@ -26,5 +27,5 @@
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
   },
-  "exclude": ["bun-build.ts", "dist", "backup", "demo", "trash", "test-*.ts", "*-test.ts", "comprehensive-*.ts", "simple-*.ts"]
+  "exclude": ["dist", "backup", "demo", "trash", ".backup", ".commandcode", "test-*.ts", "*-test.ts", "comprehensive-*.ts", "simple-*.ts"]
 }

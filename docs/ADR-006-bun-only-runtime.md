@@ -4,7 +4,7 @@
 Accepted
 
 ## Context
-`@nilejs/future` uses worker threads for actor isolation. The worker bootstrap file (`src/future/worker-bootstrap.ts`) is written in TypeScript and imported dynamically when spawning actors. The callback serialization model (`fn.toString()` → `new Function()` in worker) requires the worker to import TypeScript modules directly.
+`@nilejs/future` uses worker threads for actor isolation. The worker bootstrap is written in TypeScript (`src/future/worker-bootstrap.ts`) and emitted as `dist/worker-bootstrap.js` for the published package. The actor resolves the source `.ts` file in development and the built `.js` file from `dist`. The callback serialization model (`fn.toString()` → `new Function()` in worker) runs inside the bootstrap either way.
 
 ## Decision
 Target **Bun exclusively** as the runtime. Drop official Node.js support.
@@ -12,7 +12,7 @@ Target **Bun exclusively** as the runtime. Drop official Node.js support.
 ## Consequences
 
 ### Positive
-- **Native TypeScript in workers**: Bun resolves `.ts` imports in worker threads without any loader or pre-compilation. This is critical for our architecture.
+- **Native TypeScript in development**: Bun resolves `.ts` imports in worker threads without a loader. The published package ships a JavaScript bootstrap entry instead.
 - **Simpler testing**: `bun test` works out of the box. No need for `tsx`, `ts-node`, or `vitest` workarounds.
 - **Reduced maintenance**: One runtime to test, one set of edge cases, one set of optimizations.
 - **Better DX**: Users don't need to configure loaders or pre-build worker files.
@@ -30,7 +30,7 @@ Target **Bun exclusively** as the runtime. Drop official Node.js support.
 
 ## Related Decisions
 - ADR 001 (Callback-Based Spawning): Relies on Bun's native TS support.
-- ADR 002 (Two-Tier Communication): Uses `SharedArrayBuffer` and `Atomics`, which work in both runtimes — but the worker entry point is the blocker.
+- ADR 002 (Two-Tier Communication): Uses `SharedArrayBuffer` and `Atomics`, which work in both runtimes, but the worker entry point is the blocker.
 
 ## Planned Future Enhancement
 **Node.js support** is tracked as a future milestone. It would require:

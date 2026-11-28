@@ -12,7 +12,7 @@ import { createDiagnosticsCollector } from "./diagnostics";
 import { createFormatUtils } from "./fmt-utils";
 import { match } from "./match-msg";
 import { watchTaskSettlement } from "./task-notify";
-import { actorErr, actorFail, actorOk } from "./errors";
+import { actorErr, actorFail, actorOk, describeActorError } from "./errors";
 import { DEFAULT_REQUEST_TIMEOUT_MS, clampRequestTimeout } from "./envelope";
 import { runFanOut } from "./fan-out";
 import { capabilityMatches, capabilityUsable, extendCapability } from "./capability";
@@ -37,7 +37,9 @@ import type {
   CapabilityConstraints,
   CapabilityNamespace,
   CapabilityOpMessage,
+  ChildMessage,
   ChainableReader,
+  CommitMessage,
   ClusterGroup,
   ClusterRuntime,
   DataNamespace,
@@ -46,6 +48,9 @@ import type {
   FanOutOptions,
   StateNamespace,
   StateOpMessage,
+  WorkerErrorMessage,
+  WorkerSendMessage,
+  WriteRequestMessage,
   FanOutReport,
   FmtType,
   InboxEntry,
@@ -56,10 +61,14 @@ import type {
   Message,
   MonitorMessage,
   RemoteEnvelope,
+  ReleaseMessage,
   ReplyMessage,
   RequestOptions,
   RequestToMessage,
+  ResourceRequestMessage,
   SendToMessage,
+  SpawnChildMessage,
+  TerminateChildMessage,
   ShareConfig,
   Supervisor,
   SupervisorConfig,
@@ -172,7 +181,8 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     });
   }
 
-  const workerPath = new URL("./worker-bootstrap.ts", import.meta.url).pathname;
+  const bootstrapExtension = import.meta.url.endsWith(".ts") ? "ts" : "js";
+  const workerPath = new URL(`./worker-bootstrap.${bootstrapExtension}`, import.meta.url).pathname;
 
   // ============================================================================
   // BoxEntry[] — supervisor-side state tracking (replaces SAB state board)
@@ -251,6 +261,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     if (!capabilityHolders.get(actorId)?.has(id)) return undefined;
     const record = capabilityRecords.get(id);
     if (!record || !capabilityUsable(record.cap)) return undefined;
+    if (record.remaining !== undefined && record.remaining <= 0) return undefined;
     return record;
   }
 
@@ -267,6 +278,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     for (const id of held) {
       const record = capabilityRecords.get(id);
       if (!record || !capabilityMatches(record.cap, resource, method)) continue;
+      if (record.remaining !== undefined && record.remaining <= 0) continue;
       if (record.remaining !== undefined) {
         record.remaining--;
         if (record.remaining <= 0) revokeCapability(id);
@@ -325,7 +337,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       });
     };
 
-    dataActorRef = spawnActor(callback, { mode: "local", cluster: config.cluster });
+    const spawned = safeTry(() =>
+      spawnActor(callback, { mode: "local", cluster: config.cluster, internal: true }),
+    );
+    if (spawned.isErr) return undefined;
+    dataActorRef = spawned.value;
     return dataActorRef;
   }
 
@@ -424,11 +440,28 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         const record = heldCapability(actorId, ref);
         if (!record) return actorFail<Capability>("auth_failed", "capability not held");
 
+        if (
+          constraints.maxUses !== undefined
+          && (!Number.isInteger(constraints.maxUses) || constraints.maxUses < 1)
+        ) {
+          return actorFail<Capability>("auth_failed", "maxUses must be a positive integer");
+        }
+
         let derived: Capability;
         try {
           derived = extendCapability(record.cap, constraints);
         } catch (error) {
           return actorFail<Capability>("auth_failed", error instanceof Error ? error.message : String(error));
+        }
+
+        // Debit the source budget so source + derived can never exceed what
+        // the source had left.
+        if (record.remaining !== undefined) {
+          const budget = record.remaining;
+          if (budget <= 0) return actorFail<Capability>("auth_failed", "capability has no uses remaining");
+          const maxUses = Math.min(constraints.maxUses ?? budget, budget);
+          derived = Object.freeze({ ...derived, maxUses });
+          record.remaining = budget - maxUses;
         }
 
         capabilityRecords.set(derived.id, { cap: derived, remaining: derived.maxUses });
@@ -684,8 +717,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   }
 
   function errorDetail(result: { readonly raw?: unknown; readonly error: string }): string {
-    const detail = result.raw as { readonly message?: string } | undefined;
-    return detail?.message ?? result.error;
+    return describeActorError(result).message;
   }
 
   /** Request/response with the same routing rules as `routeSend`. */
@@ -742,20 +774,27 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   }
 
   /** `ctx.reply` — resolves a local outbound request or an inbound transport request. */
-  function handleActorReply(actorId: ActorId, id: string | undefined, data?: unknown): void {
-    if (!id) return;
+  function handleActorReply(actorId: ActorId, id: string | undefined, data?: unknown): boolean {
+    if (!id) return false;
 
     const outbound = outboundRequests.get(id);
     if (outbound) {
+      const state = actors.get(actorId);
+      // Only the request target may answer.
+      if (!state || addressKey(state.address) !== addressKey(outbound.target)) return false;
+
       clearTimeout(outbound.timer);
       outboundRequests.delete(id);
-      const state = actors.get(actorId);
-      outbound.resolve(Ok({ msg: "reply", data, from: state?.address ?? SYSTEM_ADDRESS }));
-      return;
+      outbound.resolve(Ok({ msg: "reply", data, from: state.address }));
+      return true;
     }
 
     const inbound = inboundRequests.get(id);
-    if (inbound) inbound.reply(data);
+    if (inbound && inbound.targetId === actorId) {
+      inbound.reply(data);
+      return true;
+    }
+    return false;
   }
 
   /** Inbound cluster request → local actor, awaiting `ctx.reply`. */
@@ -1045,12 +1084,19 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
   /** Message type → handler map */
   const messageHandlers: Record<string, (actorId: ActorId, msg: WorkerToMainMessage, channel: ReturnType<typeof createMessageChannel>) => void | Promise<void>> = {
-    SEND: (actorId, msg) => handleSend(actorId, (msg as any).msg, (msg as any).data),
+    SEND: (actorId, msg) => {
+      const m = msg as WorkerSendMessage;
+      handleSend(actorId, m.msg, m.data);
+    },
     HEARTBEAT: (actorId) => handleHeartbeat(actorId),
-    WRITE_REQUEST: (actorId, msg, channel) => handleWriteRequest(actorId, msg as any, channel),
-    COMMIT: (actorId, msg) => handleCommit(actorId, (msg as any).lock),
-    RELEASE: (actorId, msg) => handleRelease(actorId, (msg as any).lock),
-    RESOURCE_REQUEST: (actorId, msg, channel) => handleResourceRequest(actorId, msg as any, channel),
+    WRITE_REQUEST: (actorId, msg, channel) => {
+      const m = msg as WriteRequestMessage;
+      handleWriteRequest(actorId, m, channel);
+    },
+    COMMIT: (actorId, msg) => handleCommit(actorId, (msg as CommitMessage).lock),
+    RELEASE: (actorId, msg) => handleRelease(actorId, (msg as ReleaseMessage).lock),
+    RESOURCE_REQUEST: (actorId, msg, channel) =>
+      handleResourceRequest(actorId, msg as ResourceRequestMessage, channel),
     LINK: (actorId, msg) => {
       const m = msg as LinkMessage;
       handleLink(m.fromId ?? actorId, m.address);
@@ -1059,10 +1105,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       const m = msg as MonitorMessage;
       handleMonitor(m.fromId ?? actorId, m.address);
     },
-    ERROR: (actorId, msg) => handleError(actorId, (msg as any).error),
-    SPAWN_CHILD: (actorId, msg, channel) => {
+    ERROR: (actorId, msg) => handleError(actorId, (msg as WorkerErrorMessage).error),
+    SPAWN_CHILD: (_actorId, msg, channel) => {
+      const request = msg as SpawnChildMessage;
       try {
-        const callbackString = (msg as any).callback;
+        const callbackString = request.callback;
         const dangerousPatterns = [/\brequire\s*\(/, /\bprocess\b/, /\bglobalThis\b/, /\bimport\s*\(/, /\beval\s*\(/, /\bFunction\s*\(/];
         if (dangerousPatterns.some((p) => p.test(callbackString))) {
           throw new Error("Callback contains potentially dangerous code patterns");
@@ -1071,23 +1118,26 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         if (typeof callback !== "function") throw new Error("Invalid callback: not a function");
         // Children inherit the spawner's mode: a worker's children are workers
         // (CHILD_MESSAGE routing + restricted refs assume a worker child).
-        const clusterName = (msg as any).cluster as string | undefined;
-        const cluster = clusterName ? boundClusters.get(clusterName) : undefined;
-        const child = spawnActor(callback, { ...(msg as any).config, mode: "worker", cluster });
+        const cluster = request.cluster ? boundClusters.get(request.cluster) : undefined;
+        const child = spawnActor(callback, { ...request.config, mode: "worker", cluster });
         channel.send({
           type: "CHILD_SPAWNED",
-          requestId: (msg as any).requestId,
+          requestId: request.requestId,
           childId: child.id,
           address: child.address,
         } as MainToWorkerMessage);
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        channel.send({ type: "CHILD_SPAWN_ERROR", requestId: (msg as any).requestId, error: errorMessage } as MainToWorkerMessage);
+        channel.send({
+          type: "CHILD_SPAWN_ERROR",
+          requestId: request.requestId,
+          error: errorMessage,
+        } as MainToWorkerMessage);
       }
     },
-    TERMINATE_CHILD: (_actorId, msg) => terminateActor((msg as any).childId),
+    TERMINATE_CHILD: (_actorId, msg) => terminateActor((msg as TerminateChildMessage).childId),
     CHILD_MESSAGE: (_actorId, msg) => {
-      const { childId, data } = msg as { childId: ActorId; data: unknown };
+      const { childId, data } = msg as ChildMessage;
       const childChannel = getChannelForActor(childId);
       if (childChannel) {
         childChannel.send({ type: "MSG", data } as MainToWorkerMessage);
@@ -1223,7 +1273,23 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     channel: ReturnType<typeof createMessageChannel>,
   ): void {
     const handler = messageHandlers[msg.type];
-    if (handler) handler(actorId, msg, channel);
+    if (!handler) return;
+
+    const fail = (error: string): void => {
+      terminateActor(actorId, `protocol_error: ${error}`);
+    };
+
+    // Worker frames are runtime input: contain sync throws and async rejections.
+    const dispatched = safeTry(() => handler(actorId, msg, channel));
+    if (dispatched instanceof Promise) {
+      dispatched
+        .then((result) => {
+          if (result.isErr) fail(result.error);
+        })
+        .catch(() => fail("handler rejected"));
+      return;
+    }
+    if (dispatched.isErr) fail(dispatched.error);
   }
 
   // ============================================================================
@@ -1268,8 +1334,14 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   }
 
   function spawnActor(callback: ActorCallback, options?: ActorConfig): ActorRef {
-    if (actors.size >= maxActors) {
-      throw new Error(`Max actors limit reached: ${maxActors}`);
+    if (!options?.internal) {
+      let userActors = 0;
+      for (const actor of actors.values()) {
+        if (!actor.config.internal) userActors++;
+      }
+      if (userActors >= maxActors) {
+        throw new Error(`Max actors limit reached: ${maxActors}`);
+      }
     }
 
     const mode: ActorMode = options?.mode ?? "local";

@@ -11,7 +11,7 @@ import type { Result } from "slang-ts";
 import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
 import { match } from "./match-msg";
 import { watchTaskSettlement } from "./task-notify";
-import { actorErr, actorFail, actorOk } from "./errors";
+import { actorErr, actorFail, actorOk, describeActorError } from "./errors";
 import { runFanOut } from "./fan-out";
 import { createFormatUtils } from "./fmt-utils";
 import type {
@@ -170,7 +170,13 @@ function createActorContext(): ActorContext {
       resolve(actorFail<Message>("request_timeout", `request timed out: ${target.node}/${target.actor}`));
     }, timeoutMs + 1000);
     pendingRequests.set(requestId, { resolve, timer });
-    postToMain({ type: "REQUEST", requestId, to: target, msg, data, timeoutMs });
+    try {
+      postToMain({ type: "REQUEST", requestId, to: target, msg, data, timeoutMs });
+    } catch (error) {
+      clearTimeout(timer);
+      pendingRequests.delete(requestId);
+      resolve(actorFail<Message>("delivery_failed", error instanceof Error ? error.message : String(error)));
+    }
   });
 
   const capabilityOp = (
@@ -186,14 +192,23 @@ function createActorContext(): ActorContext {
         resolve(actorFail<Capability | undefined>("send_timeout", "capability operation timed out"));
       }, 5000);
       pendingCapabilityOps.set(requestId, { resolve, timer });
-      postToMain({
-        type: "CAPABILITY_OP",
-        requestId,
-        op,
-        capabilityId,
-        to: to ? toAddress(to) : undefined,
-        constraints,
-      });
+      try {
+        postToMain({
+          type: "CAPABILITY_OP",
+          requestId,
+          op,
+          capabilityId,
+          to: to ? toAddress(to) : undefined,
+          constraints,
+        });
+      } catch (error) {
+        clearTimeout(timer);
+        pendingCapabilityOps.delete(requestId);
+        resolve(actorFail<Capability | undefined>(
+          "delivery_failed",
+          error instanceof Error ? error.message : String(error),
+        ));
+      }
     });
 
   const stateOp = (
@@ -208,16 +223,23 @@ function createActorContext(): ActorContext {
         resolve(actorFail<{ value?: unknown; keys?: readonly string[] }>("delivery_failed", "state operation timed out"));
       }, 5000);
       pendingStateOps.set(requestId, { resolve, timer });
-      postToMain({ type: "STATE_OP", requestId, op, key, value });
+      try {
+        postToMain({ type: "STATE_OP", requestId, op, key, value });
+      } catch (error) {
+        clearTimeout(timer);
+        pendingStateOps.delete(requestId);
+        resolve(actorFail<{ value?: unknown; keys?: readonly string[] }>(
+          "delivery_failed",
+          error instanceof Error ? error.message : String(error),
+        ));
+      }
     });
 
   const capabilityId = (capability: Capability | string): string =>
     typeof capability === "string" ? capability : capability.id;
 
-  const capabilityError = (result: { readonly raw?: unknown; readonly error: string }): string => {
-    const detail = result.raw as { readonly message?: string } | undefined;
-    return detail?.message ?? result.error;
-  };
+  const capabilityError = (result: { readonly raw?: unknown; readonly error: string }): string =>
+    describeActorError(result).message;
 
   return {
     heartbeat: () => postToMain({ type: "HEARTBEAT" }),
@@ -281,14 +303,22 @@ function createActorContext(): ActorContext {
         reject: (error) => resolve(actorErr(error.code, error.message)),
         timer,
       });
-      postToMain({ type: "SEND_TO", requestId, to: target, msg, data });
+      try {
+        postToMain({ type: "SEND_TO", requestId, to: target, msg, data });
+      } catch (error) {
+        clearTimeout(timer);
+        pendingSends.delete(requestId);
+        resolve(actorErr("delivery_failed", error instanceof Error ? error.message : String(error)));
+      }
     }),
 
     request: requestViaSupervisor,
 
-    /** Reply to a request message; no-op when the message has no id. */
+    /** Reply to a request message; returns false when the message has no id. */
     reply: (m, data) => {
-      if (m.id) postToMain({ type: "REPLY", id: m.id, data });
+      if (!m.id) return false;
+      postToMain({ type: "REPLY", id: m.id, data });
+      return true;
     },
 
     state: {

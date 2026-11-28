@@ -11,6 +11,10 @@ export type CacheGetResult =
   | { readonly found: true; readonly value: unknown }
   | { readonly found: false };
 
+/**
+ * Bounded JSON cache used by data refs (Phase 8). Values are serialized so a
+ * ref can be resolved on another node without sharing memory.
+ */
 export function createDataCache(options: {
   readonly maxEntries?: number;
   readonly ttlMs?: number;

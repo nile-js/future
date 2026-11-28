@@ -6,20 +6,20 @@
 - [x] Resource enforcement (local proxy + worker `RESOURCE_REQUEST`) with maxUses/expiry
 - [x] `ctx.capabilities.share/transfer/extend`; monotonic extension; supervisor-local targets
 - [x] Worker `CAPABILITY_OP`/`CAPABILITY_RESULT`; holdings dropped on terminate
-- [x] Tests `capabilities.spec.ts` (9)
+- [x] Tests `capabilities.spec.ts` (10, incl. no use amplification)
 
 ## Phase 8 — Distributed data
 - [x] `DataRef` + `supervisor.data` / `ctx.data` (`put/get/delete`)
 - [x] Bounded TTL JSON cache (`ClusterPolicies.dataCache`) in `data-cache.ts`
 - [x] Hidden local data actor served via request/reply; remote refs over the cluster
 - [x] Worker `ctx.data` via `requestViaSupervisor` + `dataActor` in INIT
-- [x] Tests `data.spec.ts` (7)
+- [x] Tests `data.spec.ts` (8, incl. internal actor budget)
 
 ## Phase 9 — Scheduler
 - [x] `createScheduler` with `every` / `at` / `cron(expr, handler, { timezone })`
 - [x] `node-cron` schedules (validation, timezone, no-overlap)
 - [x] cancel/stop/size, handler-error isolation, unref'd timers
-- [x] Tests `scheduler.spec.ts` (8)
+- [x] Tests `scheduler.spec.ts` (6, node-cron)
 
 ## Phase 10 — Persistence
 - [x] `createStore({ path })` on `bun:sqlite` (WAL, JSON values, prefix keys)
@@ -27,9 +27,29 @@
 - [x] Worker `STATE_OP`/`STATE_RESULT`; recovery for named actors
 - [x] Tests `persistence.spec.ts` (7)
 
+## Review fixes (AGENTS.md pass)
+- [x] Capability extension debits source `maxUses` (no amplification)
+- [x] Local replies only resolve from the request target; `ctx.reply` returns boolean
+- [x] Worker protocol handlers typed (no `as any`) and dispatched through `safeTry`
+- [x] Hidden data actor is internal (no `maxActors` cost) and failure-safe
+- [x] Cluster secret minimum 16 bytes; socket auth failures map to `auth_failed`
+- [x] `RequestMessage`/`isRequestMessage`, `describeActorError`
+- [x] JSDoc examples on public factories
+- [x] docs-verify covers phases 4–10; stale docs corrected
+- [x] vitest removed; all tests on `bun:test`; `.backup`/`.commandcode` ignored
+
+## Toolchain
+- [x] Bun 1.4.4 → 1.4.5
+- [x] TypeScript 7.0.2 (`types: ["bun"]` in tsconfig)
+- [x] tsdown 0.23.7 replaces `bun-build.ts` + `tsconfig.build.json`
+- [x] Build entries: `index`, `worker-bootstrap`, `vm-bootstrap`; `.js` + `.d.ts` output
+- [x] Bootstrap paths resolve source `.ts` and built `.js`
+- [x] Peer TypeScript `^5.9.3 || ^7.0.2` (optional)
+
 ## Verification
-- typecheck clean, **523/523 tests** across 29 files, build clean.
-- Docs: README sections, spec §5 additions, context.md.
+- typecheck clean, **532/532 tests** across 29 files, build clean.
+- Docs: README sections and deep links, spec §5 additions, context.md, docs-verify phases 4–10, and new `docs/` pages for addressing, request/reply, fan-out, tasks, capabilities, data, scheduling, and persistence.
+- README rewritten for approachability: one actor, feature table, isolation levels, Tier 1/Tier 2, remote actors, supervision, resources/capabilities, API summary, constraints, deep links.
 
 ## Design notes
 - Capabilities are supervisor-local authority; remote envelope auth remains node-level

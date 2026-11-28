@@ -37,3 +37,7 @@ backup
 .bak
 trash
 #demo
+
+# agent workspace
+.backup/
+.commandcode/

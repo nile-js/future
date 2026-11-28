@@ -324,6 +324,9 @@ export type Message = {
   readonly id?: string;
 };
 
+/** A message that arrived through `request()` — `ctx.reply` always works on it. */
+export type RequestMessage = Message & { readonly id: string };
+
 /**
  * ActorSelf — minimal self-reference. `emit` broadcasts a Tier 1 signal to
  * subscribers; `send` on ctx is the directed path. `id` is the instance id,
@@ -385,8 +388,11 @@ export type ActorContext = {
     data?: unknown,
     options?: RequestOptions,
   ) => Promise<Result<Message, ActorErrorCode>>;
-  /** Reply to a request message (`m.id` present). No-op for other messages. */
-  readonly reply: (m: Message, data?: unknown) => void;
+  /**
+   * Reply to a request message. Returns false when `m` is not a request
+   * (no correlation id), so callers can detect misuse without an exception.
+   */
+  readonly reply: (m: Message, data?: unknown) => boolean;
   /** Capability share/transfer/extend for this actor's held capabilities. */
   readonly capabilities: CapabilityNamespace;
   /** Cluster data cache access (refs travel in messages; values are JSON). */
@@ -467,6 +473,8 @@ export type ActorConfig = {
   readonly cluster?: ClusterGroup;
   /** Initial capabilities held by this actor (enforced when configured). */
   readonly capabilities?: readonly Capability[];
+  /** @internal Framework-owned actors (data cache) bypass the maxActors budget. */
+  readonly internal?: boolean;
   /**
    * Execution mode — where the actor runs. `local` (default) runs the callback
    * in-process with full lexical scope; `worker` serializes it into an isolated

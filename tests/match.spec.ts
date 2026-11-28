@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 // slang-ts `match` (Result/Option dispatch on `.type`) — imported from slang
 // directly: our root barrel's `match` is the message-tag dispatcher on `.msg`.
 import { atom, Err, match, matchAll, Ok, option } from "slang-ts";

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "bun:test";
 import { calculateBackoff, retrySpawn } from "../../src/future/restart";
 import {
   selectActorsToRestart,

@@ -1,6 +1,6 @@
 # Future Distributed Actor Additions
 
-**Status:** Proposed
+**Status:** Implemented (phases 1-10; see task.md/context.md)
 **Scope:** Distributed actors, actor-owned computations, capabilities, distributed execution, scheduling, and optional persistence.
 
 ---

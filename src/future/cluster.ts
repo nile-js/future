@@ -80,6 +80,9 @@ function validateConfig(config: ClusterConfig): void {
   if (typeof config.auth?.secret !== "string" || config.auth.secret.length === 0) {
     throw new Error("ClusterGroup: auth.secret is required");
   }
+  if (Buffer.byteLength(config.auth.secret) < 16) {
+    throw new Error("ClusterGroup: auth.secret must be at least 16 bytes (32+ recommended)");
+  }
   const transport = config.transport;
   if (transport.type !== "socket.io" && transport.type !== "http") {
     throw new Error(`ClusterGroup: unknown transport type: ${String((transport as { type?: string }).type)}`);
@@ -246,7 +249,8 @@ function createSocketIOTransport(params: TransportParams): Transport {
         finish(actorOk());
       });
       socket.on("connect_error", (error: Error) => {
-        finish(actorErr("transport_failed", `connect failed: ${node}: ${error.message}`));
+        const code = error.message.includes("cluster_auth_failed") ? "auth_failed" : "transport_failed";
+        finish(actorErr(code, `connect failed: ${node}: ${error.message}`));
         socket.close();
       });
       socket.on("send", (raw: unknown) => onRaw(raw));
@@ -497,6 +501,18 @@ function createHttpTransport(params: TransportParams): Transport {
 // Cluster group
 // ============================================================================
 
+/**
+ * Declare transport, auth, and policies once; bind the result to a supervisor,
+ * a supervision group, or an individual actor. A handle is node-scoped.
+ *
+ * @example
+ * const compute = createClusterGroup({
+ *   name: "compute",
+ *   transport: { type: "socket.io", listen: { port: 4700 } },
+ *   auth: { secret: clusterSecret },
+ * });
+ * const supervisor = createSupervisor({ node: "node-a", cluster: compute });
+ */
 export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
   validateConfig(config);
 

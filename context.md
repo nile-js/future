@@ -21,7 +21,8 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/vm-bootstrap.ts` | VM subprocess entry point (process.on("message")/process.send IPC) |
 | `src/future/match-msg.ts` | `match()` message-tag dispatch helper (import / ctx.match / worker global) |
 | `src/future/task-notify.ts` | Shared settle-notification for actor-owned SuperPromises (local + worker ctx) |
-| `src/future/errors.ts` | `actorErr`/`actorOk`/`actorFail` — typed codes over slang `Result` (`error` = code, `raw` = detail) |
+| `src/future/errors.ts` | `actorErr`/`actorOk`/`actorFail` + `describeActorError` — typed codes over slang `Result` |
+| `src/future/messages.ts` | `isRequestMessage` guard (`RequestMessage`) |
 | `src/future/envelope.ts` | zod wire schema, canonical JSON, HMAC sign/verify, replay cache, rate limiter |
 | `src/future/cluster.ts` | `createClusterGroup` — Socket.IO + HTTP transports, auth handshake, routing |
 | `src/future/fan-out.ts` | `runFanOut` — bounded concurrency, ordered outcomes, originator-side reduce |
@@ -33,6 +34,7 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/index.ts` | Barrel export for future domain |
 | `src/index.ts` | Re-exports slang-ts |
 | `index.ts` | Root entry — exports future + slang-ts |
+| `tsdown.config.ts` | Build config: `index`, `worker-bootstrap`, `vm-bootstrap` entries; ESM, declarations |
 
 ## Conventions
 - **No classes**. Factory functions only. `createSupervisor()` returns plain object with methods.
@@ -48,12 +50,14 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 ## Dependencies
 - `slang-ts` — Result, Option, match, matchAll, safeTry, pipe, atom, println, panic
 - `zod` — resource schema validation + remote envelope schema
-- `socket.io` / `socket.io-client` — WebSocket cluster transport (works on Bun 1.4.4)
+- `socket.io` / `socket.io-client` — WebSocket cluster transport (works on Bun 1.4.5)
 - `node-cron` — cron schedules in the optional scheduler
 - `node:worker_threads` — worker threads (Bun has full compatibility)
 - `node:crypto` — HMAC envelope auth + capability ids
 - `bun:sqlite` — opt-in durable `ctx.state` store (Bun built-in)
 - `node:http` + `Bun.serve` — cluster listeners
+- `tsdown` 0.23.7 (dev) — bundling and declaration output
+- `typescript` 7.0.2 (dev) — typecheck and declarations
 
 ## Architecture
 
@@ -199,8 +203,8 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Clusters (Phase 4)**: `createClusterGroup({ name, transport, auth, policies })`; binding resolution actor → group → supervisor → none. Unclustered actors are local-only; cross-cluster sends Err `cluster_mismatch`. Same-node targets stay local. Remote targets go through Socket.IO or HTTP using one zod-validated, HMAC-signed `RemoteEnvelope`; receivers check sig, ts (±30s), replay id, cluster, allowlist. Error codes add `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`; `foreign_node` removed.
 - **Remote capability gap**: Tier 2/SAB never crosses a transport (wire `data` is JSON). Cross-node link/monitor/DOWN, retries, and node discovery are later phases. Transport failures are delivery errors, never actor deaths.
 - **`ctx.request` / `ctx.reply` (Phase 5)**: request/response over messaging. `request(to, msg, data?, { timeoutMs? })` → `Promise<Result<Message, ActorErrorCode>>`; request `Message.id` is internal and `ctx.reply(m, data)` uses it. Local: supervisor outbound/inbound pending maps. Worker: `REQUEST`/`REQUEST_RESULT`/`REPLY` protocol. Remote: `kind: "request"` envelope answered transport-natively (Socket.IO ack / HTTP 200 body), reply envelope HMAC-validated against id + target. Adds `request_timeout` (caller 5s default, receiver 30s clamp). At-most-once; no retries/offline queue.
-- **Capabilities (Phase 7)**: `createCapability({ resource, methods?, expiresAt?, maxUses?, transferable?, shareable? })`; `ActorConfig.capabilities` grants at spawn; `SupervisorConfig.capabilities.enforce` opts into resource checks (default off). `ctx.capabilities.share/transfer/extend` — extension is monotonic (resource `"*"`→concrete, methods/expiry/uses shrink, transfer/share can only be disabled). `maxUses` consumed per resource call; holdings dropped on terminate. Capabilities are supervisor-local; remote targets → `cluster_mismatch`; cluster auth stays node-level HMAC.
-- **Data refs (Phase 8)**: `supervisor.data` / `ctx.data` `put/get/delete`; bounded JSON cache (`ClusterPolicies.dataCache`), served by a hidden local actor over request/reply; `DataRef { cluster, node, actor, key }` travels in messages. Cluster required; refs are bearer tokens; `data_not_found`. Remote values travel as JSON (no Tier 2).
+- **Capabilities (Phase 7)**: `createCapability({ resource, methods?, expiresAt?, maxUses?, transferable?, shareable? })`; `ActorConfig.capabilities` grants at spawn; `SupervisorConfig.capabilities.enforce` opts into resource checks (default off). `ctx.capabilities.share/transfer/extend` — extension is monotonic and **debits the source's remaining uses**, so source + derived can never exceed the source budget; resource `"*"`→concrete, methods/expiry shrink, transfer/share only disabled. `maxUses` consumed per resource call; zero-balance records are unusable; holdings dropped on terminate. Capabilities are supervisor-local; remote targets → `cluster_mismatch`; cluster auth stays node-level HMAC.
+- **Data refs (Phase 8)**: `supervisor.data` / `ctx.data` `put/get/delete`; bounded JSON cache (`ClusterPolicies.dataCache`), served by a hidden **internal** actor (bypasses `maxActors`, errors return `Err`) over request/reply; `DataRef { cluster, node, actor, key }` travels in messages. Cluster required; refs are bearer tokens; `data_not_found`. Remote values travel as JSON (no Tier 2).
 - **Scheduler (Phase 9)**: `createScheduler()` with `every`, `at`, `cron(expr, handler, { timezone })`; `cron` delegates to `node-cron` (`timezone`, no-overlap); handler errors swallowed; `cancel`/`stop`.
 - **Persistence (Phase 10)**: `createStore({ path })` (`bun:sqlite`); `SupervisorConfig.store` enables `ctx.state.get/set/delete/keys`, namespaced by actor address (named actors recover; unnamed don't). JSON values; user-owned store; `store_unavailable` when absent. No event sourcing/automatic memory persistence.
 - **`fanOut` (Phase 6)**: `supervisor.fanOut` / `ctx.fanOut(targets, msg, { data | dataFor, timeoutMs, concurrency, reduce })` → `FanOutReport`. One `request` per target; entries input-ordered with typed errors; never rejects for target failures; `reduce` runs at the originator over successes in input order (exceptions captured in `reduceError`). `data`/`dataFor`/`reduce` run locally (workers run the loop in-worker). Defaults to full concurrency; invalid values throw. No discovery/selection (capabilities Phase 7).
@@ -213,22 +217,30 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Use `bun test`**. Bun has native TypeScript support in worker threads.
 - Tests in `tests/future/*.spec.ts` for future features.
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **521 tests pass, 0 fail** (29 files: future incl. 10 modes + 10 tasks + 15 addressing + 12 transport + 15 request + 11 fan-out + 9 capabilities + 7 data + 6 scheduler + 7 persistence, docs-verify incl. Tasks/Addressing, vm suite, slang-ts). Run on Bun 1.4.4 / slang-ts 0.2.3 / socket.io 4.8.4 / node-cron 4.6.0. All tests use `bun:test`.
+- **532 tests pass, 0 fail** (29 files: future incl. 10 modes + 10 tasks + 15 addressing + 13 transport + 16 request + 11 fan-out + 10 capabilities + 8 data + 6 scheduler + 7 persistence, docs-verify incl. Tasks/Addressing/Phases 4-10, vm suite, slang-ts). Run on Bun 1.4.5 / TypeScript 7.0.2 / tsdown 0.23.7 / slang-ts 0.2.3 / socket.io 4.8.4 / node-cron 4.6.0. All tests use `bun:test` (vitest removed).
 
 ## Runtime Requirement
-- **Bun v1.4+ only** (tested on 1.4.4). Node.js is not supported.
-- Worker threads rely on Bun's native `.ts` resolution.
+- **Bun v1.4+ only** (tested on 1.4.5). Node.js is not supported.
+- Actor and VM bootstraps resolve `.ts` from source and `.js` from the built package.
 - If Node.js support is needed, it requires a pre-compiled worker bootstrap or `tsx` loader — not currently implemented.
 
 ## Documentation Status
-- `README.md` — Simplified overview. Motivational briefing, featured example, quick features, Erlang inspiration, Benchmarks, Message Dispatch. Deep dives linked.
+- `README.md` — Approachable overview: one actor, feature table, isolation levels, Tier 1/Tier 2 messaging, remote actors, supervision, resources/capabilities, API summary, constraints, deep links.
 - `docs/architecture.md` — Worker model, memory pool, state machine, performance, slang-ts
 - `docs/shared-memory.md` — Tier 2, write/read/release, authorization, lease, buffer, lock
 - `docs/supervision.md` — Strategies, groups, linking, monitoring, child actors, termination, backoff
 - `docs/diagnostics.md` — Configuration reference, sampling, per-actor and supervisor metrics
 - `docs/resources.md` — Intent relay, schema validation, cleanup hooks
-- `docs/transport.md` — Clusters, Socket.IO/HTTP transports, envelope auth, policies
-- `spec.md` — Canonical spec (1400 lines, 20 sections, 8 ADRs)
+- `docs/transport.md` — Clusters, Socket.IO/HTTP transports, signing, policies, limits
+- `docs/addressing.md` — Addresses, directed sends, supervision by address
+- `docs/request-response.md` — Request/reply, timeouts, failures
+- `docs/fan-out.md` — Many targets, ordered outcomes, originator reduction
+- `docs/tasks.md` — Named actor computations and settle messages
+- `docs/capabilities.md` — Resource authority, share, transfer, extend
+- `docs/data.md` — Data references, cache bounds, remote resolution
+- `docs/scheduling.md` — Timers and cron expressions
+- `docs/persistence.md` — Durable actor state and recovery rules
+- `spec.md` — Canonical spec (~1650 lines, 20 sections, 8 ADRs)
 - `docs/ADR-006-bun-only-runtime.md` — Bun-only runtime decision
 - `context.md` — Project context (this file)
 
@@ -241,16 +253,19 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - `ctx.fmt.alloc()` creates heap buffers (not SAB-backed). Data is copied into SAB on `ctx.write()`. JSDoc corrected.
 - Resource proxy sends `args[0]` (first argument) to `resourceManager.execute`, not the rest array. Fixed from original `args` spread.
 - **createVm is heavy**: real subprocess, JSON-serialized IPC, no Tier 2 across boundary. Deliberately limited (no actors/supervision) to prevent overuse. Prefer createSupervisor for normal workloads.
-- **Worker resourceLimits** (Node parity): ⚠️ **NOT enforced on Bun 1.4.4** — JSC has no per-VM heap ceiling, values accepted but no capping. Upstream tracking PR #32896. For hard memory isolation use createVm (OS process boundary).
+- **Worker resourceLimits** (Node parity): ⚠️ **NOT enforced on Bun 1.4.4+** — JSC has no per-VM heap ceiling, values accepted but no capping. Upstream tracking PR #32896. For hard memory isolation use createVm (OS process boundary).
 - **slang-ts SuperPromise abort/timeout is cooperative** (verified in slang source: timeout fires the signal; executors ignoring it hang forever). Noted for upstream fix in slang — do not work around it in future.
 - **slang-ts safeTry `{ throw: true }` re-throws synchronously** for sync callbacks (rejects for async ones). Non-Error thrown values become `Err(JSON.stringify(value))` (0.2.3), not `Err(String(value))`.
 - **Bun IPC for VMs**: parent `Bun.spawn({ cmd, ipc: (msg) => ..., serialization: "json" })` + `child.send()`. Child side: `process.on("message")` / `process.send()` (Node fork-style). NOT `process.parentPort`.
-- **Remote Tier 2 is impossible by design**: SAB handles never cross a transport; remote `data` must be JSON. Large remote data needs Phase 8 (chunking/remote refs).
-- **Cluster auth is node-level HMAC**: any node holding the secret can claim any actor in the cluster. Per-actor capability tokens are Phase 7.
+- **Remote Tier 2 is impossible by design**: SAB handles never cross a transport; remote data is JSON, and large remote values use data refs.
+- **Cluster auth is node-level HMAC**: any node holding the secret can claim any actor in the cluster. Capabilities govern resources on one supervisor.
 - **No remote supervision yet**: cross-node link/monitor/DOWN is not implemented; transport failure is a delivery `Err`, never actor death.
 - **No offline queue/retry**: sends while a peer is disconnected fail (`transport_failed`); HTTP replies require explicit `peers`. Requests are at-most-once — no automatic retry/queue; in-flight requests fail with `request_timeout`/`transport_failed`.
+- **Build warning on TypeScript 7.0**: tsdown reports the `tsgo` declaration generator as deprecated and asks for TypeScript 7.1. Upgrade when 7.1 is published; the build still succeeds on 7.0.2.
 
 ## Recent Changes
+- Toolchain: Bun 1.4.4 → 1.4.5, TypeScript 5 → 7.0.2, build moved from `bun-build.ts` + `tsc -p tsconfig.build.json` to `tsdown` 0.23.7 (`tsdown.config.ts`). Build emits `index.js`, `worker-bootstrap.js`, `vm-bootstrap.js`, chunks, and `.d.ts` into `dist`; bootstraps resolve `.ts` in source and `.js` in the package. TypeScript peer is `^5.9.3 || ^7.0.2` and optional. `bun run build` is `tsdown`; `bun run export` runs tests, typecheck, build.
+- Review fixes: capability extension now debits the source budget (no use amplification); local replies must come from the request target; worker protocol handlers are typed and dispatched through `safeTry` (malformed/rejected frames terminate the offending actor instead of leaking); hidden data actor is internal (does not consume `maxActors`) and returns `Err`; cluster secret minimum 16 bytes and socket auth failures map to `auth_failed`; `RequestMessage`/`isRequestMessage` + `describeActorError` added; `ctx.reply` returns boolean; public factories have JSDoc examples; docs-verify covers phases 4–10; vitest removed and `.backup`/`.commandcode` ignored.
 - Phase 10 (additions doc): opt-in persistence. `createStore({ path })` wraps `bun:sqlite` (WAL, JSON values, key prefix queries). `SupervisorConfig.store` enables `ctx.state.get/set/delete/keys`, namespaced by actor address — named actors recover across restarts/new supervisors; unnamed don't. Worker state ops use `STATE_OP`/`STATE_RESULT`. Store is user-owned; JSON only; `store_unavailable` when absent.
 - Phase 9 (additions doc): `createScheduler()` with `every`/`at`/`cron(expr, handler, { timezone })`. Cron delegates to `node-cron` (timezone option, no-overlap); handler errors swallowed; cancel/stop; tasks unref'd.
 - Phase 8 (additions doc): cluster data refs. `supervisor.data` / `ctx.data` (`put/get/delete`) back a bounded TTL JSON cache per node (`ClusterPolicies.dataCache`), served by a hidden local data actor over request/reply. `DataRef { cluster, node, actor, key }` is passed in messages and resolved locally or remotely. Cluster required; refs are bearer tokens; `data_not_found`; no Tier 2 across the wire.

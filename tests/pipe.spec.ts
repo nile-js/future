@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "bun:test";
 import { pipe, Ok, Err, option, atom, type Result } from "../src";
 
 describe("pipe", () => {

@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect } from "bun:test";
 import { option, atom, Ok, Err } from "../src";
 
 describe("andThen", () => {

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "bun:test";
 import { createGroupManager } from "../../src/future/group-manager";
 import type { ActorCallback, ActorConfig, ActorRef } from "../../src/future/types";
 

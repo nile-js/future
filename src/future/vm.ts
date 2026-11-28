@@ -32,7 +32,8 @@
  */
 export function createVm(callback: VmCallback): Vm {
   const vmId = generateId("vm");
-  const vmBootstrapPath = new URL("./vm-bootstrap.ts", import.meta.url).pathname;
+  const bootstrapExtension = import.meta.url.endsWith(".ts") ? "ts" : "js";
+  const vmBootstrapPath = new URL(`./vm-bootstrap.${bootstrapExtension}`, import.meta.url).pathname;
 
   let closed = false;
   const subscribers = new Set<(msg: VmMessage) => void>();

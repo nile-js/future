@@ -9,6 +9,17 @@ import { randomUUID } from "node:crypto";
 import { schedule, validate } from "node-cron";
 import type { Scheduler, ScheduledJob } from "./types";
 
+/**
+ * Optional scheduling facility above actors (timers + node-cron). Handlers may
+ * trigger any Future work; scheduling is never part of actor identity.
+ *
+ * @example
+ * const scheduler = createScheduler();
+ * scheduler.every(60_000, () => supervisor.send(worker, "tick"));
+ * scheduler.cron("0 9 * * MON", () => supervisor.send(worker, "weekly"), {
+ *   timezone: "America/New_York",
+ * });
+ */
 export function createScheduler(): Scheduler {
   const jobs = new Map<string, ScheduledJob>();
   let stopped = false;
