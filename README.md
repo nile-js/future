@@ -252,7 +252,7 @@ if (result.isErr) {
 const sent = await ctx.send(greeter, "greet", { text: "hi" });
 ```
 
-`send(to: ActorRef | ActorAddress, …)` returns `Promise<ActorSendResult>` (`Result<void, ActorErrorCode>`). Codes: `unknown_address`, `actor_terminated`, `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`, `send_timeout`, `delivery_failed`. `Ok` means routed into a live actor's queue (not proof of handling). Messages carry the sender's address in `from`. `self.emit` broadcasts to subscribers — directed delivery is `ctx.send` / `supervisor.send`.
+`send(to: ActorRef | ActorAddress, …)` returns `Promise<ActorSendResult>` (`Result<void, ActorErrorCode>`). Codes: `unknown_address`, `actor_terminated`, `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`, `send_timeout`, `request_timeout`, `delivery_failed`. `Ok` means routed into a live actor's queue (not proof of handling). Messages carry the sender's address in `from`. `self.emit` broadcasts to subscribers — directed delivery is `ctx.send` / `supervisor.send`.
 
 `link`, `monitor`, and `terminateActor` accept a ref **or** an address, so discovering an actor by address is enough:
 
@@ -311,6 +311,23 @@ Binding resolution is actor → supervision group → supervisor. Actors with no
 
 **Tier 2 is local-only.** SAB handles never cross a transport; remote `data` is JSON. Cross-node link/monitor/`DOWN` is not implemented yet.
 
+### Request / Response
+
+`request` is request/response over ordinary messages — same code local and remote:
+
+```typescript
+const reply = await supervisor.request(echo, "greet", { name: "Ada" }, { timeoutMs: 2000 });
+if (reply.isOk) println(reply.value.data);
+
+// Inside the target actor:
+match(msg, {
+  greet: (m) => ctx.reply(m, { text: `hi ${m.data.name}` }),
+  _: (m) => self.emit("error", { reason: m.msg }),
+});
+```
+
+`request(to, msg, data?, { timeoutMs? })` returns `Promise<Result<Message, ActorErrorCode>>` with the reply (`msg: "reply"`, `from` = target). `ctx.reply(m, data)` works because request messages carry an internal `id`; you never handle it. Timeout → `Err("request_timeout")`. Replies are transport-native: a Socket.IO ack or the HTTP response body, all signed by the same envelope. At-most-once — no automatic retries or offline queue.
+
 ### Context
 
 Injected into every actor callback. Everything the actor needs:
@@ -326,6 +343,8 @@ Injected into every actor callback. Everything the actor needs:
 | `ctx.link(actor \| address)` | 1 | Bi-directional failure propagation |
 | `ctx.monitor(actor \| address)` | 1 | Get a `DOWN` notification when an actor dies |
 | `ctx.send(actor \| address, msg, data?)` | 1 | Directed message; returns `Promise<ActorSendResult>` |
+| `ctx.request(actor \| address, msg, data?, opts?)` | 1 | Request/response; returns `Promise<Result<Message, ActorErrorCode>>` |
+| `ctx.reply(m, data?)` | 1 | Reply to a request message (`m.id` is internal) |
 | `ctx.spawn(callback)` | 1 | Create a child actor from inside a worker |
 | `ctx.task(name, executor, opts?)` | n/a | Start/replace a named owned SuperPromise; settle auto-sends `task-settled` |
 | `ctx.abortTask(name)` | n/a | Abort a named owned task; returns whether one was running |
@@ -351,6 +370,7 @@ type Message = {
   readonly data?: unknown;      // Tier 1 payload
   readonly handle?: Lock;       // Tier 2 shared memory reference
   readonly from: ActorAddress;  // Auto-injected by supervisor
+  readonly id?: string;         // Request correlation only — reply via ctx.reply(m)
 };
 ```
 

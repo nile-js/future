@@ -61,6 +61,26 @@ Inside a callback, `msg.from` is the sender's handle; reply with
 - `send_timeout` — HTTP request timed out.
 - `delivery_failed` — malformed or oversized frame.
 
+## Request / response
+
+```typescript
+const reply = await supervisor.request(echo, "ping", { n: 1 }, { timeoutMs: 2000 });
+if (reply.isOk) println(reply.value.data);
+
+// target actor
+ping: (m) => ctx.reply(m, { pong: m.data }),
+```
+
+- Same API local, worker, or remote; `to` accepts a ref or address.
+- The reply is a `Message` (`msg: "reply"`, `from` = target). Request messages
+  carry an internal `id`; `ctx.reply` uses it — users never see it.
+- Reply transport: pending map (local/worker), Socket.IO ack, or HTTP response
+  body. Reply envelopes are HMAC-signed and checked against the request id and
+  target before resolving.
+- `request_timeout`: caller default 5 s, receiver clamp 30 s (max 60 s).
+- At-most-once: no retries, no offline queue. Socket.IO reconnect is the only
+  reconnection.
+
 ## Envelope
 
 One zod-validated JSON envelope crosses both transports:

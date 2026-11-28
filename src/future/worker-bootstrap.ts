@@ -11,13 +11,13 @@ import type { Result } from "slang-ts";
 import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
 import { match } from "./match-msg";
 import { watchTaskSettlement } from "./task-notify";
-import { actorErr, actorOk } from "./errors";
+import { actorErr, actorFail, actorOk } from "./errors";
 import { createFormatUtils } from "./fmt-utils";
 import type {
-  ActorAddress, ActorError, ActorSendResult, ActorSelf, ActorContext, ActorCallback, ActorRef, FormatUtils,
-  Lock, Message, WorkerInitPayload, WorkerSpawnPayload, SupervisorConfig,
+  ActorAddress, ActorError, ActorErrorCode, ActorSendResult, ActorSelf, ActorContext, ActorCallback,
+  ActorRef, FormatUtils, Lock, Message, WorkerInitPayload, WorkerSpawnPayload, SupervisorConfig,
   ChildSpawnedMessage, ChildSpawnErrorMessage, InboxMessage, WriteGrantedMessage,
-  SendResultMessage,
+  SendResultMessage, RequestResultMessage,
 } from "./types";
 
 if (!parentPort) throw new Error("worker-bootstrap must run inside a worker thread");
@@ -33,7 +33,7 @@ type IncomingMessage =
   | { readonly type: "TERMINATE" }
   | { readonly type: "RESOURCE_RESPONSE"; readonly id: string; readonly result: unknown }
   | { readonly type: "RESOURCE_ERROR"; readonly id: string; readonly error: string }
-  | ChildSpawnedMessage | ChildSpawnErrorMessage | SendResultMessage;
+  | ChildSpawnedMessage | ChildSpawnErrorMessage | SendResultMessage | RequestResultMessage;
 
 type PendingEntry = {
   resolve: (value: unknown) => void;
@@ -58,6 +58,11 @@ const pendingChildSpawns = new Map<string, PendingEntry>();
 const pendingSends = new Map<string, {
   resolve: () => void;
   reject: (error: ActorError) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}>();
+/** Outbound worker requests awaiting REQUEST_RESULT. */
+const pendingRequests = new Map<string, {
+  resolve: (result: Result<Message, ActorErrorCode>) => void;
   timer: ReturnType<typeof setTimeout> | null;
 }>();
 /** Actor-owned SuperPromises by task name — aborted on TERMINATE. */
@@ -200,6 +205,24 @@ function createActorContext(): ActorContext {
       postToMain({ type: "SEND_TO", requestId, to: target, msg, data });
     }),
 
+    /** Request/response via supervisor; reply arrives over REQUEST_RESULT. */
+    request: (to, msg, data, options) => new Promise<Result<Message, ActorErrorCode>>((resolve) => {
+      const target = toAddress(to);
+      const requestId = `request-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const timeoutMs = options?.timeoutMs ?? 5000;
+      const timer = setTimeout(() => {
+        pendingRequests.delete(requestId);
+        resolve(actorFail<Message>("request_timeout", `request timed out: ${target.node}/${target.actor}`));
+      }, timeoutMs + 1000);
+      pendingRequests.set(requestId, { resolve, timer });
+      postToMain({ type: "REQUEST", requestId, to: target, msg, data, timeoutMs });
+    }),
+
+    /** Reply to a request message; no-op when the message has no id. */
+    reply: (m, data) => {
+      if (m.id) postToMain({ type: "REPLY", id: m.id, data });
+    },
+
     spawn: (childCallback: ActorCallback): Promise<ActorRef> =>
       new Promise<ActorRef>((resolve, reject) => {
         const requestId = `child-spawn-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -280,6 +303,11 @@ function rejectAllPending(reason: string): void {
     p.reject({ code: "actor_terminated", message: reason });
   }
   pendingSends.clear();
+  for (const [, p] of pendingRequests) {
+    if (p.timer) clearTimeout(p.timer);
+    p.resolve(actorFail<Message>("actor_terminated", reason));
+  }
+  pendingRequests.clear();
 }
 
 // --- Message handlers ---
@@ -393,6 +421,23 @@ function handleSendResult(msg: SendResultMessage): void {
   pendingSends.delete(msg.requestId);
 }
 
+function handleRequestResult(msg: RequestResultMessage): void {
+  const pending = pendingRequests.get(msg.requestId);
+  if (!pending) return;
+  if (pending.timer) clearTimeout(pending.timer);
+  pendingRequests.delete(msg.requestId);
+
+  if (msg.error) {
+    pending.resolve(actorFail<Message>(msg.error.code, msg.error.message));
+    return;
+  }
+  if (!msg.reply) {
+    pending.resolve(actorFail<Message>("delivery_failed", "request result missing reply"));
+    return;
+  }
+  pending.resolve(Ok({ msg: msg.reply.msg, data: msg.reply.data, from: msg.reply.from }));
+}
+
 function handleChildSpawnError(msg: ChildSpawnErrorMessage): void {
   const pending = pendingChildSpawns.get(msg.requestId);
   if (!pending) return;
@@ -420,6 +465,7 @@ const incomingHandlers: Record<string, (msg: IncomingMessage) => void | Promise<
   CHILD_SPAWNED: (msg) => handleChildSpawned(msg as ChildSpawnedMessage),
   CHILD_SPAWN_ERROR: (msg) => handleChildSpawnError(msg as ChildSpawnErrorMessage),
   SEND_RESULT: (msg) => handleSendResult(msg as SendResultMessage),
+  REQUEST_RESULT: (msg) => handleRequestResult(msg as RequestResultMessage),
   MSG: (msg) => handleIncomingMsg((msg as { readonly data: unknown }).data),
 };
 

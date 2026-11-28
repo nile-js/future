@@ -240,16 +240,18 @@ type FmtType = "json" | "string" | "binary" | "cbor";
 
 // Routable identity — plain serializable data, never a process handle.
 type ActorAddress = {
-  node: string;          // Runtime identity (transport resolved separately, Phase 4)
+  cluster?: string;      // Present for cluster-bound actors; opaque to users
+  node: string;          // Runtime identity
   actor: string;         // Stable ActorConfig.name, else the instance id
 };
 
 type Message = {
   msg: string;           // Tag for match() dispatch
   type?: FmtType;        // Required for Tier 2. Absent for Tier 1 (json assumed)
-  data?: Uint8Array;     // Raw bytes. Always raw. No auto-decode.
+  data?: unknown;        // Tier 1 payload (deserialized JSON)
   handle?: Lock;         // Tier 2 SAB reference. Absent for Tier 1
   from: ActorAddress;    // Auto-injected by supervisor. Sender never sets this.
+  id?: string;           // Request correlation only; reply with ctx.reply(m)
 };
 ```
 
@@ -310,8 +312,31 @@ const supervisor = createSupervisor({ node: "node-a", cluster: compute });
 - **Tier 2 stays local.** No SAB/handles cross a transport; wire `data` is JSON.
 - **Socket.IO** keeps one connection per peer; inbound connections double as
   reply routes. **HTTP** is a stateless POST to `/future/send`.
-- Cross-node `link`/`monitor`/`DOWN`, request/response, retries, offline queues,
-  node discovery, and remote spawn are out of scope for this phase.
+- Cross-node `link`/`monitor`/`DOWN`, retries, offline queues, node discovery,
+  and remote spawn are out of scope for this phase.
+
+### Request / Response (Phase 5)
+
+`request()` is request/response over the same message model; fire-and-forget
+`send` is unchanged.
+
+```typescript
+const reply = await supervisor.request(greeter, "greet", { name: "Ada" }, { timeoutMs: 2000 });
+if (reply.isOk) println(reply.value.data);
+// target: greet: (m) => ctx.reply(m, { text: `hi ${m.data.name}` })
+```
+
+- `request(to: ActorRef | ActorAddress, msg, data?, { timeoutMs? })` returns
+  `Promise<Result<Message, ActorErrorCode>>`; the reply message has `msg:
+  "reply"`, `from` = target, and `data` = reply payload.
+- Request messages carry an internal `id`; `ctx.reply(m, data)` replies without the
+  user touching ids. Replies to non-request messages are a no-op.
+- Replies are transport-native: local pending map, Socket.IO ack, or HTTP POST
+  response body. A reply envelope is HMAC-signed and validated against the
+  request id and target.
+- `request_timeout` (default 5 s caller-side, receiver clamp 30 s) is the only new
+  code. At-most-once: no automatic retry or offline queue; Socket.IO reconnect is
+  the only reconnection.
 
 ### Actor Callback Interface
 
@@ -478,6 +503,8 @@ Most libraries in TypeScript and JavaScript cannot do this. @nilejs/future and E
 | `ctx.link(actor \| address)` | 1 | Create bi-directional link. If either dies, both die. |
 | `ctx.monitor(actor \| address)` | 1 | Create uni-directional monitor. Receive notification when actor dies. |
 | `ctx.send(to, msg, data?)` | 1 | Directed message to an `ActorAddress`. Returns `Promise<ActorSendResult>`. |
+| `ctx.request(to, msg, data?, opts?)` | 1 | Request/response. Returns `Promise<Result<Message, ActorErrorCode>>`. |
+| `ctx.reply(m, data?)` | 1 | Reply to a request message (`m.id`). |
 | `ctx.spawn(callback)` | 1 | Spawn a child actor. |
 | `ctx.terminate()` | 1 | Terminate the actor gracefully. |
 | `ctx.isCancelled` | 1 | Check if actor has been terminated. |

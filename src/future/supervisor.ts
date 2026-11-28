@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import { randomUUID } from "node:crypto";
 import { Ok, Err, safeTry, superPromise } from "slang-ts";
 import type { Result } from "slang-ts";
 import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
@@ -11,13 +12,16 @@ import { createDiagnosticsCollector } from "./diagnostics";
 import { createFormatUtils } from "./fmt-utils";
 import { match } from "./match-msg";
 import { watchTaskSettlement } from "./task-notify";
-import { actorErr, actorOk } from "./errors";
+import { actorErr, actorFail, actorOk } from "./errors";
+import { DEFAULT_REQUEST_TIMEOUT_MS, clampRequestTimeout } from "./envelope";
 import type {
   ActorAddress,
   ActorCallback,
   ActorConfig,
   ActorContext,
   ActorDiagnostics,
+  ActorError,
+  ActorErrorCode,
   ActorGroup,
   ActorGroupConfig,
   ActorId,
@@ -38,6 +42,9 @@ import type {
   Message,
   MonitorMessage,
   RemoteEnvelope,
+  ReplyMessage,
+  RequestOptions,
+  RequestToMessage,
   SendToMessage,
   ShareConfig,
   Supervisor,
@@ -139,6 +146,19 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
   /** Clusters this supervisor has bound (retained once per cluster). */
   const boundClusters = new Map<string, ClusterRuntime>();
+
+  type PendingOutboundRequest = {
+    readonly target: ActorAddress;
+    readonly resolve: (result: Result<Message, ActorErrorCode>) => void;
+    readonly timer: ReturnType<typeof setTimeout>;
+  };
+  type PendingInboundRequest = {
+    readonly targetId: ActorId;
+    readonly reply: (data?: unknown) => void;
+    readonly fail: (error: ActorError) => void;
+  };
+  const outboundRequests = new Map<string, PendingOutboundRequest>();
+  const inboundRequests = new Map<string, PendingInboundRequest>();
 
   /** Public supervision APIs accept either an ActorRef or a bare address. */
   const toAddress = (target: ActorRef | ActorAddress): ActorAddress =>
@@ -334,6 +354,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     const runtime = cluster as ClusterRuntime;
     runtime.retain(nodeId);
     runtime.onEnvelope((envelope) => handleRemoteEnvelope(envelope));
+    runtime.onRequest((envelope, reply, fail) => handleInboundRequest(envelope, reply, fail));
     boundClusters.set(cluster.name, runtime);
     return runtime;
   }
@@ -380,6 +401,121 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       return actorErr("unknown_node", `cluster not bound: ${to.cluster}`);
     }
     return cluster.sendDirected({ from, to, msg, data });
+  }
+
+  function errorDetail(result: { readonly raw?: unknown; readonly error: string }): string {
+    const detail = result.raw as { readonly message?: string } | undefined;
+    return detail?.message ?? result.error;
+  }
+
+  /** Request/response with the same routing rules as `routeSend`. */
+  async function routeRequest(
+    from: ActorAddress,
+    to: ActorAddress,
+    msg: string,
+    data?: unknown,
+    options?: RequestOptions,
+  ): Promise<Result<Message, ActorErrorCode>> {
+    if ((from.cluster ?? null) !== (to.cluster ?? null)) {
+      return actorFail<Message>(
+        "cluster_mismatch",
+        `actors belong to different clusters: ${from.cluster ?? "local"} vs ${to.cluster ?? "local"}`,
+      );
+    }
+    const timeoutMs = clampRequestTimeout(options?.timeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
+
+    if (to.node === nodeId) {
+      const targetId = addressToId.get(addressKey(to));
+      if (!targetId) {
+        return actorFail<Message>("unknown_address", `Unknown actor address: ${to.node}/${to.actor}`);
+      }
+      return new Promise<Result<Message, ActorErrorCode>>((resolve) => {
+        const id = randomUUID();
+        const timer = setTimeout(() => {
+          outboundRequests.delete(id);
+          resolve(actorFail<Message>("request_timeout", `request timed out: ${to.actor}`));
+        }, timeoutMs);
+        outboundRequests.set(id, { target: to, resolve, timer });
+
+        const delivery = deliverToActor(targetId, { msg, data, from, id });
+        if (delivery.isErr) {
+          clearTimeout(timer);
+          outboundRequests.delete(id);
+          resolve(actorFail<Message>(delivery.error, errorDetail(delivery)));
+        }
+      });
+    }
+
+    if (!to.cluster) {
+      return actorFail<Message>("cluster_mismatch", "unclustered actors are local-only");
+    }
+    const cluster = boundClusters.get(to.cluster);
+    if (!cluster) {
+      return actorFail<Message>("unknown_node", `cluster not bound: ${to.cluster}`);
+    }
+
+    const reply = await cluster.requestDirected({ from, to, msg, data, timeoutMs });
+    if (reply.isErr) {
+      return actorFail<Message>(reply.error, errorDetail(reply));
+    }
+    return Ok({ msg: reply.value.msg, data: reply.value.data, from: reply.value.from });
+  }
+
+  /** `ctx.reply` — resolves a local outbound request or an inbound transport request. */
+  function handleActorReply(actorId: ActorId, id: string | undefined, data?: unknown): void {
+    if (!id) return;
+
+    const outbound = outboundRequests.get(id);
+    if (outbound) {
+      clearTimeout(outbound.timer);
+      outboundRequests.delete(id);
+      const state = actors.get(actorId);
+      outbound.resolve(Ok({ msg: "reply", data, from: state?.address ?? SYSTEM_ADDRESS }));
+      return;
+    }
+
+    const inbound = inboundRequests.get(id);
+    if (inbound) inbound.reply(data);
+  }
+
+  /** Inbound cluster request → local actor, awaiting `ctx.reply`. */
+  function handleInboundRequest(
+    envelope: RemoteEnvelope,
+    reply: (data?: unknown) => void,
+    fail: (error: ActorError) => void,
+  ): (() => void) | void {
+    const targetId = addressToId.get(addressKey(envelope.to));
+    if (!targetId) {
+      fail({ code: "unknown_address", message: `Unknown actor address: ${envelope.to.node}/${envelope.to.actor}` });
+      return;
+    }
+
+    const id = envelope.id;
+    inboundRequests.set(id, {
+      targetId,
+      reply: (data) => {
+        inboundRequests.delete(id);
+        reply(data);
+      },
+      fail: (error) => {
+        inboundRequests.delete(id);
+        fail(error);
+      },
+    });
+
+    const delivery = deliverToActor(targetId, {
+      msg: envelope.msg,
+      data: envelope.data,
+      from: envelope.from,
+      id,
+    });
+    if (delivery.isErr) {
+      inboundRequests.delete(id);
+      fail({ code: delivery.error, message: errorDetail(delivery) });
+      return;
+    }
+
+    return () => inboundRequests.delete(id);
   }
 
   function handleSend(actorId: ActorId, msg: string, data?: unknown): void {
@@ -691,6 +827,40 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         channel.send({ type: "SEND_RESULT", requestId: request.requestId, error } as MainToWorkerMessage);
       }
     },
+    REQUEST: async (actorId, msg, channel) => {
+      const request = msg as RequestToMessage;
+      const sender = actors.get(actorId);
+      if (!sender || sender.terminated) {
+        channel.send({
+          type: "REQUEST_RESULT",
+          requestId: request.requestId,
+          error: { code: "actor_terminated", message: "sender terminated" },
+        } as MainToWorkerMessage);
+        return;
+      }
+      checkLeases();
+      const result = await routeRequest(sender.address, request.to, request.msg, request.data, {
+        timeoutMs: request.timeoutMs,
+      });
+      if (result.isOk) {
+        channel.send({
+          type: "REQUEST_RESULT",
+          requestId: request.requestId,
+          reply: {
+            msg: result.value.msg,
+            data: result.value.data,
+            from: result.value.from,
+          },
+        } as MainToWorkerMessage);
+      } else {
+        const error = result.raw ?? { code: result.error, message: result.error };
+        channel.send({ type: "REQUEST_RESULT", requestId: request.requestId, error } as MainToWorkerMessage);
+      }
+    },
+    REPLY: (actorId, msg) => {
+      const reply = msg as ReplyMessage;
+      handleActorReply(actorId, reply.id, reply.data);
+    },
   };
 
   function handleWorkerMessage(
@@ -928,6 +1098,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         checkLeases();
         return routeSend(address, toAddress(to), msg, data);
       },
+      request: (to, msg, data, options) => {
+        checkLeases();
+        return routeRequest(address, toAddress(to), msg, data, options);
+      },
+      reply: (m, data) => handleActorReply(actorId, m.id, data),
       // Local children stay local (same process, no boundary) — explicit so a
       // future default change cannot silently isolate them. Cluster is inherited.
       spawn: async (childCallback: ActorCallback): Promise<ActorRef> =>
@@ -1143,6 +1318,21 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     state.worker?.terminate();
     actorChannels.delete(actorId);
 
+    // Fail pending requests that involve this actor (no hang, no leak)
+    for (const [requestId, pending] of [...outboundRequests]) {
+      if (addressKey(pending.target) === addressKey(state.address)) {
+        clearTimeout(pending.timer);
+        outboundRequests.delete(requestId);
+        pending.resolve(actorFail<Message>("actor_terminated", `request target terminated: ${state.address.actor}`));
+      }
+    }
+    for (const [requestId, pending] of [...inboundRequests]) {
+      if (pending.targetId === actorId) {
+        pending.fail({ code: "actor_terminated", message: "request target terminated" });
+        inboundRequests.delete(requestId);
+      }
+    }
+
     diagCollector.recordActorTermination(actorId, reason);
     diagCollector.recordProcessLifetime(actorId, Date.now() - state.createdAt);
 
@@ -1278,10 +1468,27 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         : MAIN_THREAD_ADDRESS;
       return routeSend(from, target, msg, data);
     },
+    request: async (to, msg, data, options) => {
+      checkLeases();
+      const target = toAddress(to);
+      const from: ActorAddress = target.cluster
+        ? { cluster: target.cluster, node: nodeId, actor: MAIN_THREAD }
+        : MAIN_THREAD_ADDRESS;
+      return routeRequest(from, target, msg, data, options);
+    },
     createGroup,
     terminateActor,
     shutdown: async () => {
       for (const [actorId] of actors) terminateActor(actorId, "shutdown");
+      for (const pending of outboundRequests.values()) {
+        clearTimeout(pending.timer);
+        pending.resolve(actorFail<Message>("actor_terminated", "supervisor shutdown"));
+      }
+      outboundRequests.clear();
+      for (const pending of inboundRequests.values()) {
+        pending.fail({ code: "actor_terminated", message: "supervisor shutdown" });
+      }
+      inboundRequests.clear();
       await resourceManager.releaseAll();
       pubSub.clear();
       for (const cluster of boundClusters.values()) await cluster.release();

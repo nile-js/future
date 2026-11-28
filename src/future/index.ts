@@ -35,6 +35,7 @@ export type {
   MatchReturn,
   RemoteActorAddress,
   RemoteEnvelope,
+  RequestOptions,
   ResourceConfig,
   ResourceLimitsConfig,
   ResourceMethodConfig,

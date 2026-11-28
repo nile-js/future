@@ -28,6 +28,7 @@ export type ActorErrorCode =
   | "cluster_mismatch"
   | "rate_limited"
   | "send_timeout"
+  | "request_timeout"
   | "delivery_failed";
 export type ActorError = { readonly code: ActorErrorCode; readonly message: string };
 /**
@@ -47,15 +48,20 @@ export type RemoteActorAddress = { readonly cluster: string; readonly node: stri
 /** The single zod-validated envelope used by every transport. */
 export type RemoteEnvelope = {
   readonly v: 1;
-  readonly kind: "send";
+  readonly kind: "send" | "request" | "reply";
   readonly id: string;
   readonly ts: number;
   readonly from: RemoteActorAddress;
   readonly to: RemoteActorAddress;
   readonly msg: string;
   readonly data?: unknown;
+  /** Request-only: how long the caller is willing to wait (clamped by the receiver). */
+  readonly timeoutMs?: number;
   readonly sig: string;
 };
+
+/** Options for `request()`. */
+export type RequestOptions = { readonly timeoutMs?: number };
 
 export type ClusterTransportConfig =
   | {
@@ -110,6 +116,25 @@ export type ClusterRuntime = ClusterGroup & {
     readonly data?: unknown;
   }) => Promise<ActorSendResult>;
   readonly onEnvelope: (fn: (envelope: RemoteEnvelope) => void) => () => void;
+  /** Outbound request; resolves with the validated reply envelope. */
+  readonly requestDirected: (params: {
+    readonly from: ActorAddress;
+    readonly to: ActorAddress;
+    readonly msg: string;
+    readonly data?: unknown;
+    readonly timeoutMs: number;
+  }) => Promise<Result<RemoteEnvelope, ActorErrorCode>>;
+  /**
+   * Inbound request handler. The supervisor registers one; the returned cleanup
+   * runs when the request times out or the transport gives up.
+   */
+  readonly onRequest: (
+    handler: (
+      envelope: RemoteEnvelope,
+      reply: (data?: unknown) => void,
+      fail: (error: ActorError) => void,
+    ) => (() => void) | void,
+  ) => () => void;
   /** Supervisor binding refcount; the listener closes when it reaches zero. */
   readonly retain: (node: string) => void;
   readonly release: () => Promise<void>;
@@ -143,6 +168,8 @@ export type InboxEntry = { readonly handle: Lock; readonly from: ActorAddress; r
 export type Message = {
   readonly msg: string; readonly type?: FmtType; readonly data?: unknown;
   readonly handle?: Lock; readonly from: ActorAddress;
+  /** Correlation id — present only on request messages; used by `ctx.reply`. */
+  readonly id?: string;
 };
 
 /**
@@ -199,6 +226,15 @@ export type ActorContext = {
    * typed code: unknown address, terminated target, timeout, or foreign node.
    */
   readonly send: (to: ActorRef | ActorAddress, msg: string, data?: unknown) => Promise<ActorSendResult>;
+  /** Request/response over messaging: resolves with the reply message. */
+  readonly request: (
+    to: ActorRef | ActorAddress,
+    msg: string,
+    data?: unknown,
+    options?: RequestOptions,
+  ) => Promise<Result<Message, ActorErrorCode>>;
+  /** Reply to a request message (`m.id` present). No-op for other messages. */
+  readonly reply: (m: Message, data?: unknown) => void;
   readonly spawn: (callback: ActorCallback) => Promise<ActorRef>;
   readonly terminate: () => void;
   readonly isCancelled: boolean;
@@ -366,6 +402,13 @@ export type Supervisor = {
   readonly spawn: (callback: ActorCallback, options?: ActorConfig) => ActorRef;
   /** Directed message by address — same `Result` semantics as `ctx.send`. */
   readonly send: (to: ActorRef | ActorAddress, msg: string, data?: unknown) => Promise<ActorSendResult>;
+  /** Request/response over messaging: resolves with the reply message. */
+  readonly request: (
+    to: ActorRef | ActorAddress,
+    msg: string,
+    data?: unknown,
+    options?: RequestOptions,
+  ) => Promise<Result<Message, ActorErrorCode>>;
   readonly createGroup: (config: ActorGroupConfig) => ActorGroup;
   /** Accepts either the instance id or the routable address. */
   readonly terminateActor: (target: ActorId | ActorAddress) => void;
@@ -442,6 +485,20 @@ export type SendToMessage = {
   readonly type: "SEND_TO"; readonly requestId: string;
   readonly to: ActorAddress; readonly msg: string; readonly data?: unknown;
 };
+/** Worker requests request/response with a target actor. */
+export type RequestToMessage = {
+  readonly type: "REQUEST"; readonly requestId: string;
+  readonly to: ActorAddress; readonly msg: string; readonly data?: unknown;
+  readonly timeoutMs?: number;
+};
+/** Worker replies to an inbound request message. */
+export type ReplyMessage = { readonly type: "REPLY"; readonly id: string; readonly data?: unknown };
+/** Supervisor resolves a worker's request. */
+export type RequestResultMessage = {
+  readonly type: "REQUEST_RESULT"; readonly requestId: string;
+  readonly reply?: { readonly msg: string; readonly data?: unknown; readonly from: ActorAddress };
+  readonly error?: ActorError;
+};
 /** Worker requests termination of a child actor. */
 export type TerminateChildMessage = { readonly type: "TERMINATE_CHILD"; readonly childId: ActorId };
 /** Worker delivers a message to a child actor's inbox (from parent worker via child.receive). */
@@ -480,13 +537,14 @@ export type WorkerToMainMessage =
   | WorkerSendMessage | WriteRequestMessage | CommitMessage | ReleaseMessage
   | ResourceRequestMessage | LinkMessage | MonitorMessage | SpawnChildMessage
   | TerminateChildMessage | ChildMessage | WorkerErrorMessage | ResourceReleaseMessage | HeartbeatMessage
-  | SendToMessage;
+  | SendToMessage | RequestToMessage | ReplyMessage;
 /** All messages sent from main thread to worker. */
 export type MainToWorkerMessage =
   | WorkerInitPayload | WorkerSpawnPayload | { readonly type: "TERMINATE" }
   | { readonly type: "MSG"; readonly data: unknown }
   | WriteGrantedMessage | InboxMessage | ResourceResponseMessage | ResourceErrorMessage
-  | ChildSpawnedMessage | ChildSpawnErrorMessage | HeartbeatMessage | SendResultMessage;
+  | ChildSpawnedMessage | ChildSpawnErrorMessage | HeartbeatMessage | SendResultMessage
+  | RequestResultMessage;
 
 // Internal state
 /** Internal actor state — mutable fields for lifecycle bookkeeping. */
