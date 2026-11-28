@@ -33,7 +33,7 @@ describe("README featured example", () => {
 
     const actor = supervisor.spawn(async (self, msg, ctx) => {
       const input = (msg as { input: string }).input;
-      self.send("started", { input });
+      self.emit("started", { input });
 
       // Heavy computation inlined — outer scope is not available to callbacks
       const result = await (async () => ({ text: input.toUpperCase() }))();
@@ -47,7 +47,7 @@ describe("README featured example", () => {
       });
 
       if (writeResult.isOk) {
-        self.send("result", { handle: writeResult.value });
+        self.emit("result", { handle: writeResult.value });
       }
     });
 
@@ -87,8 +87,8 @@ describe("README createVm example", () => {
   it("runs the vm send/receive/close flow", async () => {
     const vm = createVm(async (self, msg, ctx) => {
       ctx.match(msg as { msg: string; data?: unknown }, {
-        transform: (m) => self.send("result", { data: { safe: String(m.data) } }),
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        transform: (m) => self.emit("result", { data: { safe: String(m.data) } }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -123,7 +123,7 @@ describe("README API reference", () => {
       retry: { max: 3, backoff: "exponential" },
     });
 
-    const actor = sup.spawn(async (self) => { self.send("hi"); }, { name: "named", timeoutMs: 1000 });
+    const actor = sup.spawn(async (self) => { self.emit("hi"); }, { name: "named", timeoutMs: 1000 });
     const group = sup.createGroup({ strategy: "one-for-one", retry: { max: 2, backoff: "exponential", delayMs: 50 } });
 
     const skipped: string[] = [];
@@ -137,7 +137,7 @@ describe("README API reference", () => {
       actor.receive("go");
     });
     expect(m.msg).toBe("hi");
-    expect(m.from).toBe(actor.id);
+    expect(m.from).toEqual(actor.address);
 
     sup.terminateActor(actor.id);
     group.terminateAll();
@@ -157,8 +157,8 @@ describe("README API reference", () => {
 
     const a = sup.spawn(async (self, msg) => {
       match(msg as { msg: string }, {
-        go: () => self.send("pong"),
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        go: () => self.emit("pong"),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
     const b = sup.spawn(async () => {});
@@ -214,7 +214,7 @@ describe("docs/shared-memory.md", () => {
     const writer = sup.spawn(async (self, msg, ctx) => {
       const data = ctx.fmt.encode({ hello: "world" });
       const r = await ctx.write({ msg: "payload", type: "json", data, share: "owner" });
-      if (r.isErr) self.send("write-err", { e: r.error });
+      if (r.isErr) self.emit("write-err", { e: r.error });
     });
 
     const m = await new Promise<Message>((resolve) => {
@@ -253,7 +253,7 @@ describe("docs/shared-memory.md", () => {
         let cborErr: string | null = null;
         try { ctx.fmt.cbor.encode({ a: 1 }); } catch (e) { cborErr = String((e as Error).message); }
 
-        self.send("results", {
+        self.emit("results", {
           bufTypes: [buf instanceof Uint8Array, u8 instanceof Uint8Array, i32 instanceof Int32Array, f64 instanceof Float64Array],
           encoded: ctx.fmt.decode(ctx.fmt.encode({ key: "value" })),
           fromStr: ctx.fmt.decode(ctx.fmt.from("hello")),
@@ -302,9 +302,9 @@ describe("docs/architecture.md", () => {
         const data = ctx.fmt.encode({ n: 1 });
         const writeResult = await ctx.write({ msg: "r", type: "json", data });
         if (writeResult.isOk) {
-          self.send("outcome", { ok: `box:${writeResult.value.boxIndex}` });
+          self.emit("outcome", { ok: `box:${writeResult.value.boxIndex}` });
         } else {
-          self.send("outcome", { err: writeResult.error });
+          self.emit("outcome", { err: writeResult.error });
         }
       });
       const skipped: string[] = [];
@@ -344,7 +344,7 @@ describe("docs/supervision.md", () => {
     await sup.shutdown();
   });
 
-  it("DOWN message delivered to monitoring actor's subscribers with id + reason", async () => {
+  it("DOWN message delivered to monitoring actor's subscribers with address + reason", async () => {
     const sup = createSupervisor({
       maxActors: 10,
       memory: { poolSize: 2, boxSize: 1024 },
@@ -364,7 +364,7 @@ describe("docs/supervision.md", () => {
       });
       victim.terminate();
     });
-    expect((m.data as { id: string; reason: string }).id).toBe(victim.id);
+    expect((m.data as { address: { node: string; actor: string }; reason: string }).address).toEqual(victim.address);
     expect(typeof (m.data as { reason: string }).reason).toBe("string");
     await sup.shutdown();
   });
@@ -384,8 +384,8 @@ describe("docs/supervision.md", () => {
           spawn: async () => {
             const child = await ctx.spawn(async (selfChild, msgChild, ctxChild) => {
               ctxChild.match(msgChild as { msg: string; value: number }, {
-                task: (t) => selfChild.send("done", { value: t.value * 2 }),
-                _: (u) => selfChild.send("error", { reason: `unknown message: ${u.msg}` }),
+                task: (t) => selfChild.emit("done", { value: t.value * 2 }),
+                _: (u) => selfChild.emit("error", { reason: `unknown message: ${u.msg}` }),
               });
             });
             child.receive({ msg: "task", value: 42 });
@@ -393,9 +393,9 @@ describe("docs/supervision.md", () => {
             try { child.subscribe(() => {}); } catch { subResult = "threw"; }
             let readResult = "no-throw";
             try { child.read({} as Message); } catch { readResult = "threw"; }
-            self.send("report", { childId: child.id, subResult, readResult });
+            self.emit("report", { childId: child.id, subResult, readResult });
           },
-          _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+          _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
         });
       }, { mode: "worker" });
       const skipped: string[] = [];
@@ -478,7 +478,7 @@ describe("docs/resources.md", () => {
       const actor = sup.spawn(async (self, msg, ctx) => {
         const db = ctx.resources.database as unknown as { query: (args: { sql: string }) => Promise<unknown> };
         const r = await db.query({ sql: "SELECT 1" });
-        self.send("result", { rows: r });
+        self.emit("result", { rows: r });
       });
       const skipped: string[] = [];
       actor.subscribe((m) => {
@@ -519,7 +519,7 @@ describe("docs/diagnostics.md", () => {
         },
       },
     });
-    const actor = sup.spawn(async (self) => { self.send("hi"); });
+    const actor = sup.spawn(async (self) => { self.emit("hi"); });
     await new Promise<void>((resolve) => {
       const skipped: string[] = [];
       sup.subscribe((m) => {
@@ -563,7 +563,7 @@ describe("README owner-share delivery", () => {
     });
     const writer = sup.spawn(async (self, msg, ctx) => {
       const r = await ctx.write({ msg: "owned", type: "json", data: ctx.fmt.encode({ x: 1 }), share: "owner" });
-      if (r.isErr) self.send("write-err", { e: r.error });
+      if (r.isErr) self.emit("write-err", { e: r.error });
     });
     const m = await new Promise<Message>((resolve) => {
       const skipped: string[] = [];
@@ -623,8 +623,8 @@ describe("README Modes", () => {
     const config = { prefix: "hello", suffix: "!" };
     const greeter = supervisor.spawn((self, msg) => {
       match(msg as { msg: string; data?: string }, {
-        greet: (m) => self.send("greeted", { text: `${config.prefix} ${m.data}${config.suffix}` }),
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        greet: (m) => self.emit("greeted", { text: `${config.prefix} ${m.data}${config.suffix}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -664,11 +664,11 @@ describe("README Tasks", () => {
             return `paper:${m.data?.url ?? "unknown"}`;
           }, { timeout: 30_000, retry: 2 });
         },
-        cancel: (m) => self.send("abort-result", { value: ctx.abortTask(m.data?.name ?? "") }),
+        cancel: (m) => self.emit("abort-result", { value: ctx.abortTask(m.data?.name ?? "") }),
         fail: () => {
           ctx.task("bad", async () => { throw new Error("nope"); });
         },
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -716,6 +716,46 @@ describe("README Tasks", () => {
     });
     expect(failed.ok).toBe(false);
     expect(agent.getDiagnostics().isOk).toBe(true);
+
+    await supervisor.shutdown();
+  });
+});
+
+// ============================================================================
+// README — Addressing section: named address + directed send Result
+// ============================================================================
+
+describe("README Addressing", () => {
+  it("named address resolves, send returns Result, foreign node errs", async () => {
+    const supervisor = createSupervisor({
+      maxActors: 10,
+      memory: { poolSize: 2, boxSize: 1024 },
+      timeouts: { defaultLeaseMs: 2000 },
+    });
+
+    const greeter = supervisor.spawn((self, msg) => {
+      match(msg as Message, {
+        greet: (m) => self.emit("greeted", { text: (m.data as { text: string }).text }),
+        _: (m) => self.emit("error", { reason: m.msg }),
+      });
+    }, { name: "greeter" });
+
+    expect(greeter.address).toEqual({ node: supervisor.node, actor: "greeter" });
+
+    const greeted = new Promise<Message>((resolve) => {
+      greeter.subscribe((m) => { if (m.msg === "greeted") resolve(m); });
+    });
+
+    const result = await supervisor.send(greeter.address, "greet", { text: "hi" });
+    expect(result.isOk).toBe(true);
+    expect((await greeted).data).toEqual({ text: "hi" });
+
+    const foreign = await supervisor.send({ node: "other-node", actor: "greeter" }, "greet");
+    expect(foreign.isErr).toBe(true);
+    if (foreign.isErr) {
+      expect(foreign.error).toBe("foreign_node");
+      expect(foreign.raw?.message).toContain("Phase 4");
+    }
 
     await supervisor.shutdown();
   });

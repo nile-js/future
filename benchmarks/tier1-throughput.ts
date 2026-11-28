@@ -1,5 +1,5 @@
 /**
- * Tier 1 throughput: actor self.send → subscriber receives.
+ * Tier 1 throughput: actor self.emit → subscriber receives.
  * Measures signal dispatch rate.
  */
 
@@ -37,9 +37,9 @@ export async function tier1Throughput(): Promise<BenchResult> {
 
   const actor = sup.spawn(async (self) => {
     for (let i = 0; i < 100; i++) {
-      self.send("tick", { i });
+      self.emit("tick", { i });
     }
-    self.send("done");
+    self.emit("done");
   }, { mode: "worker" });
 
   const result = await bench("tier1: 100 signals dispatched", async () => {

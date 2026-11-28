@@ -1,5 +1,6 @@
 import type { Result } from "slang-ts";
 import type {
+  ActorAddress,
   ActorId,
   ActorDiagnostics,
   ActorRef,
@@ -15,17 +16,19 @@ import type {
  */
 export function createActorRef(options: {
   readonly id: ActorId;
+  readonly address: ActorAddress;
   readonly sendToWorker: (msg: MainToWorkerMessage) => void;
   readonly subscribeToMessages: (fn: (msg: Message) => void) => () => void;
   readonly terminate: () => void;
   readonly readFromBox: (msg: Message) => ChainableReader | null;
   readonly releaseBox: (handle: Lock) => void;
   readonly getDiagnostics: () => Result<ActorDiagnostics, string>;
-  readonly linkTo: (otherId: string) => void;
-  readonly monitor: (otherId: string) => void;
+  readonly linkTo: (other: ActorRef | ActorAddress) => void;
+  readonly monitor: (other: ActorRef | ActorAddress) => void;
 }): ActorRef {
   const {
     id,
+    address,
     sendToWorker,
     subscribeToMessages,
     terminate,
@@ -52,16 +55,17 @@ export function createActorRef(options: {
     releaseBox(handle);
   };
 
-  const link = (other: ActorRef): void => {
-    linkTo(other.id);
+  const link = (other: ActorRef | ActorAddress): void => {
+    linkTo(other);
   };
 
-  const monitorActor = (other: ActorRef): void => {
-    monitor(other.id);
+  const monitorActor = (other: ActorRef | ActorAddress): void => {
+    monitor(other);
   };
 
   return Object.freeze({
     id,
+    address,
     receive,
     subscribe,
     terminate,

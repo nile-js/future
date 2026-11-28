@@ -13,7 +13,7 @@ describe("createVm", () => {
   it("runs the callback in a subprocess and delivers messages both ways", async () => {
     const vm = createVm(async (self, msg, ctx) => {
       const input = msg as { input: string };
-      self.send("echo", { text: input.input });
+      self.emit("echo", { text: input.input });
     });
 
     const received = await new Promise<VmMessage>((resolve) => {
@@ -34,9 +34,9 @@ describe("createVm", () => {
     const vm = createVm(async (self, msg) => {
       const m = msg as { msg: string; data?: { value: number } };
       if (m.msg === "double") {
-        self.send("result", { value: m.data!.value * 2 });
+        self.emit("result", { value: m.data!.value * 2 });
       } else {
-        self.send("unknown", { received: m.msg });
+        self.emit("unknown", { received: m.msg });
       }
     });
 
@@ -61,7 +61,7 @@ describe("createVm", () => {
       const m = msg as { msg: string };
       if (m.msg === "slow") {
         await new Promise((r) => setTimeout(r, 50));
-        self.send("slow-done", { ok: true });
+        self.emit("slow-done", { ok: true });
       }
     });
 
@@ -78,7 +78,7 @@ describe("createVm", () => {
 
   it("close kills the subprocess; further sends are no-ops", async () => {
     const vm = createVm(async (self, msg) => {
-      self.send("pong");
+      self.emit("pong");
     });
 
     let received = false;
@@ -98,7 +98,7 @@ describe("createVm", () => {
   it("rejects callbacks with dangerous patterns", async () => {
     const vm = createVm(async (self, msg) => {
       const evil = require("child_process");
-      self.send("should-not-reach");
+      self.emit("should-not-reach");
     });
 
     // The subprocess rejects the callback at INIT and exits with an error
@@ -114,10 +114,10 @@ describe("createVm", () => {
 
   it("multiple VMs are independent subprocesses", async () => {
     const vmA = createVm(async (self, msg) => {
-      self.send("result", { from: "A" });
+      self.emit("result", { from: "A" });
     });
     const vmB = createVm(async (self, msg) => {
-      self.send("result", { from: "B" });
+      self.emit("result", { from: "B" });
     });
 
     const results: string[] = [];
@@ -146,7 +146,7 @@ describe("createVm", () => {
       while (true) { /* spin forever — subprocess never yields */ }
     });
     const healthy = createVm(async (self, msg) => {
-      self.send("alive");
+      self.emit("alive");
     });
 
     let mainTick = false;
@@ -194,7 +194,7 @@ describe("createVm", () => {
     const vm = createVm(async (self, msg, ctx) => {
       const m = msg as { cmd: string };
       if (m.cmd === "first") {
-        self.send("before-terminate");
+        self.emit("before-terminate");
       } else {
         ctx.terminate();
       }
@@ -257,7 +257,7 @@ describe("resourceLimits", () => {
     });
 
     const actor = sup.spawn(async (self) => {
-      self.send("ok", { data: "hello" });
+      self.emit("ok", { data: "hello" });
     }, { mode: "worker" });
 
     const msg = await new Promise<VmMessage>((resolve) => {
@@ -280,7 +280,7 @@ describe("resourceLimits", () => {
     });
 
     const actor = sup.spawn(async (self) => {
-      self.send("ok", { data: "custom" });
+      self.emit("ok", { data: "custom" });
     }, { mode: "worker" });
 
     const msg = await new Promise<VmMessage>((resolve) => {

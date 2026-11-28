@@ -4,14 +4,19 @@
 
 // Types
 export type {
+  ActorAddress,
   ActorCallback,
   ActorConfig,
   ActorContext,
   ActorDiagnostics,
+  ActorError,
+  ActorErrorCode,
   ActorGroup,
   ActorGroupConfig,
+  ActorId,
   ActorRef,
   ActorSelf,
+  ActorSendResult,
   BoxEntry,
   ChainableReader,
   DiagnosticsConfig,

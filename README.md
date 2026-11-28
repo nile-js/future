@@ -39,7 +39,7 @@ const supervisor = createSupervisor({
 
 // Spawn an actor that does real work
 const actor = supervisor.spawn(async (self, msg, ctx) => {
-  self.send("started", { input: msg.input });
+  self.emit("started", { input: msg.input });
 
   // Heavy computation or external call that might hang
   // (all logic must be inside the callback — outer scope is not available)
@@ -63,7 +63,7 @@ const actor = supervisor.spawn(async (self, msg, ctx) => {
 actor.receive({ input: "process me" });
 
 // Read results from the main thread. `done` is auto-delivered here because
-// the write used share: "owner" — no self.send needed for the handle.
+// the write used share: "owner" — no self.emit needed for the handle.
 actor.subscribe((msg) => {
   match(msg, {
     started: (m) => println("Started:", (m.data as { input: string }).input),
@@ -142,10 +142,10 @@ const vm = createVm(async (self, msg, ctx) => {
   ctx.match(msg as { msg: string; data?: unknown }, {
     transform: (m) => {
       // Inline the logic — outer scope is not available inside the VM
-      self.send("result", { data: { safe: String(m.data) } });
+      self.emit("result", { data: { safe: String(m.data) } });
     },
     // VMs own their unknown mail too — reply, don't drop
-    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+    _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
   });
 });
 
@@ -214,8 +214,8 @@ const supervisor = createSupervisor({
 const config = { prefix: "hello", suffix: "!" };
 const greeter = supervisor.spawn((self, msg) => {
   match(msg as { msg: string; data?: string }, {
-    greet: (m) => self.send("greeted", { text: `${config.prefix} ${m.data}${config.suffix}` }),
-    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+    greet: (m) => self.emit("greeted", { text: `${config.prefix} ${m.data}${config.suffix}` }),
+    _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
   });
 });
 
@@ -227,20 +227,54 @@ const isolated = supervisor.spawn(untrusted, { mode: "worker" });
 
 Worker/remote callbacks are serialized (`fn.toString()` → reconstructed): `let`, objects, functions, and imports are unavailable — with one quirk, Bun inlines `const` primitives into the serialized source, so never rely on captured values. Children inherit the spawner's mode. `match`/`ctx.match` work identically in every mode.
 
+### Addressing
+
+Actors are addressed by plain, serializable data — never by a process handle:
+
+```typescript
+type ActorAddress = { node: string; actor: string };
+```
+
+`actor` is the stable `config.name` (unique per supervisor, preserved across supervised restarts); unnamed actors fall back to their instance id. `node` identifies the runtime — transports arrive in Phase 4, so addresses stay transport-agnostic.
+
+```typescript
+const supervisor = createSupervisor({ node: "node-a" }); // every option has a default
+const greeter = supervisor.spawn(handler, { name: "greeter" });
+
+const result = await supervisor.send(greeter.address, "greet", { text: "hi" });
+if (result.isErr) {
+  // Branch on the code; the readable detail rides slang's `raw`.
+  if (result.error === "unknown_address") println(result.raw?.message);
+}
+
+// From inside any actor (local or worker):
+const sent = await ctx.send(greeter.address, "greet", { text: "hi" });
+```
+
+`send` returns `Promise<ActorSendResult>` (`Result<void, "unknown_address" | "actor_terminated" | "foreign_node" | "send_timeout" | "delivery_failed">`): `Ok` means routed into a live actor's queue (not proof of handling); `Err` is one of those codes. Messages carry the sender's address in `from`. `self.emit` broadcasts to subscribers — directed delivery is `ctx.send` / `supervisor.send`.
+
+`link`, `monitor`, and `terminateActor` accept a ref **or** an address, so discovering an actor by address is enough:
+
+```typescript
+watcher.monitor(target.address);
+supervisor.terminateActor(target.address);
+```
+
 ### Context
 
 Injected into every actor callback. Everything the actor needs:
 
 | Method | Tier | What it does |
 |---|---|---|
-| `self.send(msg, data?)` | 1 | Send a signal to subscribers |
+| `self.emit(msg, data?)` | 1 | Broadcast a signal to subscribers |
 | `ctx.write({ msg, type, data, share? })` | 2 | Write to shared memory, returns `Result<Lock, string>` |
 | `ctx.read(msg)` | 2 | Read shared memory, returns `ChainableReader` or `null` |
 | `ctx.release(handle)` | 2 | Free a shared memory box |
 | `ctx.heartbeat()` | 1 | Reset the lease timer during long work |
 | `ctx.resources.*` | 1 | Call main-thread services through a proxy |
-| `ctx.link(actor)` | 1 | Bi-directional failure propagation |
-| `ctx.monitor(actor)` | 1 | Get a `DOWN` notification when an actor dies |
+| `ctx.link(actor \| address)` | 1 | Bi-directional failure propagation |
+| `ctx.monitor(actor \| address)` | 1 | Get a `DOWN` notification when an actor dies |
+| `ctx.send(address, msg, data?)` | 1 | Directed message by `ActorAddress`; returns `Promise<ActorSendResult>` |
 | `ctx.spawn(callback)` | 1 | Create a child actor from inside a worker |
 | `ctx.task(name, executor, opts?)` | n/a | Start/replace a named owned SuperPromise; settle auto-sends `task-settled` |
 | `ctx.abortTask(name)` | n/a | Abort a named owned task; returns whether one was running |
@@ -252,18 +286,20 @@ Injected into every actor callback. Everything the actor needs:
 
 ### Communication
 
-- **Tier 1 (Control):** `self.send("event", data)`, lightweight, JSON-encoded, auto-injects `from`
+- **Tier 1 (Control):** `self.emit("event", data)` broadcasts; `ctx.send(address, "event", data)` targets one actor. Both auto-inject `from`.
 - **Tier 2 (Data):** `ctx.write()` → `ctx.read()` → `ctx.release()`, zero-copy, ref-counted, immutable after commit
 
 ### Message Shape
 
 ```typescript
+type ActorAddress = { readonly node: string; readonly actor: string };
+
 type Message = {
-  readonly msg: string;       // Dispatch key
-  readonly type?: FmtType;    // "json" | "string" | "binary" | "cbor"
-  readonly data?: unknown;    // Tier 1 payload
-  readonly handle?: Lock;     // Tier 2 shared memory reference
-  readonly from: ActorId;     // Auto-injected by supervisor
+  readonly msg: string;         // Dispatch key
+  readonly type?: FmtType;      // "json" | "string" | "binary" | "cbor"
+  readonly data?: unknown;      // Tier 1 payload
+  readonly handle?: Lock;       // Tier 2 shared memory reference
+  readonly from: ActorAddress;  // Auto-injected by supervisor
 };
 ```
 
@@ -274,7 +310,9 @@ type Message = {
 ```typescript
 const actor = supervisor.spawn(callback, { name?: string, timeoutMs?: number });
 const group = supervisor.createGroup({ strategy, retry?: { max, backoff, delayMs? } });
-supervisor.terminateActor(actor.id);
+supervisor.node;                                    // Node identity for ActorAddress
+await supervisor.send(actor.address, "msg", data);  // Directed send → ActorSendResult
+supervisor.terminateActor(actor.id);                // id or actor.address
 const unsub = supervisor.subscribe((msg) => { ... });
 await supervisor.shutdown();
 const diag = supervisor.getDiagnostics();
@@ -283,14 +321,15 @@ const diag = supervisor.getDiagnostics();
 ### ActorRef
 
 ```typescript
+actor.address;                                     // Routable { node, actor }
 actor.receive(msg);                                // Send a message to the actor
 const unsub = actor.subscribe((msg) => { ... });  // Subscribe to messages
 actor.terminate();                                 // Kill the actor thread
 const reader = actor.read(msg);                   // Read Tier 2 data
 actor.release(handle);                            // Free shared memory box
 const diag = actor.getDiagnostics();
-actor.link(other);                                // Bi-directional link
-actor.monitor(other);                             // Uni-directional monitor
+actor.link(other);                                // Bi-directional link (ref or address)
+actor.monitor(other);                             // Uni-directional monitor (ref or address)
 ```
 
 ### Message Dispatch
@@ -328,10 +367,10 @@ const agent = supervisor.spawn(async (self, msg, ctx) => {
     cancel: (m) => ctx.abortTask(m.data.name),
     "task-settled": (m) => {
       const s = m.data as { name: string; ok: boolean; value?: unknown; error?: string };
-      if (s.ok) self.send("summarize", { result: s.value });
+      if (s.ok) self.emit("summarize", { result: s.value });
       else println("task failed:", s.name, s.error);
     },
-    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+    _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
   });
 });
 ```

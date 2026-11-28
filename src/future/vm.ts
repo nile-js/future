@@ -22,8 +22,8 @@
  * @example
  * const vm = createVm(async (self, msg, ctx) => {
  *   ctx.match(msg, {
- *     transform: (m) => self.send("result", { data: untrustedTransform(m.data) }),
- *     _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+ *     transform: (m) => self.emit("result", { data: untrustedTransform(m.data) }),
+ *     _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
  *   });
  * });
  * vm.send({ msg: "transform", data: "..." });

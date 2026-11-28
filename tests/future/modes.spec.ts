@@ -24,8 +24,8 @@ describe("actor modes", () => {
     const prefix = "hello";
     const a = sup.spawn((self, msg) => {
       match(msg as { msg: string; data?: string }, {
-        greet: (m) => self.send("greeted", { text: `${prefix} ${m.data}` }),
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        greet: (m) => self.emit("greeted", { text: `${prefix} ${m.data}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -50,8 +50,8 @@ describe("actor modes", () => {
     const b = sup.spawn((self, msg) => {
       match(msg as { msg: string }, {
         // `secret` stays a free variable → ReferenceError in the worker
-        go: () => self.send("result", { value: `${secret}-leaked` }),
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        go: () => self.emit("result", { value: `${secret}-leaked` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     }, { mode: "worker" });
 
@@ -99,7 +99,7 @@ describe("actor modes", () => {
     });
     victim.terminate();
     const m = await down;
-    expect((m.data as { id: string }).id).toBe(victim.id);
+    expect((m.data as { address: { node: string; actor: string } }).address).toEqual(victim.address);
     await sup.shutdown();
   });
 
@@ -126,9 +126,9 @@ describe("actor modes", () => {
     const tag = "closure-tag";
     const actor = group.spawn((self, msg) => {
       match(msg as { msg: string }, {
-        work: () => self.send("did-work", { tag }),
+        work: () => self.emit("did-work", { tag }),
         boom: () => { throw new Error("restart me"); },
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -161,7 +161,7 @@ describe("actor modes", () => {
     const c = sup.spawn(async (self, msg, ctx) => {
       const data = ctx.fmt.encode({ n: 7 });
       const r = await ctx.write({ msg: "payload", type: "json", data, share: "owner" });
-      if (r.isErr) self.send("write-err", { e: r.error });
+      if (r.isErr) self.emit("write-err", { e: r.error });
     });
 
     const n = await new Promise<number>((resolve) => {
@@ -201,7 +201,7 @@ describe("actor modes", () => {
     const a = sup.spawn(async (self, msg, ctx) => {
       const math = ctx.resources.math as unknown as { double: (args: { n: number }) => Promise<unknown> };
       const r = await math.double({ n: 21 });
-      self.send("result", { value: r });
+      self.emit("result", { value: r });
     });
     const value = await new Promise<unknown>((resolve) => {
       const skipped: string[] = [];

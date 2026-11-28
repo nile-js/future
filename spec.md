@@ -38,7 +38,7 @@ The design follows Erlang's message-passing model: immutable data, per-actor inb
 
 * **Decision:** Calculate timeout timestamps at commit time (not lock acquisition) and store in supervisor-side `BoxEntry`. Cleanup happens on any actor-supervisor interaction, not via `setTimeout`.
 * **Why:** More performant than `setTimeout`; avoids timer overhead. Cleanup is deterministic and happens when there is natural interaction. Leasing on commit (not write) gives writers unrestricted time to prepare data while bounding read access.
-* **Mechanism:** Store `expiresAt` in `BoxEntry`. On any `self.send()`, `ctx.write()`, `ctx.release()`, `ctx.heartbeat()`, or resource call, check if any boxes have expired and clean up.
+* **Mechanism:** Store `expiresAt` in `BoxEntry`. On any `self.emit()`, `ctx.write()`, `ctx.release()`, `ctx.heartbeat()`, or resource call, check if any boxes have expired and clean up.
 
 ### ADR 005: Context-Based Formatting & Serialization
 
@@ -130,7 +130,7 @@ The `epoch` prevents use-after-free: if a box is recycled and reassigned, old ha
 
 ### The Two-Tier System
 
-1. **Tier 1 (Control):** `worker.postMessage` for `self.send()`, `ctx.resources` intents, heartbeats, inbox delivery, and protocol messages (`WRITE_REQUEST`, `COMMIT`, `RELEASE`, etc.).
+1. **Tier 1 (Control):** `worker.postMessage` for `self.emit()`, `ctx.resources` intents, heartbeats, inbox delivery, and protocol messages (`WRITE_REQUEST`, `COMMIT`, `RELEASE`, etc.).
 2. **Tier 2 (Data):** Direct `SharedArrayBuffer` read/write. Writers copy data into a locked box. Readers decode from immutable READY boxes. No atomic operations on data.
 
 ### State Machine
@@ -155,7 +155,7 @@ The supervisor maintains a queue of incoming messages for each actor. Inbox entr
 ```typescript
 type InboxEntry = {
   handle: Lock;
-  from: ActorId;
+  from: ActorAddress;
   msg: string;
   type: FmtType;
 };
@@ -169,9 +169,12 @@ When an actor completes its current message handler, the supervisor delivers the
 
 ## 4. Supervisor Configuration
 
+Every field is optional: `createSupervisor()` is valid. Defaults are
+`maxActors: 100` and `memory: { poolSize: 8, boxSize: "1mb" }`.
+
 ```typescript
 const supervisor = createSupervisor({
-  // Maximum concurrent actors allowed
+  // Maximum concurrent actors allowed (default 100)
   maxActors: 20,
 
   // Resources available to actors (each can have a release method)
@@ -233,14 +236,42 @@ const supervisor = createSupervisor({
 ```typescript
 type FmtType = "json" | "string" | "binary" | "cbor";
 
+// Routable identity — plain serializable data, never a process handle.
+type ActorAddress = {
+  node: string;          // Runtime identity (transport resolved separately, Phase 4)
+  actor: string;         // Stable ActorConfig.name, else the instance id
+};
+
 type Message = {
   msg: string;           // Tag for match() dispatch
   type?: FmtType;        // Required for Tier 2. Absent for Tier 1 (json assumed)
   data?: Uint8Array;     // Raw bytes. Always raw. No auto-decode.
   handle?: Lock;         // Tier 2 SAB reference. Absent for Tier 1
-  from: ActorId;         // Auto-injected by supervisor. Sender never sets this.
+  from: ActorAddress;    // Auto-injected by supervisor. Sender never sets this.
 };
 ```
+
+### Actor Addressing (Phase 3)
+
+`ActorId` remains the internal instance identity (diagnostics, maps, sets).
+`ActorAddress` is what actors and the main thread route by. An address is
+resolved only by the supervisor that owns it; other `node` values return
+`Err("remote transport not implemented (Phase 4)")`.
+
+* `ActorConfig.name` is the routable `actor` component. Names must be unique per
+  supervisor and stay stable across supervised restarts; unnamed actors use the
+  generated instance id and are not stable across restart.
+* `supervisor.node` is the node component (config `node`, else generated).
+* `ctx.send(to, msg, data?)` and `supervisor.send(to, msg, data?)` return
+  `Promise<ActorSendResult>` — `Result<void, ActorErrorCode>`, where the code is
+  `"unknown_address" | "actor_terminated" | "foreign_node" | "send_timeout" |
+  "delivery_failed"`. `Ok` means the message was routed into a live actor's
+  delivery queue — not that it was handled. The readable detail rides slang's
+  `raw`: `if (r.isErr) println(r.error, r.raw?.message)`.
+* `link`, `monitor`, and `terminateActor` accept an `ActorRef`/`ActorId` **or** an
+  `ActorAddress`.
+* `ActorRef.address` and `self.address` expose the actor's own address.
+* `self.emit` broadcasts to subscribers; `ctx.send` is the directed path.
 
 ### Actor Callback Interface
 
@@ -275,7 +306,7 @@ actor.receive({ timeout: 5000, dataId: 'abc123' });
 ```typescript
 const actor = supervisor.spawn(async (self, msg, ctx) => {
   // Tier 1: Signal/Status update (small data, JSON)
-  self.send("progress", { percent: 0.5 });
+  self.emit("progress", { percent: 0.5 });
 
   // Tier 2: Zero-copy SAB write. One async call.
   const handle = await ctx.write({
@@ -338,15 +369,15 @@ callbacks (injected by the bootstraps — callbacks have no outer scope, and the
 
 The `_` fallback is mandatory (`match` throws `Non-exhaustive match` without
 it) and must EXPLICITLY handle unknown mail — workers reply
-`self.send("error", ...)`, main-thread subscribers log. Silent `_: () => {}`
+`self.emit("error", ...)`, main-thread subscribers log. Silent `_: () => {}`
 arms hide protocol bugs; every actor owns its unknown mail.
 
 ```typescript
 // Inside a serialized worker callback — bare match, no import possible
 const actor = supervisor.spawn(async (self, msg, ctx) => {
   match(msg, {
-    task: (m) => self.send("done", { value: m.data * 2 }),
-    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+    task: (m) => self.emit("done", { value: m.data * 2 }),
+    _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
   });
 });
 ```
@@ -398,14 +429,15 @@ Most libraries in TypeScript and JavaScript cannot do this. @nilejs/future and E
 
 | Method | Tier | Description |
 |---|---|---|
-| `self.send(msg, data)` | 1 | Send signal/status to subscribers. JSON default. Auto-injects `from`. |
+| `self.emit(msg, data)` | 1 | Broadcast signal/status to subscribers. JSON default. Auto-injects `from`. |
 | `ctx.write({ msg, type, data, share })` | 2 | Write data to SAB. Zero-copy. Returns `Lock`. Immutable after write. |
 | `ctx.read(m)` | 2 | Read SAB data from message. Returns chainable decoder. |
 | `ctx.release(handle)` | 2 | Decrement ref count. If 0 then FREE. |
 | `ctx.heartbeat()` | 1 | Explicitly reset lease timer during CPU-intensive loops. |
 | `ctx.resources.*` | 1 | Access resources via Proxy. Calls go through intent relay. |
-| `ctx.link(actor)` | 1 | Create bi-directional link. If either dies, both die. |
-| `ctx.monitor(actor)` | 1 | Create uni-directional monitor. Receive notification when actor dies. |
+| `ctx.link(actor \| address)` | 1 | Create bi-directional link. If either dies, both die. |
+| `ctx.monitor(actor \| address)` | 1 | Create uni-directional monitor. Receive notification when actor dies. |
+| `ctx.send(to, msg, data?)` | 1 | Directed message to an `ActorAddress`. Returns `Promise<ActorSendResult>`. |
 | `ctx.spawn(callback)` | 1 | Spawn a child actor. |
 | `ctx.terminate()` | 1 | Terminate the actor gracefully. |
 | `ctx.isCancelled` | 1 | Check if actor has been terminated. |
@@ -415,15 +447,16 @@ Most libraries in TypeScript and JavaScript cannot do this. @nilejs/future and E
 
 | Method | Description |
 |---|---|
-| `actor.id` | Unique actor identifier |
+| `actor.id` | Unique actor instance identifier |
+| `actor.address` | Routable `ActorAddress` (node + stable name) |
 | `actor.receive(msg)` | Send message to actor |
 | `actor.subscribe(fn)` | Subscribe to actor messages |
 | `actor.terminate()` | Terminate actor immediately |
 | `actor.read(m)` | Read SAB data from message. Returns chainable decoder. |
 | `actor.release(handle)` | Decrement ref count. If 0 then FREE. |
 | `actor.getDiagnostics()` | Get actor diagnostics |
-| `actor.link(other)` | Bi-directional link |
-| `actor.monitor(other)` | Uni-directional monitor |
+| `actor.link(other)` | Bi-directional link (ref or address) |
+| `actor.monitor(other)` | Uni-directional monitor (ref or address) |
 
 ### Chainable Reader API
 
@@ -506,7 +539,7 @@ The Heartbeat is the Dead Man's Switch that prevents data from being held indefi
 
 * **Decision:** Lease timestamps are computed at COMMIT time and stored in the supervisor-side `BoxEntry.expiresAt`.
 * **Reset:** When a new reader acquires a handle to a READY box, `expiresAt` is extended (reset timer).
-* **Check:** On any actor-supervisor interaction (`self.send`, `ctx.write`, `ctx.release`, `ctx.heartbeat`, resource call), check all `BoxEntry` entries for expired leases.
+* **Check:** On any actor-supervisor interaction (`self.emit`, `ctx.write`, `ctx.release`, `ctx.heartbeat`, resource call), check all `BoxEntry` entries for expired leases.
 
 ### Lease Expiry
 
@@ -580,7 +613,10 @@ ctx.monitor(actorB);
 
 // Receive monitor notification via message handler
 match(msg, {
-  DOWN: (m) => console.log(`Actor ${m.data.id} died: ${m.data.reason}`),
+  DOWN: (m) => {
+    const { address, reason } = m.data as { address: ActorAddress; reason: string };
+    console.log(`Actor ${address.node}/${address.actor} died: ${reason}`);
+  },
   _: (m) => console.log("unknown message:", m.msg),
 });
 ```
@@ -622,7 +658,7 @@ The supervisor maintains a `BoxEntry[]` array as the single source of truth for 
 ```typescript
 type InboxEntry = {
   handle: Lock;
-  from: ActorId;
+  from: ActorAddress;
   msg: string;
   type: FmtType;
 };
@@ -644,7 +680,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 
 ## 13. Delivery Milestones
 
-1. **Phase 1:** Tier 1 PubSub with `self.send()` and callback serialization (Bun).
+1. **Phase 1:** Tier 1 PubSub with `self.emit()` and callback serialization (Bun).
 2. **Phase 2:** Tier 2 SAB pool with `ctx.write()`, immutable boxes, `COMMIT`/`RELEASE` protocol.
 3. **Phase 3:** Per-actor inbox routing, `INBOX` delivery, and `ctx.read()` chainable decoder.
 4. **Phase 4:** Authorization model (`ShareConfig`: owner/group/linked/explicit).
@@ -1003,7 +1039,7 @@ const reconciler = supervisor.spawn(async (self, msg, ctx) => {
     if (i % 100 === 0) ctx.heartbeat();
 
     // Tier 1 progress update
-    self.send("progress", { percent: i / transactions.length });
+    self.emit("progress", { percent: i / transactions.length });
   }
 
   // Tier 2: Write the result as immutable box
@@ -1065,7 +1101,7 @@ const transcoder = supervisor.spawn(async (self, msg, ctx) => {
     share: "owner",
   });
 
-  self.send("done", { fileId: msg.fileId });
+  self.emit("done", { fileId: msg.fileId });
 });
 
 transcoder.subscribe((msg) => {
@@ -1112,8 +1148,8 @@ const agent = supervisor.spawn(async (self, msg, ctx) => {
   // Resource results are Results — unwrap with isOk (slang-ts match on
   // Results can't run in serialized worker callbacks; match is for messages)
   const calc = calcResult as { isOk: boolean; value?: unknown; error?: string };
-  if (calc.isOk) self.send("result", { search: searchResult, calc: calc.value });
-  else self.send("error", { reason: calc.error });
+  if (calc.isOk) self.emit("result", { search: searchResult, calc: calc.value });
+  else self.emit("error", { reason: calc.error });
 });
 ```
 
@@ -1137,7 +1173,7 @@ const ingest = pipeline.spawn(async (self, msg, ctx) => {
     data: ctx.fmt.encode(rawData),
     share: "group",
   });
-  self.send("ready");
+  self.emit("ready");
 });
 
 // Stage 2: Transformer
@@ -1156,10 +1192,10 @@ const transform = pipeline.spawn(async (self, msg, ctx) => {
         data: ctx.fmt.encode({ result }),
         share: "group",
       }).andThen((handle) => {
-        self.send("ready");
+        self.emit("ready");
       });
     },
-    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` })
+    _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` })
   });
 });
 
@@ -1170,9 +1206,9 @@ const output = pipeline.spawn(async (self, msg, ctx) => {
       const result = ctx.read(m).json();
       await ctx.resources.storage.save(msg.outputPath, result);
       ctx.release(m.handle);
-      self.send("complete", { outputPath: msg.outputPath });
+      self.emit("complete", { outputPath: msg.outputPath });
     },
-    _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` })
+    _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` })
   });
 });
 ```
@@ -1232,7 +1268,7 @@ const searcher = supervisor.spawn(
       data: ctx.fmt.encode(htmlData),
       share: "linked",
     });
-    self.send("search_done");
+    self.emit("search_done");
   },
   { name: 'searcher' }
 );
@@ -1247,9 +1283,9 @@ const analyst = supervisor.spawn(
         const analysis = await ctx.resources.llm.analyze(htmlData);
         ctx.release(m.handle);
 
-        self.send("analysis", { result: analysis });
+        self.emit("analysis", { result: analysis });
       },
-      _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` })
+      _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` })
     });
   },
   { name: 'analyst' }
@@ -1309,7 +1345,7 @@ const agent = supervisor.spawn(async (self, msg, ctx) => {
     share: "owner",
   });
 
-  self.send("complete");
+  self.emit("complete");
 });
 
 // Main thread subscriber reads the generated content
@@ -1359,15 +1395,15 @@ ctx.release(m.handle);
 
 ### Scenario 8: Tier 1 Only (Small Data, No SAB)
 
-For small payloads, use `self.send()` exclusively. No `handle` in the message, no `release` needed.
+For small payloads, use `self.emit()` exclusively. No `handle` in the message, no `release` needed.
 
 ```typescript
 const notifier = supervisor.spawn(async (self, msg, ctx) => {
   // Tier 1 only - no shared memory needed
-  self.send("progress", { percent: 0.5 });
+  self.emit("progress", { percent: 0.5 });
 
   const result = await someAsyncWork();
-  self.send("done", { value: result });
+  self.emit("done", { value: result });
 });
 
 notifier.subscribe((msg) => {
@@ -1393,14 +1429,14 @@ notifier.subscribe((msg) => {
 | Feature | Description |
 | --- | --- |
 | **Actor Isolation** | Callbacks are serialized, outer scope not inherited. All state via `msg` or `ctx`. Enables safe termination. |
-| **On-Demand Termination** | Any actor can be terminated from userland via `actor.terminate()` or `supervisor.terminateActor(id)`. |
+| **On-Demand Termination** | Any actor can be terminated from userland via `actor.terminate()` or `supervisor.terminateActor(idOrAddress)`. |
 | **Two-Tier Communication** | Tier 1: PubSub (signals, heartbeats, resource intents). Tier 2: Immutable SAB boxes (zero-copy data). |
 | **Memory Pool** | Fixed-size boxes (configurable `poolSize` and `boxSize`). Queue-based assignment. No CAS. |
 | **Immutable Data** | Boxes are READY (immutable) after commit. No READING state. Safe concurrent reads without synchronization. |
 | **Per-Actor Inbox** | Supervisor routes messages to actor inboxes. Inbox entries hold Lock references, not data copies. |
 | **Authorization** | `ShareConfig`: owner (default), group, linked, or explicit ActorId list. Enforced at inbox delivery. |
 | **Opportunistic Cleanup** | Calculate `expiresAt` on commit. Check and cleanup on any interaction. No setTimeout overhead. |
-| **Heartbeats** | Implicit on `self.send()`, `ctx.write()`, `ctx.release()`. Explicit via `ctx.heartbeat()`. |
+| **Heartbeats** | Implicit on `self.emit()`, `ctx.write()`, `ctx.release()`. Explicit via `ctx.heartbeat()`. |
 | **Resource Manager** | Proxy-based intent relay. Each resource has `release()` for cleanup. Zod schemas for input/output validation. |
 | **Supervision** | one-for-one, one-for-all, rest-for-one strategies with retry configuration. |
 | **Linking** | Bi-directional (`ctx.link`) or uni-directional (`ctx.monitor`). |

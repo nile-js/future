@@ -3,6 +3,30 @@ import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
 
 /** Unique actor identifier — string for debuggability and hash-map keys */
 export type ActorId = string;
+/**
+ * Routable actor identity (Phase 3) — plain serializable data, never a process
+ * handle. `node` identifies the runtime that owns the actor; transport for a
+ * node is resolved separately (Phase 4), so addresses stay transport-agnostic.
+ * `actor` is the stable `ActorConfig.name` when set, else the instance id.
+ */
+export type ActorAddress = { readonly node: string; readonly actor: string };
+/**
+ * Typed delivery failure for directed sends — branch on `code`, log `message`.
+ * Transport (Phase 4) reuses the same codes instead of inventing a second error model.
+ */
+export type ActorErrorCode =
+  | "unknown_address"
+  | "actor_terminated"
+  | "foreign_node"
+  | "send_timeout"
+  | "delivery_failed";
+export type ActorError = { readonly code: ActorErrorCode; readonly message: string };
+/**
+ * Directed-send outcome. `error` is the machine-readable code (slang `Err`
+ * carries strings); the human-readable detail rides slang's non-enumerable
+ * `raw` — `if (r.isErr) r.error === "foreign_node"; r.raw?.message`.
+ */
+export type ActorSendResult = Result<void, ActorErrorCode> & { readonly raw?: ActorError };
 /** Serialization format for shared-memory messages — determines encode/decode path */
 export type FmtType = "json" | "string" | "binary" | "cbor";
 /** Lock on a shared-memory box. Epoch prevents use-after-free on recycled boxes. */
@@ -22,7 +46,7 @@ export type BoxEntry = {
   readers: Set<ActorId>; epoch: number;
 };
 /** InboxEntry — per-actor inbox item. Handle lets actor read SAB payload via ctx.read(). */
-export type InboxEntry = { readonly handle: Lock; readonly from: ActorId; readonly msg: string; readonly type: FmtType };
+export type InboxEntry = { readonly handle: Lock; readonly from: ActorAddress; readonly msg: string; readonly type: FmtType };
 
 /**
  * Message — unified envelope for Tier 1 (inline JSON) and Tier 2 (SAB reference).
@@ -31,11 +55,19 @@ export type InboxEntry = { readonly handle: Lock; readonly from: ActorId; readon
  */
 export type Message = {
   readonly msg: string; readonly type?: FmtType; readonly data?: unknown;
-  readonly handle?: Lock; readonly from: ActorId;
+  readonly handle?: Lock; readonly from: ActorAddress;
 };
 
-/** ActorSelf — minimal self-reference. `send` emits Tier 1 signal to subscribers. */
-export type ActorSelf = { readonly send: (msg: string, data?: unknown) => void; readonly id: ActorId };
+/**
+ * ActorSelf — minimal self-reference. `emit` broadcasts a Tier 1 signal to
+ * subscribers; `send` on ctx is the directed path. `id` is the instance id,
+ * `address` the routable identity.
+ */
+export type ActorSelf = {
+  readonly emit: (msg: string, data?: unknown) => void;
+  readonly id: ActorId;
+  readonly address: ActorAddress;
+};
 /** ChainableReader — lazy decoder. `raw()` returns zero-copy SAB view (main thread only). */
 export type ChainableReader = {
   readonly json: () => unknown; readonly string: () => string;
@@ -72,8 +104,14 @@ export type ActorContext = {
   readonly release: (handle: Lock) => void;
   readonly heartbeat: () => void;
   readonly resources: Record<string, Record<string, (...args: unknown[]) => Promise<unknown>>>;
-  readonly link: (actor: ActorRef) => void;
-  readonly monitor: (actor: ActorRef) => void;
+  readonly link: (actor: ActorRef | ActorAddress) => void;
+  readonly monitor: (actor: ActorRef | ActorAddress) => void;
+  /**
+   * Directed Tier 1 message to another actor by address. `Ok` means routed into
+   * a live actor's delivery queue (not proof of handling). `Err` carries a
+   * typed code: unknown address, terminated target, timeout, or foreign node.
+   */
+  readonly send: (to: ActorAddress, msg: string, data?: unknown) => Promise<ActorSendResult>;
   readonly spawn: (callback: ActorCallback) => Promise<ActorRef>;
   readonly terminate: () => void;
   readonly isCancelled: boolean;
@@ -120,17 +158,22 @@ export type ActorCallback = (self: ActorSelf, msg: unknown, ctx: ActorContext) =
 /** ActorRef — main-thread handle to a running actor. read/release are synchronous. */
 export type ActorRef = {
   readonly id: ActorId;
+  readonly address: ActorAddress;
   readonly receive: (msg: unknown) => void;
   readonly subscribe: (fn: (msg: Message) => void) => () => void;
   readonly terminate: () => void;
   readonly read: (msg: Message) => ChainableReader | null;
   readonly release: (handle: Lock) => void;
   readonly getDiagnostics: () => Result<ActorDiagnostics, string>;
-  readonly link: (other: ActorRef) => void;
-  readonly monitor: (other: ActorRef) => void;
+  readonly link: (other: ActorRef | ActorAddress) => void;
+  readonly monitor: (other: ActorRef | ActorAddress) => void;
 };
 
-/** Per-actor config — optional overrides for timeout and naming. */
+/**
+ * Per-actor config. `name` is both the timeout-override key and the routable
+ * address component — it must be unique per supervisor and stays stable across
+ * restarts. Unnamed actors get the instance id as their address component.
+ */
 export type ActorConfig = {
   readonly name?: string; readonly timeoutMs?: number;
   /**
@@ -207,7 +250,12 @@ export type DiagnosticsConfig = {
 };
 /** Supervisor config — core settings for actor system. */
 export type SupervisorConfig = {
-  readonly maxActors: number; readonly memory: MemoryConfig;
+  /** Default 100. */
+  readonly maxActors?: number;
+  /** Defaults to `{ poolSize: 8, boxSize: "1mb" }`. */
+  readonly memory?: MemoryConfig;
+  /** Node identity used in `ActorAddress.node`. Defaults to a generated id. */
+  readonly node?: string;
   readonly resources?: ResourcesConfig; readonly timeouts?: TimeoutConfig;
   readonly strategy?: SupervisionStrategy; readonly retry?: RetryConfig;
   readonly diagnostics?: DiagnosticsConfig;
@@ -218,9 +266,14 @@ export type SupervisorConfig = {
 /** Supervisor — owns all actor refs, manages lifecycle, aggregates diagnostics. */
 export type Supervisor = {
   readonly id: string;
+  /** Node identity carried by every `ActorAddress` this supervisor produces. */
+  readonly node: string;
   readonly spawn: (callback: ActorCallback, options?: ActorConfig) => ActorRef;
+  /** Directed message by address — same `Result` semantics as `ctx.send`. */
+  readonly send: (to: ActorAddress, msg: string, data?: unknown) => Promise<ActorSendResult>;
   readonly createGroup: (config: ActorGroupConfig) => ActorGroup;
-  readonly terminateActor: (id: ActorId) => void;
+  /** Accepts either the instance id or the routable address. */
+  readonly terminateActor: (target: ActorId | ActorAddress) => void;
   readonly shutdown: () => Promise<void>;
   readonly subscribe: (fn: (msg: Message) => void) => () => void;
   readonly getDiagnostics: () => Result<SupervisorDiagnostics, string>;
@@ -248,7 +301,10 @@ export type SupervisorDiagnostics = {
 /** Worker init payload — sent once when worker thread starts. */
 export type WorkerInitPayload = {
   readonly type: "INIT"; readonly callback: string;
-  readonly config: Pick<SupervisorConfig, "memory" | "timeouts">; readonly actorId: ActorId;
+  /** `memory` is always resolved to concrete numbers by the supervisor. */
+  readonly config: { readonly memory: MemoryConfig; readonly timeouts?: TimeoutConfig };
+  readonly actorId: ActorId;
+  readonly address: ActorAddress;
 };
 /** Worker spawn payload — delivers initial message to actor callback. */
 export type WorkerSpawnPayload = { readonly type: "SPAWN"; readonly data: unknown };
@@ -267,11 +323,23 @@ export type ReleaseMessage = { readonly type: "RELEASE"; readonly lock: Lock };
 /** Worker invokes a resource method on the main thread. */
 export type ResourceRequestMessage = { readonly type: "RESOURCE_REQUEST"; readonly id: string; readonly resource: string; readonly method: string; readonly args: unknown };
 /** Worker requests bi-directional link to another actor. */
-export type LinkMessage = { readonly type: "LINK"; readonly actorId: ActorId };
+export type LinkMessage = {
+  readonly type: "LINK"; readonly address: ActorAddress;
+  /** Set when a child actor initiates the link (parent worker owns the channel). */
+  readonly fromId?: ActorId;
+};
 /** Worker requests uni-directional monitoring of another actor. */
-export type MonitorMessage = { readonly type: "MONITOR"; readonly actorId: ActorId };
+export type MonitorMessage = {
+  readonly type: "MONITOR"; readonly address: ActorAddress;
+  readonly fromId?: ActorId;
+};
 /** Worker requests spawning a child actor. */
 export type SpawnChildMessage = { readonly type: "SPAWN_CHILD"; readonly requestId: string; readonly callback: string; readonly config?: ActorConfig };
+/** Worker requests directed delivery to an address (Phase 3). */
+export type SendToMessage = {
+  readonly type: "SEND_TO"; readonly requestId: string;
+  readonly to: ActorAddress; readonly msg: string; readonly data?: unknown;
+};
 /** Worker requests termination of a child actor. */
 export type TerminateChildMessage = { readonly type: "TERMINATE_CHILD"; readonly childId: ActorId };
 /** Worker delivers a message to a child actor's inbox (from parent worker via child.receive). */
@@ -287,33 +355,42 @@ export type HeartbeatMessage = { readonly type: "HEARTBEAT" };
 /** Supervisor grants write lock for a shared-memory box. */
 export type WriteGrantedMessage = { readonly type: "WRITE_GRANTED"; readonly lock: Lock };
 /** Supervisor delivers a message to the worker's inbox. `fmt` is the serialization format. */
-export type InboxMessage = { readonly type: "INBOX"; readonly handle: Lock; readonly from: ActorId; readonly msg: string; readonly fmt: FmtType };
+export type InboxMessage = { readonly type: "INBOX"; readonly handle: Lock; readonly from: ActorAddress; readonly msg: string; readonly fmt: FmtType };
 /** Supervisor returns successful resource call result. */
 export type ResourceResponseMessage = { readonly type: "RESOURCE_RESPONSE"; readonly id: string; readonly result: unknown };
 /** Supervisor reports resource call failure. */
 export type ResourceErrorMessage = { readonly type: "RESOURCE_ERROR"; readonly id: string; readonly error: string };
 /** Supervisor confirms child actor was spawned. */
-export type ChildSpawnedMessage = { readonly type: "CHILD_SPAWNED"; readonly requestId: string; readonly childId: ActorId };
+export type ChildSpawnedMessage = {
+  readonly type: "CHILD_SPAWNED"; readonly requestId: string;
+  readonly childId: ActorId; readonly address: ActorAddress;
+};
 /** Supervisor reports child actor spawn failure. */
 export type ChildSpawnErrorMessage = { readonly type: "CHILD_SPAWN_ERROR"; readonly requestId: string; readonly error: string };
+/** Supervisor resolves a directed send request. `error` absent = `Ok`. */
+export type SendResultMessage = {
+  readonly type: "SEND_RESULT"; readonly requestId: string; readonly error?: ActorError;
+};
 
 // Protocol unions
 /** All messages sent from worker to main thread. */
 export type WorkerToMainMessage =
   | WorkerSendMessage | WriteRequestMessage | CommitMessage | ReleaseMessage
   | ResourceRequestMessage | LinkMessage | MonitorMessage | SpawnChildMessage
-  | TerminateChildMessage | ChildMessage | WorkerErrorMessage | ResourceReleaseMessage | HeartbeatMessage;
+  | TerminateChildMessage | ChildMessage | WorkerErrorMessage | ResourceReleaseMessage | HeartbeatMessage
+  | SendToMessage;
 /** All messages sent from main thread to worker. */
 export type MainToWorkerMessage =
   | WorkerInitPayload | WorkerSpawnPayload | { readonly type: "TERMINATE" }
   | { readonly type: "MSG"; readonly data: unknown }
   | WriteGrantedMessage | InboxMessage | ResourceResponseMessage | ResourceErrorMessage
-  | ChildSpawnedMessage | ChildSpawnErrorMessage | HeartbeatMessage;
+  | ChildSpawnedMessage | ChildSpawnErrorMessage | HeartbeatMessage | SendResultMessage;
 
 // Internal state
 /** Internal actor state — mutable fields for lifecycle bookkeeping. */
 export type InternalActorState = {
-  readonly id: ActorId; readonly worker?: import("node:worker_threads").Worker;
+  readonly id: ActorId; readonly address: ActorAddress;
+  readonly worker?: import("node:worker_threads").Worker;
   readonly config: ActorConfig; readonly createdAt: number;
   heartbeats: number; lastHeartbeatAt: number; messagesSent: number;
   readonly subscribers: Set<(msg: Message) => void>;
@@ -404,7 +481,7 @@ export type VmId = string;
  */
 export type VmSelf = {
   readonly id: VmId;
-  readonly send: (msg: string, data?: unknown) => void;
+  readonly emit: (msg: string, data?: unknown) => void;
 };
 
 /**
@@ -445,7 +522,7 @@ export type Vm = {
   readonly id: VmId;
   /** Send a message into the VM — delivered to the callback as `msg`. */
   readonly send: (msg: unknown) => void;
-  /** Subscribe to messages the callback sends via self.send(). Returns unsubscribe. */
+  /** Subscribe to messages the callback sends via self.emit(). Returns unsubscribe. */
   readonly receive: (fn: (msg: VmMessage) => void) => () => void;
   /** Kill the subprocess. OS reclaims all its memory. */
   readonly close: () => Promise<void>;

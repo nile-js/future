@@ -93,18 +93,26 @@ Monitoring is uni-directional. The monitor receives a `DOWN` message when the mo
 
 ```typescript
 // Inside actor callback
-ctx.monitor(child);
+ctx.monitor(child);              // ActorRef
+ctx.monitor(childAddress);       // or ActorAddress
 
 // On main thread
-actorA.monitor(actorB);
+actorA.monitor(actorB);          // ActorRef
+actorA.monitor(actorB.address);  // or ActorAddress
 ```
+
+`link`, `monitor`, and `terminateActor` accept either a ref or an address, so an
+actor discovered by address can be supervised without its ActorRef.
 
 Subscribers receive a `DOWN` message:
 
 ```typescript
 actor.subscribe((msg) => {
   match(msg, {
-    DOWN: (m) => console.log(`Actor ${(m.data as { id: string; reason: string }).id} died`),
+    DOWN: (m) => {
+      const { address, reason } = m.data as { address: { node: string; actor: string }; reason: string };
+      console.log(`Actor ${address.node}/${address.actor} died: ${reason}`);
+    },
     _: (m) => console.log("unknown message:", m.msg),
   });
 });
@@ -137,7 +145,7 @@ When an actor terminates, the following happens in order:
 2. **Boxes force-released:** All shared memory boxes where the terminated actor is writer or reader are reset to FREE. Writer boxes are reclaimed immediately. Reader refs are decremented; boxes reaching zero refs are freed.
 3. **Inboxes cleared:** The actor's inbox queue is removed. Undelivered messages are discarded.
 4. **Linked actors terminated:** All actors linked via `ctx.link()` are recursively terminated with reason `linked_actor_died`. Termination cascades through the link graph.
-5. **Monitors notified:** All actors monitoring the terminated actor receive a `DOWN` message with the terminated actor's ID and reason.
+5. **Monitors notified:** All actors monitoring the terminated actor receive a `DOWN` message with the terminated actor's address and reason.
 6. **Write queue entries removed:** Pending write queue requests from the terminated actor are filtered out. Remaining queued writes are served.
 7. **Group manager notified:** If termination was not a clean shutdown, the group manager applies the supervision strategy (restart or cascade failure).
 

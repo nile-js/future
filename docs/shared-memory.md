@@ -110,7 +110,7 @@ The supervisor enforces authorization at the inbox routing layer. Unauthorized r
 
 Each committed box has an `expiresAt` timestamp computed at COMMIT time. The lease is reset when a new reader acquires a handle to a READY box.
 
-Cleanup is opportunistic: on any actor-supervisor interaction (self.send, ctx.write, ctx.release, ctx.heartbeat, resource call), the supervisor checks all BoxEntry entries for expired leases. If a lease has expired:
+Cleanup is opportunistic: on any actor-supervisor interaction (self.emit, ctx.write, ctx.release, ctx.heartbeat, resource call), the supervisor checks all BoxEntry entries for expired leases. If a lease has expired:
 
 - The box is force-released (all reader refs cleared)
 - The box is set to FREE

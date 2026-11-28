@@ -21,6 +21,7 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/vm-bootstrap.ts` | VM subprocess entry point (process.on("message")/process.send IPC) |
 | `src/future/match-msg.ts` | `match()` message-tag dispatch helper (import / ctx.match / worker global) |
 | `src/future/task-notify.ts` | Shared settle-notification for actor-owned SuperPromises (local + worker ctx) |
+| `src/future/errors.ts` | `actorErr`/`actorOk` — typed send codes over slang `Result` (`error` = code, `raw` = detail) |
 | `src/future/fmt-utils.ts` | `createFormatUtils` shared by worker-bootstrap and local-mode ctx |
 | `src/future/index.ts` | Barrel export for future domain |
 | `src/index.ts` | Re-exports slang-ts |
@@ -61,12 +62,14 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 ```typescript
 type FmtType = "json" | "string" | "binary" | "cbor";
 
+type ActorAddress = { node: string; actor: string }; // routable, serializable
+
 type Message = {
   msg: string;           // Tag for match() dispatch
   type?: FmtType;        // Required for Tier 2. Absent for Tier 1 (json assumed)
   data?: unknown;        // Tier 1: deserialized JSON. Tier 2: absent (use handle + ctx.read)
   handle?: Lock;         // Tier 2 SAB reference. Absent for Tier 1
-  from: ActorId;         // Auto-injected by supervisor. Sender never sets this.
+  from: ActorAddress;    // Auto-injected by supervisor. Sender never sets this.
 };
 ```
 
@@ -121,7 +124,7 @@ All state transitions are deterministic and managed by the supervisor in respons
 ### Per-Actor Inbox
 ```typescript
 type InboxEntry = {
-  handle: Lock; from: ActorId; msg: string; type: FmtType;
+  handle: Lock; from: ActorAddress; msg: string; type: FmtType;
 };
 const inboxes: Map<ActorId, InboxEntry[]>;
 ```
@@ -143,7 +146,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 ### Lease System
 - `expiresAt` computed at COMMIT time and stored in `BoxEntry`
 - Reset when a new reader acquires a handle to a READY box
-- Opportunistic cleanup: on ANY actor-supervisor interaction (`self.send`, `ctx.write`, `ctx.release`, `ctx.heartbeat`, resource call), check all `BoxEntry` entries for expired leases
+- Opportunistic cleanup: on ANY actor-supervisor interaction (`self.emit`, `ctx.write`, `ctx.release`, `ctx.heartbeat`, resource call), check all `BoxEntry` entries for expired leases
 - Lease expiry: force-release all reader refs, set box FREE, terminate writer if in WRITING state, serve write queue
 - No `setTimeout` overhead. Cleanup is deterministic and interaction-driven.
 
@@ -172,11 +175,16 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - Supervision strategies: `one-for-one` (default), `one-for-all`, `rest-for-one`.
 - Linking = bi-directional suicide pact. Monitoring = uni-directional notification.
 - **Max actors**: Enforced at spawn time.
-- **`self.send(msg, data)`**: Tier 1. `msg` is string matching key. `data` auto-encoded as JSON. `from` auto-injected by supervisor.
+- **`self.emit(msg, data)`**: Tier 1 broadcast. `msg` is string matching key. `data` auto-encoded as JSON. `from` auto-injected by supervisor. (`send` is reserved for directed delivery.)
+- **Config is zero-required**: `createSupervisor()` works — defaults `maxActors: 100`, `memory: { poolSize: 8, boxSize: "1mb" }`.
 - **`ctx.write({ msg, type, data, share })`**: Tier 2. Single async call. Returns `Result<Lock, string>`. Data is `Uint8Array`. Immutable after commit.
 - **`ctx.read(m)`**: Returns chainable decoder `{ json(), string(), binary(), cbor(), raw() }` or `null`. Zero-copy from SAB. No async.
 - **`ctx.release(handle)`**: Decrements ref count. If 0 → FREE.
 - **`from` is always auto-injected** by supervisor. Sender never sets it.
+- **`ActorAddress`** (`{ node, actor }`) is the routable identity; `ActorId` stays the internal instance id. `actor` = stable `config.name` (unique per supervisor, preserved across supervised restart) or the instance id when unnamed. `supervisor.node` carries the node component (config `node`, else generated).
+- **`ctx.send(to, msg, data?)` / `supervisor.send(...)`**: directed Tier 1 delivery by address; returns `Promise<ActorSendResult>` = `Result<void, ActorErrorCode>`. `error` is the code (`unknown_address`, `actor_terminated`, `foreign_node`, `send_timeout`, `delivery_failed`); the readable detail is on slang's `raw` (`r.raw?.message`). `Ok` = routed into a live actor's queue. `self.emit` remains a broadcast, not directed delivery.
+- **Supervision accepts addresses**: `link`, `monitor`, and `terminateActor` take an `ActorRef`/`ActorId` or an `ActorAddress` (`toAddress`/`resolveTargetId` in supervisor). Worker LINK/MONITOR messages carry `{ address, fromId? }`.
+- **DOWN payload** is `{ address, reason }`; its envelope `from` is `{ node, actor: "__system__" }`.
 - **`match(msg, handlers)`** (ours, `src/future/match-msg.ts`): reads `msg.msg` tag, delegates primitive-key dispatch to slang's `matchAll`, passes FULL message to handler. Required `_` fallback (throws `Non-exhaustive match` without it) must EXPLICITLY handle unknown mail — never silent. Available 3 ways: `import { match }`, `ctx.match`, bare `match` global inside serialized worker/vm callbacks (injected via `Object.assign(globalThis, { match })` in bootstraps; `globalThis` literal is banned by callback validator). Root `match` is ours (explicit barrel export beats star-conflict); slang's Result/Option `match` still importable from `"slang-ts"` directly.
 - **`ctx.task(name, executor, opts?)`**: registers + starts a named slang `SuperPromise`, returns it for direct await. Duplicate name aborts + replaces. Settle auto-sends a plain `task-settled { name, ok, value?, error? }` envelope to self; failure is a message, never actor death. `ctx.abortTask(name)` → boolean. Owned tasks are aborted on terminate (worker tasks live in-worker and die with it; local tasks live supervisor-side).
 - **`matchAll(msg, ...)`**: primitives only (strings/numbers/booleans/symbols/atoms) — dispatches on `valueOf()`. Message objects THROW ("Unsupported match all value type"). Never use on messages; use `match`.
@@ -185,7 +193,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Use `bun test`**. Bun has native TypeScript support in worker threads.
 - Tests in `tests/future/*.spec.ts` for future features.
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **438 tests pass, 0 fail** (21 files: future incl. 10 modes + 10 tasks, docs-verify incl. Tasks, vm suite, slang-ts). Run on Bun 1.4.4 / slang-ts 0.2.3.
+- **454 tests pass, 0 fail** (22 files: future incl. 10 modes + 10 tasks + 15 addressing, docs-verify incl. Tasks/Addressing, vm suite, slang-ts). Run on Bun 1.4.4 / slang-ts 0.2.3. All tests use `bun:test`.
 
 ## Runtime Requirement
 - **Bun v1.4+ only** (tested on 1.4.4). Node.js is not supported.
@@ -218,11 +226,13 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Bun IPC for VMs**: parent `Bun.spawn({ cmd, ipc: (msg) => ..., serialization: "json" })` + `child.send()`. Child side: `process.on("message")` / `process.send()` (Node fork-style). NOT `process.parentPort`.
 
 ## Recent Changes
+- DX pass on Phase 3: `self.emit` renamed from `self.send` (broadcast vs directed is unambiguous; `VmSelf` too); `ActorSendResult` typed codes over slang `Result` (`error` = code, `raw` = `{ code, message }`); `link`/`monitor`/`terminateActor` accept a ref or address; `createSupervisor()` works with no config (defaults 100 actors / 8×1mb pool); diagnostics tests moved to `bun:test`.
+- Phase 3 (additions doc): actor addressing — `ActorAddress { node, actor }` routable identity; `ActorId` remains the instance id. `config.name` is the stable/lookup address component (unique per supervisor, survives supervised restart); unnamed actors use the instance id. `Message.from`, `InboxEntry.from` and DOWN payloads carry addresses (DOWN = `{ address, reason }`, envelope from `__system__`). New `ctx.send` / `supervisor.send` → `ActorSendResult` routed through local pump or worker `MSG`; workers use a `SEND_TO`/`SEND_RESULT` protocol pair with timeout. Foreign nodes return `Err("foreign_node")` until Phase 4. New `ActorRef.address`, `self.address`, `supervisor.node`; `ActorConfig.name` uniqueness enforced. Local routing only; directed Tier 2 is a later phase.
 - slang-ts 0.0.8 → 0.2.3 (latest): `superPromise`/`Executor`/`SuperPromiseOptions` API unchanged for Phase 2 use. Breaking typings: `safeTry` gained `NestedValueGuard`/`AsyncCallbackGuard` rest-parameter guards that reject generic return types — `pubsub.request` now types its promise as the non-generic `WorkerToMainMessage` and casts back to `T`. Runtime changes: `match` non-exhaustive message uses `:` not `—`; non-Error throws serialize via JSON (`Err('{"custom":"object"}')`); `{ throw: true }` re-throws sync errors synchronously. Fixed restored Phase 2 code calling `.then` on a sync `safeTry` Result (local task notify) and worker handlers now `await safeTry`.
 - Phase 2 (additions doc): actor-owned SuperPromises — `ctx.task(name, executor, opts?)` registers/starts/returns; duplicate replaces (aborts previous); settle auto-sends plain `task-settled { name, ok, value?, error? }` to self (Result instances wouldn't survive worker clone); `ctx.abortTask(name)` → boolean; failure arrives as message, actor lives; terminate aborts owned (worker tasks die with worker). slang timeout/retry pass through; aborts cooperative (verified in slang source: timeout fires signal, ignorant executors hang).
 - Phase 1 (additions doc): local actor mode, now the default — `spawn(fn)` runs in-process with closures; `{ mode: "worker" }` opts into serialization+isolation; `{ mode: "remote" }` throws until Phase 4. Children inherit spawner mode. Async FIFO pump preserves send-returns-before-delivery. Full ctx locally (direct SAB/resource calls). Suite migrated (isolation tests pinned to worker mode); 2 latent test races fixed (subscriber attach order, Atomics.wait main-thread freeze).
 - Found empirically: Bun inlines `const` primitives into serialized fn source (`let`/objects/functions stay free) — isolation tests must use `let`; docs note the quirk.
-- Added `match(msg, handlers)` message-dispatch helper (`src/future/match-msg.ts`): wraps slang's `matchAll`, full message to handlers, `_` required + must explicitly handle unknown mail (workers reply `self.send("error", ...)`, main thread logs). Exposed as import, `ctx.match` (ActorContext + VmContext), and bare global in worker/vm callbacks. Root barrel `match` is ours; slang's Result `match` still from `"slang-ts"` directly (`tests/match.spec.ts` re-pointed).
+- Added `match(msg, handlers)` message-dispatch helper (`src/future/match-msg.ts`): wraps slang's `matchAll`, full message to handlers, `_` required + must explicitly handle unknown mail (workers reply `self.emit("error", ...)`, main thread logs). Exposed as import, `ctx.match` (ActorContext + VmContext), and bare global in worker/vm callbacks. Root barrel `match` is ours; slang's Result `match` still from `"slang-ts"` directly (`tests/match.spec.ts` re-pointed).
 - slang-ts 0.0.7 → 0.0.8: `matchAll` still primitives-only (verified dist source + official docs — objects/ arrays/functions throw); `println` now single `console.log` of space-joined args + `\n` (3 tests updated); `setEnvironment` added.
 - Bun 1.3.9 → 1.4.2: resourceLimits still unenforced (test passes); no worker behavior changes observed.
 - Docs reverted from if/else to `match()` (README, architecture, supervision, spec); spec Result-dispatch snippets use slang's `match` (main thread) or isOk unwrap (workers).

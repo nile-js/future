@@ -11,11 +11,13 @@ import type { Result } from "slang-ts";
 import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
 import { match } from "./match-msg";
 import { watchTaskSettlement } from "./task-notify";
+import { actorErr, actorOk } from "./errors";
 import { createFormatUtils } from "./fmt-utils";
 import type {
-  ActorSelf, ActorContext, ActorCallback, ActorRef, FormatUtils,
+  ActorAddress, ActorError, ActorSendResult, ActorSelf, ActorContext, ActorCallback, ActorRef, FormatUtils,
   Lock, Message, WorkerInitPayload, WorkerSpawnPayload, SupervisorConfig,
   ChildSpawnedMessage, ChildSpawnErrorMessage, InboxMessage, WriteGrantedMessage,
+  SendResultMessage,
 } from "./types";
 
 if (!parentPort) throw new Error("worker-bootstrap must run inside a worker thread");
@@ -31,7 +33,7 @@ type IncomingMessage =
   | { readonly type: "TERMINATE" }
   | { readonly type: "RESOURCE_RESPONSE"; readonly id: string; readonly result: unknown }
   | { readonly type: "RESOURCE_ERROR"; readonly id: string; readonly error: string }
-  | ChildSpawnedMessage | ChildSpawnErrorMessage;
+  | ChildSpawnedMessage | ChildSpawnErrorMessage | SendResultMessage;
 
 type PendingEntry = {
   resolve: (value: unknown) => void;
@@ -42,14 +44,21 @@ type PendingEntry = {
 // --- Mutable state ---
 
 let actorId: string;
+let actorAddress: ActorAddress;
 let callback: ActorCallback | undefined;
-let config: Pick<SupervisorConfig, "memory" | "timeouts">;
+let config: WorkerInitPayload["config"];
 let isCancelled = false;
 let sab: SharedArrayBuffer;
 
 const pendingResourceRequests = new Map<string, PendingEntry>();
 let pendingWrite: { resolve: (lock: Lock) => void; reject: (error: string) => void } | null = null;
 const pendingChildSpawns = new Map<string, PendingEntry>();
+/** Directed sends awaiting SEND_RESULT from the supervisor (typed ActorError). */
+const pendingSends = new Map<string, {
+  resolve: () => void;
+  reject: (error: ActorError) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}>();
 /** Actor-owned SuperPromises by task name — aborted on TERMINATE. */
 const ownedTasks = new Map<string, SuperPromise<unknown>>();
 
@@ -80,10 +89,15 @@ function postToMain(msg: Record<string, unknown>): void {
 
 // --- ActorSelf ---
 
+/** ActorRef and ActorAddress both name an actor; supervision APIs take either. */
+const toAddress = (target: ActorRef | ActorAddress): ActorAddress =>
+  "address" in target ? target.address : target;
+
 function createActorSelf(): ActorSelf {
   return {
     id: actorId,
-    send: (msg, data) => postToMain({ type: "SEND", msg, data }),
+    address: actorAddress,
+    emit: (msg, data) => postToMain({ type: "SEND", msg, data }),
   };
 }
 
@@ -165,8 +179,24 @@ function createActorContext(): ActorContext {
 
     release: (handle) => postToMain({ type: "RELEASE", lock: handle }),
     resources,
-    link: (actor: ActorRef) => postToMain({ type: "LINK", actorId: actor.id }),
-    monitor: (actor: ActorRef) => postToMain({ type: "MONITOR", actorId: actor.id }),
+    link: (actor) => postToMain({ type: "LINK", address: toAddress(actor) }),
+    monitor: (actor) => postToMain({ type: "MONITOR", address: toAddress(actor) }),
+
+    /** Directed send via supervisor; Result is returned over SEND_RESULT. */
+    send: (to, msg, data) => new Promise<ActorSendResult>((resolve) => {
+      const requestId = `send-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const timeout = config.timeouts?.defaultLeaseMs ?? 5000;
+      const timer = setTimeout(() => {
+        pendingSends.delete(requestId);
+        resolve(actorErr("send_timeout", `Send timeout: ${to.node}/${to.actor}`));
+      }, timeout);
+      pendingSends.set(requestId, {
+        resolve: () => resolve(actorOk()),
+        reject: (error) => resolve(actorErr(error.code, error.message)),
+        timer,
+      });
+      postToMain({ type: "SEND_TO", requestId, to, msg, data });
+    }),
 
     spawn: (childCallback: ActorCallback): Promise<ActorRef> =>
       new Promise<ActorRef>((resolve, reject) => {
@@ -179,7 +209,10 @@ function createActorContext(): ActorContext {
           }
         }, timeout);
         pendingChildSpawns.set(requestId, {
-          resolve: (childId) => resolve(createChildActorRef(childId as string)),
+          resolve: (value) => {
+            const child = value as { readonly id: string; readonly address: ActorAddress };
+            resolve(createChildActorRef(child.id, child.address));
+          },
           reject, timer,
         });
         postToMain({ type: "SPAWN_CHILD", requestId, callback: childCallback.toString(), config: {} });
@@ -210,18 +243,19 @@ function createActorContext(): ActorContext {
 
 // --- Child ActorRef ---
 
-function createChildActorRef(childId: string): ActorRef {
+function createChildActorRef(childId: string, address: ActorAddress): ActorRef {
   const throwCtx = () => { throw new Error("Not available in worker context"); };
   return {
     id: childId,
+    address,
     receive: (msg) => postToMain({ type: "CHILD_MESSAGE", childId, data: msg }),
     subscribe: throwCtx,
     terminate: () => postToMain({ type: "TERMINATE_CHILD", childId }),
     read: throwCtx,
     release: throwCtx,
     getDiagnostics: () => Err("Diagnostics not available in worker context"),
-    link: (other: ActorRef) => postToMain({ type: "LINK", actorId: other.id, fromId: childId }),
-    monitor: (other: ActorRef) => postToMain({ type: "MONITOR", actorId: other.id, fromId: childId }),
+    link: (other) => postToMain({ type: "LINK", address: toAddress(other), fromId: childId }),
+    monitor: (other) => postToMain({ type: "MONITOR", address: toAddress(other), fromId: childId }),
   };
 }
 
@@ -233,12 +267,18 @@ function rejectAllPending(reason: string): void {
   pendingResourceRequests.clear();
   for (const [, p] of pendingChildSpawns) { if (p.timer) clearTimeout(p.timer); p.reject(reason); }
   pendingChildSpawns.clear();
+  for (const [, p] of pendingSends) {
+    if (p.timer) clearTimeout(p.timer);
+    p.reject({ code: "actor_terminated", message: reason });
+  }
+  pendingSends.clear();
 }
 
 // --- Message handlers ---
 
 function handleInit(msg: WorkerInitPayload): void {
   actorId = msg.actorId;
+  actorAddress = msg.address;
   config = msg.config;
   sab = (workerData as { sab: SharedArrayBuffer }).sab;
 
@@ -331,8 +371,17 @@ function handleChildSpawned(msg: ChildSpawnedMessage): void {
   const pending = pendingChildSpawns.get(msg.requestId);
   if (!pending) return;
   if (pending.timer) clearTimeout(pending.timer);
-  pending.resolve(msg.childId);
+  pending.resolve({ id: msg.childId, address: msg.address });
   pendingChildSpawns.delete(msg.requestId);
+}
+
+function handleSendResult(msg: SendResultMessage): void {
+  const pending = pendingSends.get(msg.requestId);
+  if (!pending) return;
+  if (pending.timer) clearTimeout(pending.timer);
+  if (msg.error === undefined) pending.resolve();
+  else pending.reject(msg.error);
+  pendingSends.delete(msg.requestId);
 }
 
 function handleChildSpawnError(msg: ChildSpawnErrorMessage): void {
@@ -361,6 +410,7 @@ const incomingHandlers: Record<string, (msg: IncomingMessage) => void | Promise<
   },
   CHILD_SPAWNED: (msg) => handleChildSpawned(msg as ChildSpawnedMessage),
   CHILD_SPAWN_ERROR: (msg) => handleChildSpawnError(msg as ChildSpawnErrorMessage),
+  SEND_RESULT: (msg) => handleSendResult(msg as SendResultMessage),
   MSG: (msg) => handleIncomingMsg((msg as { readonly data: unknown }).data),
 };
 

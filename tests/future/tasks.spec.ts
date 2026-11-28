@@ -41,9 +41,9 @@ describe("actor tasks (local mode)", () => {
       match(msg as { msg: string }, {
         start: async () => {
           const r = await ctx.task("quick", async () => 41);
-          self.send("awaited", { value: r.isOk ? r.value : -1 });
+          self.emit("awaited", { value: r.isOk ? r.value : -1 });
         },
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -75,7 +75,7 @@ describe("actor tasks (local mode)", () => {
         start: () => {
           ctx.task("failer", async () => { throw new Error("task-fail"); });
         },
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -103,10 +103,10 @@ describe("actor tasks (local mode)", () => {
               resolve("aborted!");
             });
           }));
-          self.send("started", {});
+          self.emit("started", {});
         },
-        abort: () => self.send("abort-result", { value: ctx.abortTask("waiter") }),
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        abort: () => self.emit("abort-result", { value: ctx.abortTask("waiter") }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -145,12 +145,12 @@ describe("actor tasks (local mode)", () => {
       match(msg as { msg: string }, {
         start: () => {
           ctx.task("job", waiter("first"));
-          self.send("started", {});
+          self.emit("started", {});
         },
         again: () => {
           ctx.task("job", async () => "second-done");
         },
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -187,9 +187,9 @@ describe("actor tasks (local mode)", () => {
               resolve("done");
             });
           }));
-          self.send("started", {});
+          self.emit("started", {});
         },
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
     const skipped: string[] = [];
@@ -223,7 +223,7 @@ describe("actor tasks (local mode)", () => {
             });
           }), { timeout: 200 });
         },
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -246,7 +246,7 @@ describe("actor tasks (worker mode)", () => {
         start: () => {
           ctx.task("wjob", async () => 7 * 6);
         },
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     }, { mode: "worker" });
 
@@ -266,7 +266,7 @@ describe("actor tasks (worker mode)", () => {
         start: () => {
           ctx.task("wfail", async () => { throw new Error("worker-task-fail"); });
         },
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     }, { mode: "worker" });
 
@@ -289,10 +289,10 @@ describe("actor tasks (worker mode)", () => {
           ctx.task("wwait", (signal) => new Promise<string>((resolve) => {
             signal.addEventListener("abort", () => resolve("aborted!"));
           }));
-          self.send("started", {});
+          self.emit("started", {});
         },
-        abort: () => self.send("abort-result", { value: ctx.abortTask("wwait") }),
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        abort: () => self.emit("abort-result", { value: ctx.abortTask("wwait") }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     }, { mode: "worker" });
 

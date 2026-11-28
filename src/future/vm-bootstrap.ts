@@ -1,6 +1,6 @@
 /**
  * VM subprocess entry point. Receives INIT (callback string) → reconstructs
- * the callback → runs it for each incoming MSG → forwards self.send() to main.
+ * the callback → runs it for each incoming MSG → forwards self.emit() to main.
  * Deliberately minimal: no actors, no Tier 2, no supervision.
  * @module vm-bootstrap
  */
@@ -30,7 +30,7 @@ function postToMain(msg: unknown): void {
 function createVmSelf(): VmSelf {
   return {
     id: vmId,
-    send: (msg, data) => postToMain({ type: "SEND", msg, data }),
+    emit: (msg, data) => postToMain({ type: "SEND", msg, data }),
   };
 }
 

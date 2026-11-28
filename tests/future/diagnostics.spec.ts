@@ -1,9 +1,10 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi } from "bun:test";
 import { createDiagnosticsCollector } from "../../src/future/diagnostics";
 import type { InternalActorState, DiagnosticsConfig } from "../../src/future/types";
 
 const mockState: InternalActorState = {
   id: "actor-1",
+  address: { node: "test-node", actor: "actor-1" },
   worker: {} as any,
   config: {},
   createdAt: Date.now() - 1000,

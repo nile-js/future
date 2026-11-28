@@ -62,12 +62,12 @@ describe("match()", () => {
     // (a local run would resolve `match` via test-file closure instead).
     const a = sup.spawn(async (self, msg, ctx) => {
       match(msg as { msg: string; data?: number }, {
-        task: (m) => self.send("result", { value: (m.data as number) * 2 }),
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        task: (m) => self.emit("result", { value: (m.data as number) * 2 }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
       ctx.match({ msg: "ping" }, {
-        ping: () => self.send("result", { value: "ctx-ok" }),
-        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
+        ping: () => self.emit("result", { value: "ctx-ok" }),
+        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
       });
     }, { mode: "worker" });
 

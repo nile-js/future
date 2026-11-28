@@ -11,7 +11,9 @@ import { createDiagnosticsCollector } from "./diagnostics";
 import { createFormatUtils } from "./fmt-utils";
 import { match } from "./match-msg";
 import { watchTaskSettlement } from "./task-notify";
+import { actorErr, actorOk } from "./errors";
 import type {
+  ActorAddress,
   ActorCallback,
   ActorConfig,
   ActorContext,
@@ -22,14 +24,18 @@ import type {
   ActorMode,
   ActorRef,
   ActorSelf,
+  ActorSendResult,
   BoxEntry,
   ChainableReader,
   FmtType,
   InboxEntry,
   InternalActorState,
+  LinkMessage,
   Lock,
   MainToWorkerMessage,
   Message,
+  MonitorMessage,
+  SendToMessage,
   ShareConfig,
   Supervisor,
   SupervisorConfig,
@@ -75,9 +81,12 @@ type WriteRequest = {
  * Per ADR 003: Queue-based box assignment, no CAS.
  * Per ADR 004: Opportunistic lease cleanup on any interaction.
  */
-export function createSupervisor(config: SupervisorConfig): Supervisor {
+export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   const id = generateId("supervisor");
-  const memoryPool = createMemoryPool({ poolSize: config.memory.poolSize, boxSize: config.memory.boxSize });
+  const nodeId = config.node ?? generateId("node");
+  const maxActors = config.maxActors ?? 100;
+  const memoryConfig = config.memory ?? { poolSize: 8, boxSize: "1mb" };
+  const memoryPool = createMemoryPool({ poolSize: memoryConfig.poolSize, boxSize: memoryConfig.boxSize });
   const resourceManager = createResourceManager(config.resources);
   const pubSub = createPubSub();
   const diagCollector = createDiagnosticsCollector(config.diagnostics);
@@ -88,6 +97,8 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
   /** Sentinel ID for the main-thread reader (always authorized, excluded from refCount) */
   const MAIN_THREAD = "__main_thread__";
+  const MAIN_THREAD_ADDRESS: ActorAddress = { node: nodeId, actor: MAIN_THREAD };
+  const SYSTEM_ADDRESS: ActorAddress = { node: nodeId, actor: "__system__" };
 
   const workerPath = new URL("./worker-bootstrap.ts", import.meta.url).pathname;
 
@@ -95,7 +106,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
   // BoxEntry[] — supervisor-side state tracking (replaces SAB state board)
   // ============================================================================
 
-  const boxEntries: BoxEntry[] = Array.from({ length: config.memory.poolSize }, () => ({
+  const boxEntries: BoxEntry[] = Array.from({ length: memoryConfig.poolSize }, () => ({
     state: "FREE" as const,
     from: "",
     msg: "",
@@ -115,6 +126,43 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
   const inboxes = new Map<ActorId, InboxEntry[]>();
 
   // ============================================================================
+  // Address routing (Phase 3) — addresses are serializable identity; the
+  // supervisor only resolves addresses it owns. Foreign nodes are Phase 4.
+  // ============================================================================
+
+  const addressToId = new Map<string, ActorId>();
+  const addressKey = (address: ActorAddress): string => `${address.node}\u0000${address.actor}`;
+
+  /** Public supervision APIs accept either an ActorRef or a bare address. */
+  const toAddress = (target: ActorRef | ActorAddress): ActorAddress =>
+    "address" in target ? target.address : target;
+
+  /** Resolve a live target from an instance id or an address. */
+  function resolveTargetId(target: ActorId | ActorAddress): ActorId | undefined {
+    if (typeof target === "string") return actors.has(target) ? target : undefined;
+    return addressToId.get(addressKey(target));
+  }
+
+  /**
+   * Assign the routable address for a new actor. `name` doubles as the
+   * timeout-override key, so it must be unique among live actors.
+   */
+  function registerAddress(actorId: ActorId, options?: ActorConfig): ActorAddress {
+    const address: ActorAddress = { node: nodeId, actor: options?.name ?? actorId };
+    const key = addressKey(address);
+    const existing = addressToId.get(key);
+    if (existing) {
+      const live = actors.get(existing);
+      if (live && !live.terminated) {
+        throw new Error(`Actor address already in use: ${nodeId}/${address.actor}`);
+      }
+      addressToId.delete(key);
+    }
+    addressToId.set(key, actorId);
+    return address;
+  }
+
+  // ============================================================================
   // Write queue (FIFO box assignment)
   // ============================================================================
 
@@ -126,7 +174,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
   function checkLeases(): void {
     const now = Date.now();
-    for (let i = 0; i < config.memory.poolSize; i++) {
+    for (let i = 0; i < memoryConfig.poolSize; i++) {
       const entry = boxEntries[i]!;
       if (entry.state === "FREE") continue;
       if (entry.expiresAt === 0 || now <= entry.expiresAt) continue;
@@ -244,6 +292,49 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
   // Worker message handlers
   // ============================================================================
 
+  /**
+   * Deliver a Tier 1 message into an actor's existing delivery path.
+   * Local actors enqueue on their pump; workers receive a `MSG`.
+   */
+  function deliverToActor(targetId: ActorId, message: Message): ActorSendResult {
+    const target = actors.get(targetId);
+    if (!target || target.terminated) {
+      return actorErr("actor_terminated", `Actor terminated: ${message.msg}`);
+    }
+
+    const channel = getChannelForActor(targetId);
+    if (channel) {
+      const sent = safeTry(() => channel.send({ type: "MSG", data: message } as MainToWorkerMessage));
+      return sent.isErr ? actorErr("delivery_failed", sent.error) : actorOk();
+    }
+
+    if (!target.local) {
+      return actorErr("delivery_failed", `Actor has no delivery path: ${targetId}`);
+    }
+    target.local.enqueue(message);
+    return actorOk();
+  }
+
+  /**
+   * Route a directed message from `from` to `to`. Only addresses owned by this
+   * supervisor resolve; foreign nodes await Phase 4 transport.
+   */
+  function routeSend(
+    from: ActorAddress,
+    to: ActorAddress,
+    msg: string,
+    data?: unknown,
+  ): ActorSendResult {
+    if (to.node !== nodeId) {
+      return actorErr("foreign_node", `remote transport not implemented (Phase 4): ${to.node}`);
+    }
+    const targetId = addressToId.get(addressKey(to));
+    if (!targetId) {
+      return actorErr("unknown_address", `Unknown actor address: ${to.node}/${to.actor}`);
+    }
+    return deliverToActor(targetId, { msg, data, from });
+  }
+
   function handleSend(actorId: ActorId, msg: string, data?: unknown): void {
     const state = actors.get(actorId);
     if (!state || state.terminated) return;
@@ -252,7 +343,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     state.messagesSent++;
     state.lastHeartbeatAt = Date.now();
 
-    const message: Message = { msg, data, from: actorId };
+    const message: Message = { msg, data, from: state.address };
     for (const fn of state.subscribers) {
       fn(message);
     }
@@ -267,7 +358,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     state.lastHeartbeatAt = Date.now();
     // Reset leases for boxes where this actor is writer
     const leaseMs = actorTimeouts[state.config.name ?? ""] ?? defaultLeaseMs;
-    for (let i = 0; i < config.memory.poolSize; i++) {
+    for (let i = 0; i < memoryConfig.poolSize; i++) {
       const entry = boxEntries[i]!;
       if (entry.writer === actorId && entry.state !== "FREE") {
         entry.expiresAt = Date.now() + leaseMs;
@@ -369,7 +460,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
       const inboxEntry: InboxEntry = {
         handle: { boxIndex: lock.boxIndex, epoch: lock.epoch },
-        from: actorId,
+        from: state.address,
         msg: entry.msg,
         type: entry.type,
       };
@@ -411,7 +502,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
         msg: entry.msg,
         type: entry.type,
         handle: { boxIndex: lock.boxIndex, epoch: lock.epoch },
-        from: actorId,
+        from: state.address,
       };
       for (const fn of state.subscribers) {
         fn(message);
@@ -456,18 +547,19 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     }
   }
 
-  function handleLink(actorId: ActorId, otherId: ActorId): void {
-    const state = actors.get(actorId);
-    const other = actors.get(otherId);
-    if (!state || !other) return;
+  function handleLink(senderId: ActorId, target: ActorAddress): void {
+    const state = actors.get(senderId);
+    const otherId = resolveTargetId(target);
+    const other = otherId ? actors.get(otherId) : undefined;
+    if (!state || !other || !otherId) return;
     state.linkedActors.add(otherId);
-    other.linkedActors.add(actorId);
+    other.linkedActors.add(senderId);
   }
 
-  function handleMonitor(actorId: ActorId, otherId: ActorId): void {
-    const state = actors.get(actorId);
-    const other = actors.get(otherId);
-    if (!state || !other) return;
+  function handleMonitor(senderId: ActorId, target: ActorAddress): void {
+    const state = actors.get(senderId);
+    const otherId = resolveTargetId(target);
+    if (!state || !otherId) return;
     state.monitoredActors.add(otherId);
   }
 
@@ -490,8 +582,14 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     COMMIT: (actorId, msg) => handleCommit(actorId, (msg as any).lock),
     RELEASE: (actorId, msg) => handleRelease(actorId, (msg as any).lock),
     RESOURCE_REQUEST: (actorId, msg, channel) => handleResourceRequest(actorId, msg as any, channel),
-    LINK: (actorId, msg) => handleLink(actorId, (msg as any).actorId),
-    MONITOR: (actorId, msg) => handleMonitor(actorId, (msg as any).actorId),
+    LINK: (actorId, msg) => {
+      const m = msg as LinkMessage;
+      handleLink(m.fromId ?? actorId, m.address);
+    },
+    MONITOR: (actorId, msg) => {
+      const m = msg as MonitorMessage;
+      handleMonitor(m.fromId ?? actorId, m.address);
+    },
     ERROR: (actorId, msg) => handleError(actorId, (msg as any).error),
     SPAWN_CHILD: (actorId, msg, channel) => {
       try {
@@ -505,7 +603,12 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
         // Children inherit the spawner's mode: a worker's children are workers
         // (CHILD_MESSAGE routing + restricted refs assume a worker child).
         const child = spawnActor(callback, { ...(msg as any).config, mode: "worker" });
-        channel.send({ type: "CHILD_SPAWNED", requestId: (msg as any).requestId, childId: child.id } as MainToWorkerMessage);
+        channel.send({
+          type: "CHILD_SPAWNED",
+          requestId: (msg as any).requestId,
+          childId: child.id,
+          address: child.address,
+        } as MainToWorkerMessage);
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         channel.send({ type: "CHILD_SPAWN_ERROR", requestId: (msg as any).requestId, error: errorMessage } as MainToWorkerMessage);
@@ -517,6 +620,26 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       const childChannel = getChannelForActor(childId);
       if (childChannel) {
         childChannel.send({ type: "MSG", data } as MainToWorkerMessage);
+      }
+    },
+    SEND_TO: (actorId, msg, channel) => {
+      const request = msg as SendToMessage;
+      const sender = actors.get(actorId);
+      if (!sender || sender.terminated) {
+        channel.send({
+          type: "SEND_RESULT",
+          requestId: request.requestId,
+          error: { code: "actor_terminated", message: "sender terminated" },
+        } as MainToWorkerMessage);
+        return;
+      }
+      checkLeases();
+      const result = routeSend(sender.address, request.to, request.msg, request.data);
+      if (result.isOk) {
+        channel.send({ type: "SEND_RESULT", requestId: request.requestId } as MainToWorkerMessage);
+      } else {
+        const error = result.raw ?? { code: result.error, message: result.error };
+        channel.send({ type: "SEND_RESULT", requestId: request.requestId, error } as MainToWorkerMessage);
       }
     },
   };
@@ -572,8 +695,8 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
   }
 
   function spawnActor(callback: ActorCallback, options?: ActorConfig): ActorRef {
-    if (actors.size >= config.maxActors) {
-      throw new Error(`Max actors limit reached: ${config.maxActors}`);
+    if (actors.size >= maxActors) {
+      throw new Error(`Max actors limit reached: ${maxActors}`);
     }
 
     const mode: ActorMode = options?.mode ?? "local";
@@ -586,6 +709,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     if (mode === "local") return spawnLocalActor(callback, options);
 
     const actorId = generateId("actor");
+    const address = registerAddress(actorId, options);
     const worker = new Worker(workerPath, {
       workerData: { sab: memoryPool.sab },
       resourceLimits: {
@@ -606,10 +730,11 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       config: {
         // Resolve boxSize to bytes — workers must not re-parse the raw config
         // (Number("1mb") === NaN silently breaks box offsets)
-        memory: { poolSize: config.memory.poolSize, boxSize: memoryPool.boxSize },
+        memory: { poolSize: memoryConfig.poolSize, boxSize: memoryPool.boxSize },
         timeouts: config.timeouts ?? { defaultLeaseMs: 5000 },
       },
       actorId,
+      address,
     } as MainToWorkerMessage);
 
     // Listen for all worker messages
@@ -617,6 +742,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
     const state: InternalActorState = {
       id: actorId,
+      address,
       worker,
       config: options ?? {},
       createdAt: Date.now(),
@@ -647,6 +773,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
     return createActorRef({
       id: actorId,
+      address,
       sendToWorker: (msg) => channel.send(msg),
       subscribeToMessages: (fn) => {
         state.subscribers.add(fn);
@@ -667,14 +794,8 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
         }
       },
       getDiagnostics: () => getActorDiagnostics(actorId),
-      linkTo: (otherId) => {
-        state.linkedActors.add(otherId);
-        const other = actors.get(otherId);
-        if (other) other.linkedActors.add(actorId);
-      },
-      monitor: (otherId) => {
-        state.monitoredActors.add(otherId);
-      },
+      linkTo: (other) => handleLink(actorId, toAddress(other)),
+      monitor: (other) => handleMonitor(actorId, toAddress(other)),
     });
   }
 
@@ -686,13 +807,15 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
    */
   function spawnLocalActor(callback: ActorCallback, options?: ActorConfig): ActorRef {
     const actorId = generateId("actor");
+    const address = registerAddress(actorId, options);
     const fmt = createFormatUtils();
     const queue: unknown[] = [];
     let pumping = false;
 
     const self: ActorSelf = {
       id: actorId,
-      send: (msg, data) => handleSend(actorId, msg, data),
+      address,
+      emit: (msg, data) => handleSend(actorId, msg, data),
     };
 
     const commitLocalWrite = (id: ActorId, lock: Lock, data: Uint8Array): void => {
@@ -748,8 +871,12 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       read: (msg: Message) => readReadyBox(msg, options?.name),
       release: (handle) => handleRelease(actorId, handle),
       resources: createLocalResourcesProxy(),
-      link: (actor: ActorRef) => handleLink(actorId, actor.id),
-      monitor: (actor: ActorRef) => handleMonitor(actorId, actor.id),
+      link: (actor) => handleLink(actorId, toAddress(actor)),
+      monitor: (actor) => handleMonitor(actorId, toAddress(actor)),
+      send: async (to, msg, data) => {
+        checkLeases();
+        return routeSend(address, to, msg, data);
+      },
       // Local children stay local (same process, no boundary) — explicit so a
       // future default change cannot silently isolate them.
       spawn: async (childCallback: ActorCallback): Promise<ActorRef> =>
@@ -817,6 +944,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
     const state: InternalActorState = {
       id: actorId,
+      address,
       config: options ?? {},
       createdAt: Date.now(),
       heartbeats: 0,
@@ -845,6 +973,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
     return createActorRef({
       id: actorId,
+      address,
       sendToWorker: (msg) => {
         const st = actors.get(actorId);
         if (!st || st.terminated) return;
@@ -863,14 +992,8 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
         handleRelease(actorId, handle);
       },
       getDiagnostics: () => getActorDiagnostics(actorId),
-      linkTo: (otherId) => {
-        state.linkedActors.add(otherId);
-        const other = actors.get(otherId);
-        if (other) other.linkedActors.add(actorId);
-      },
-      monitor: (otherId) => {
-        state.monitoredActors.add(otherId);
-      },
+      linkTo: (other) => handleLink(actorId, toAddress(other)),
+      monitor: (other) => handleMonitor(actorId, toAddress(other)),
     });
   }
 
@@ -907,7 +1030,9 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     );
   }
 
-  function terminateActor(actorId: ActorId, reason?: string): void {
+  function terminateActor(target: ActorId | ActorAddress, reason?: string): void {
+    const actorId = resolveTargetId(target);
+    if (actorId === undefined) return;
     const state = actors.get(actorId);
     if (!state || state.terminated) return;
 
@@ -923,13 +1048,13 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     for (const [, monitorState] of actors) {
       if (monitorState.monitoredActors.has(actorId) && !monitorState.terminated) {
         for (const fn of monitorState.subscribers) {
-          fn({ msg: "DOWN", data: { id: actorId, reason: reason ?? "terminated" }, from: "system" as ActorId });
+          fn({ msg: "DOWN", data: { address: state.address, reason: reason ?? "terminated" }, from: SYSTEM_ADDRESS });
         }
       }
     }
 
     // Force-release all boxes where this actor is writer or reader
-    for (let i = 0; i < config.memory.poolSize; i++) {
+    for (let i = 0; i < memoryConfig.poolSize; i++) {
       const entry = boxEntries[i]!;
       if (entry.writer === actorId) {
         resetBoxEntry(i);
@@ -945,6 +1070,10 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
     // Clear inbox
     inboxes.delete(actorId);
+
+    // Free the address for respawn (group restart re-registers the same name)
+    const addrKey = addressKey(state.address);
+    if (addressToId.get(addrKey) === actorId) addressToId.delete(addrKey);
 
     // Clear write queue requests for this actor
     const remaining = writeQueue.filter((req) => req.actorId !== actorId);
@@ -1055,7 +1184,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
     }
 
     let boxesInUse = 0;
-    for (let i = 0; i < config.memory.poolSize; i++) {
+    for (let i = 0; i < memoryConfig.poolSize; i++) {
       if (boxEntries[i]!.state !== "FREE") boxesInUse++;
     }
 
@@ -1063,7 +1192,7 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
       activeActors: actors.size,
       totalSpawned: idCounter,
       totalTerminated: idCounter - actors.size,
-      poolSize: config.memory.poolSize,
+      poolSize: memoryConfig.poolSize,
       boxesInUse,
       actors: actorDiagnostics,
     }));
@@ -1075,10 +1204,15 @@ export function createSupervisor(config: SupervisorConfig): Supervisor {
 
   return Object.freeze({
     id,
+    node: nodeId,
     spawn: (callback: ActorCallback, options?: ActorConfig) => {
       const actor = spawnActor(callback, options);
       groupManager.registerActor(rootGroupState.id, actor.id, callback, options);
       return actor;
+    },
+    send: async (to, msg, data) => {
+      checkLeases();
+      return routeSend(MAIN_THREAD_ADDRESS, to, msg, data);
     },
     createGroup,
     terminateActor,
