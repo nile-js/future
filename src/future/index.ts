@@ -18,6 +18,10 @@ export type {
   ActorSelf,
   ActorSendResult,
   BoxEntry,
+  ClusterConfig,
+  ClusterGroup,
+  ClusterPolicies,
+  ClusterTransportConfig,
   ChainableReader,
   DiagnosticsConfig,
   FmtType,
@@ -29,6 +33,8 @@ export type {
   MatchFn,
   MatchHandlers,
   MatchReturn,
+  RemoteActorAddress,
+  RemoteEnvelope,
   ResourceConfig,
   ResourceLimitsConfig,
   ResourceMethodConfig,
@@ -51,5 +57,6 @@ export type {
 
 // Public API
 export { createSupervisor } from "./supervisor";
+export { createClusterGroup } from "./cluster";
 export { createVm } from "./vm";
 export { match } from "./match-msg";

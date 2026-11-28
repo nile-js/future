@@ -726,7 +726,7 @@ describe("README Tasks", () => {
 // ============================================================================
 
 describe("README Addressing", () => {
-  it("named address resolves, send returns Result, foreign node errs", async () => {
+  it("named address resolves and unclustered remote nodes are rejected", async () => {
     const supervisor = createSupervisor({
       maxActors: 10,
       memory: { poolSize: 2, boxSize: 1024 },
@@ -753,8 +753,8 @@ describe("README Addressing", () => {
     const foreign = await supervisor.send({ node: "other-node", actor: "greeter" }, "greet");
     expect(foreign.isErr).toBe(true);
     if (foreign.isErr) {
-      expect(foreign.error).toBe("foreign_node");
-      expect(foreign.raw?.message).toContain("Phase 4");
+      expect(foreign.error).toBe("cluster_mismatch");
+      expect(foreign.raw?.message).toContain("local-only");
     }
 
     await supervisor.shutdown();

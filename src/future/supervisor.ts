@@ -27,6 +27,8 @@ import type {
   ActorSendResult,
   BoxEntry,
   ChainableReader,
+  ClusterGroup,
+  ClusterRuntime,
   FmtType,
   InboxEntry,
   InternalActorState,
@@ -35,6 +37,7 @@ import type {
   MainToWorkerMessage,
   Message,
   MonitorMessage,
+  RemoteEnvelope,
   SendToMessage,
   ShareConfig,
   Supervisor,
@@ -131,7 +134,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   // ============================================================================
 
   const addressToId = new Map<string, ActorId>();
-  const addressKey = (address: ActorAddress): string => `${address.node}\u0000${address.actor}`;
+  const addressKey = (address: ActorAddress): string =>
+    `${address.cluster ?? ""}\u0000${address.node}\u0000${address.actor}`;
+
+  /** Clusters this supervisor has bound (retained once per cluster). */
+  const boundClusters = new Map<string, ClusterRuntime>();
 
   /** Public supervision APIs accept either an ActorRef or a bare address. */
   const toAddress = (target: ActorRef | ActorAddress): ActorAddress =>
@@ -148,7 +155,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
    * timeout-override key, so it must be unique among live actors.
    */
   function registerAddress(actorId: ActorId, options?: ActorConfig): ActorAddress {
-    const address: ActorAddress = { node: nodeId, actor: options?.name ?? actorId };
+    const address: ActorAddress = {
+      ...(options?.cluster ? { cluster: options.cluster.name } : {}),
+      node: nodeId,
+      actor: options?.name ?? actorId,
+    };
     const key = addressKey(address);
     const existing = addressToId.get(key);
     if (existing) {
@@ -315,24 +326,60 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return actorOk();
   }
 
+  /** Bind (once) and retain a cluster for this supervisor. */
+  function bindCluster(cluster: ClusterGroup | undefined): ClusterRuntime | undefined {
+    if (!cluster) return undefined;
+    const existing = boundClusters.get(cluster.name);
+    if (existing) return existing;
+    const runtime = cluster as ClusterRuntime;
+    runtime.retain(nodeId);
+    runtime.onEnvelope((envelope) => handleRemoteEnvelope(envelope));
+    boundClusters.set(cluster.name, runtime);
+    return runtime;
+  }
+
+  /** Inbound cluster envelope → local actor delivery (fire-and-forget). */
+  function handleRemoteEnvelope(envelope: RemoteEnvelope): void {
+    if (envelope.to.node !== nodeId) return;
+    const targetId = addressToId.get(addressKey(envelope.to));
+    if (!targetId) return;
+    deliverToActor(targetId, { msg: envelope.msg, data: envelope.data, from: envelope.from });
+  }
+
   /**
-   * Route a directed message from `from` to `to`. Only addresses owned by this
-   * supervisor resolve; foreign nodes await Phase 4 transport.
+   * Route a directed message from `from` to `to`. Same-node targets stay local;
+   * clustered targets go through their cluster transport. Unclustered actors
+   * remain local-only, and cross-cluster sends are rejected.
    */
-  function routeSend(
+  async function routeSend(
     from: ActorAddress,
     to: ActorAddress,
     msg: string,
     data?: unknown,
-  ): ActorSendResult {
-    if (to.node !== nodeId) {
-      return actorErr("foreign_node", `remote transport not implemented (Phase 4): ${to.node}`);
+  ): Promise<ActorSendResult> {
+    if ((from.cluster ?? null) !== (to.cluster ?? null)) {
+      return actorErr(
+        "cluster_mismatch",
+        `actors belong to different clusters: ${from.cluster ?? "local"} vs ${to.cluster ?? "local"}`,
+      );
     }
-    const targetId = addressToId.get(addressKey(to));
-    if (!targetId) {
-      return actorErr("unknown_address", `Unknown actor address: ${to.node}/${to.actor}`);
+
+    if (to.node === nodeId) {
+      const targetId = addressToId.get(addressKey(to));
+      if (!targetId) {
+        return actorErr("unknown_address", `Unknown actor address: ${to.node}/${to.actor}`);
+      }
+      return deliverToActor(targetId, { msg, data, from });
     }
-    return deliverToActor(targetId, { msg, data, from });
+
+    if (!to.cluster) {
+      return actorErr("cluster_mismatch", "unclustered actors are local-only");
+    }
+    const cluster = boundClusters.get(to.cluster);
+    if (!cluster) {
+      return actorErr("unknown_node", `cluster not bound: ${to.cluster}`);
+    }
+    return cluster.sendDirected({ from, to, msg, data });
   }
 
   function handleSend(actorId: ActorId, msg: string, data?: unknown): void {
@@ -602,7 +649,9 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         if (typeof callback !== "function") throw new Error("Invalid callback: not a function");
         // Children inherit the spawner's mode: a worker's children are workers
         // (CHILD_MESSAGE routing + restricted refs assume a worker child).
-        const child = spawnActor(callback, { ...(msg as any).config, mode: "worker" });
+        const clusterName = (msg as any).cluster as string | undefined;
+        const cluster = clusterName ? boundClusters.get(clusterName) : undefined;
+        const child = spawnActor(callback, { ...(msg as any).config, mode: "worker", cluster });
         channel.send({
           type: "CHILD_SPAWNED",
           requestId: (msg as any).requestId,
@@ -622,7 +671,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         childChannel.send({ type: "MSG", data } as MainToWorkerMessage);
       }
     },
-    SEND_TO: (actorId, msg, channel) => {
+    SEND_TO: async (actorId, msg, channel) => {
       const request = msg as SendToMessage;
       const sender = actors.get(actorId);
       if (!sender || sender.terminated) {
@@ -634,7 +683,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         return;
       }
       checkLeases();
-      const result = routeSend(sender.address, request.to, request.msg, request.data);
+      const result = await routeSend(sender.address, request.to, request.msg, request.data);
       if (result.isOk) {
         channel.send({ type: "SEND_RESULT", requestId: request.requestId } as MainToWorkerMessage);
       } else {
@@ -706,6 +755,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     if (mode !== "local" && mode !== "worker") {
       throw new Error(`Unknown actor mode: ${mode as string}`);
     }
+    bindCluster(options?.cluster);
     if (mode === "local") return spawnLocalActor(callback, options);
 
     const actorId = generateId("actor");
@@ -735,6 +785,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       },
       actorId,
       address,
+      cluster: options?.cluster?.name,
     } as MainToWorkerMessage);
 
     // Listen for all worker messages
@@ -875,12 +926,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       monitor: (actor) => handleMonitor(actorId, toAddress(actor)),
       send: async (to, msg, data) => {
         checkLeases();
-        return routeSend(address, to, msg, data);
+        return routeSend(address, toAddress(to), msg, data);
       },
       // Local children stay local (same process, no boundary) — explicit so a
-      // future default change cannot silently isolate them.
+      // future default change cannot silently isolate them. Cluster is inherited.
       spawn: async (childCallback: ActorCallback): Promise<ActorRef> =>
-        spawnActor(childCallback, { mode: "local" }),
+        spawnActor(childCallback, { mode: "local", cluster: options?.cluster }),
       fmt,
       match,
       // Owned tasks live supervisor-side (same process). Settle notifies via
@@ -1107,6 +1158,10 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   // Group manager
   // ============================================================================
 
+  // Bind the supervisor-level cluster immediately so the node identity and
+  // listener exist even before the first actor spawns.
+  bindCluster(config.cluster);
+
   const groupManager = createGroupManager({ spawnActor, terminateActor });
 
   const rootGroupState = groupManager.createGroup({
@@ -1124,8 +1179,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return {
       id: groupState.id,
       spawn: (callback, options) => {
-        const actor = spawnActor(callback, options);
-        groupManager.registerActor(groupState.id, actor.id, callback, options);
+        const resolved: ActorConfig = {
+          ...options,
+          cluster: options?.cluster ?? groupConfig.cluster ?? config.cluster,
+        };
+        const actor = spawnActor(callback, resolved);
+        groupManager.registerActor(groupState.id, actor.id, callback, resolved);
         return actor;
       },
       terminateAll: () => {
@@ -1206,13 +1265,18 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     id,
     node: nodeId,
     spawn: (callback: ActorCallback, options?: ActorConfig) => {
-      const actor = spawnActor(callback, options);
-      groupManager.registerActor(rootGroupState.id, actor.id, callback, options);
+      const resolved: ActorConfig = { ...options, cluster: options?.cluster ?? config.cluster };
+      const actor = spawnActor(callback, resolved);
+      groupManager.registerActor(rootGroupState.id, actor.id, callback, resolved);
       return actor;
     },
     send: async (to, msg, data) => {
       checkLeases();
-      return routeSend(MAIN_THREAD_ADDRESS, to, msg, data);
+      const target = toAddress(to);
+      const from: ActorAddress = target.cluster
+        ? { cluster: target.cluster, node: nodeId, actor: MAIN_THREAD }
+        : MAIN_THREAD_ADDRESS;
+      return routeSend(from, target, msg, data);
     },
     createGroup,
     terminateActor,
@@ -1220,6 +1284,8 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       for (const [actorId] of actors) terminateActor(actorId, "shutdown");
       await resourceManager.releaseAll();
       pubSub.clear();
+      for (const cluster of boundClusters.values()) await cluster.release();
+      boundClusters.clear();
     },
     subscribe: pubSub.subscribe as unknown as Supervisor["subscribe"],
     getDiagnostics: getSupervisorDiagnostics,

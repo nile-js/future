@@ -21,7 +21,9 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/vm-bootstrap.ts` | VM subprocess entry point (process.on("message")/process.send IPC) |
 | `src/future/match-msg.ts` | `match()` message-tag dispatch helper (import / ctx.match / worker global) |
 | `src/future/task-notify.ts` | Shared settle-notification for actor-owned SuperPromises (local + worker ctx) |
-| `src/future/errors.ts` | `actorErr`/`actorOk` — typed send codes over slang `Result` (`error` = code, `raw` = detail) |
+| `src/future/errors.ts` | `actorErr`/`actorOk`/`actorFail` — typed codes over slang `Result` (`error` = code, `raw` = detail) |
+| `src/future/envelope.ts` | zod wire schema, canonical JSON, HMAC sign/verify, replay cache, rate limiter |
+| `src/future/cluster.ts` | `createClusterGroup` — Socket.IO + HTTP transports, auth handshake, routing |
 | `src/future/fmt-utils.ts` | `createFormatUtils` shared by worker-bootstrap and local-mode ctx |
 | `src/future/index.ts` | Barrel export for future domain |
 | `src/index.ts` | Re-exports slang-ts |
@@ -40,8 +42,11 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 
 ## Dependencies
 - `slang-ts` — Result, Option, match, matchAll, safeTry, pipe, atom, println, panic
-- `zod` — resource schema validation
+- `zod` — resource schema validation + remote envelope schema
+- `socket.io` / `socket.io-client` — WebSocket cluster transport (works on Bun 1.4.4)
 - `node:worker_threads` — worker threads (Bun has full compatibility)
+- `node:crypto` — HMAC envelope auth
+- `node:http` + `Bun.serve` — cluster listeners
 
 ## Architecture
 
@@ -62,7 +67,7 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 ```typescript
 type FmtType = "json" | "string" | "binary" | "cbor";
 
-type ActorAddress = { node: string; actor: string }; // routable, serializable
+type ActorAddress = { cluster?: string; node: string; actor: string }; // routable, serializable
 
 type Message = {
   msg: string;           // Tag for match() dispatch
@@ -181,9 +186,11 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **`ctx.read(m)`**: Returns chainable decoder `{ json(), string(), binary(), cbor(), raw() }` or `null`. Zero-copy from SAB. No async.
 - **`ctx.release(handle)`**: Decrements ref count. If 0 → FREE.
 - **`from` is always auto-injected** by supervisor. Sender never sets it.
-- **`ActorAddress`** (`{ node, actor }`) is the routable identity; `ActorId` stays the internal instance id. `actor` = stable `config.name` (unique per supervisor, preserved across supervised restart) or the instance id when unnamed. `supervisor.node` carries the node component (config `node`, else generated).
-- **`ctx.send(to, msg, data?)` / `supervisor.send(...)`**: directed Tier 1 delivery by address; returns `Promise<ActorSendResult>` = `Result<void, ActorErrorCode>`. `error` is the code (`unknown_address`, `actor_terminated`, `foreign_node`, `send_timeout`, `delivery_failed`); the readable detail is on slang's `raw` (`r.raw?.message`). `Ok` = routed into a live actor's queue. `self.emit` remains a broadcast, not directed delivery.
+- **`ActorAddress`** (`{ cluster?, node, actor }`) is the routable identity; `ActorId` stays the internal instance id. `actor` = stable `config.name` (unique per supervisor, preserved across supervised restart) or the instance id when unnamed. `supervisor.node` carries the node component (config `node`, else generated).
+- **`ctx.send(to, msg, data?)` / `supervisor.send(...)`**: directed Tier 1 delivery by address; returns `Promise<ActorSendResult>` = `Result<void, ActorErrorCode>`. `error` is the code (`unknown_address`, `actor_terminated`, `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`, `send_timeout`, `delivery_failed`); the readable detail is on slang's `raw` (`r.raw?.message`). `Ok` = routed into a live actor's queue. `self.emit` remains a broadcast, not directed delivery.
 - **Supervision accepts addresses**: `link`, `monitor`, and `terminateActor` take an `ActorRef`/`ActorId` or an `ActorAddress` (`toAddress`/`resolveTargetId` in supervisor). Worker LINK/MONITOR messages carry `{ address, fromId? }`.
+- **Clusters (Phase 4)**: `createClusterGroup({ name, transport, auth, policies })`; binding resolution actor → group → supervisor → none. Unclustered actors are local-only; cross-cluster sends Err `cluster_mismatch`. Same-node targets stay local. Remote targets go through Socket.IO or HTTP using one zod-validated, HMAC-signed `RemoteEnvelope`; receivers check sig, ts (±30s), replay id, cluster, allowlist. Error codes add `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`; `foreign_node` removed.
+- **Remote capability gap**: Tier 2/SAB never crosses a transport (wire `data` is JSON). Cross-node link/monitor/DOWN, request/response, retries, and node discovery are later phases. Transport failures are delivery errors, never actor deaths.
 - **DOWN payload** is `{ address, reason }`; its envelope `from` is `{ node, actor: "__system__" }`.
 - **`match(msg, handlers)`** (ours, `src/future/match-msg.ts`): reads `msg.msg` tag, delegates primitive-key dispatch to slang's `matchAll`, passes FULL message to handler. Required `_` fallback (throws `Non-exhaustive match` without it) must EXPLICITLY handle unknown mail — never silent. Available 3 ways: `import { match }`, `ctx.match`, bare `match` global inside serialized worker/vm callbacks (injected via `Object.assign(globalThis, { match })` in bootstraps; `globalThis` literal is banned by callback validator). Root `match` is ours (explicit barrel export beats star-conflict); slang's Result/Option `match` still importable from `"slang-ts"` directly.
 - **`ctx.task(name, executor, opts?)`**: registers + starts a named slang `SuperPromise`, returns it for direct await. Duplicate name aborts + replaces. Settle auto-sends a plain `task-settled { name, ok, value?, error? }` envelope to self; failure is a message, never actor death. `ctx.abortTask(name)` → boolean. Owned tasks are aborted on terminate (worker tasks live in-worker and die with it; local tasks live supervisor-side).
@@ -193,7 +200,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Use `bun test`**. Bun has native TypeScript support in worker threads.
 - Tests in `tests/future/*.spec.ts` for future features.
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **454 tests pass, 0 fail** (22 files: future incl. 10 modes + 10 tasks + 15 addressing, docs-verify incl. Tasks/Addressing, vm suite, slang-ts). Run on Bun 1.4.4 / slang-ts 0.2.3. All tests use `bun:test`.
+- **466 tests pass, 0 fail** (23 files: future incl. 10 modes + 10 tasks + 15 addressing + 12 transport, docs-verify incl. Tasks/Addressing, vm suite, slang-ts). Run on Bun 1.4.4 / slang-ts 0.2.3 / socket.io 4.8.4. All tests use `bun:test`.
 
 ## Runtime Requirement
 - **Bun v1.4+ only** (tested on 1.4.4). Node.js is not supported.
@@ -207,6 +214,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - `docs/supervision.md` — Strategies, groups, linking, monitoring, child actors, termination, backoff
 - `docs/diagnostics.md` — Configuration reference, sampling, per-actor and supervisor metrics
 - `docs/resources.md` — Intent relay, schema validation, cleanup hooks
+- `docs/transport.md` — Clusters, Socket.IO/HTTP transports, envelope auth, policies
 - `spec.md` — Canonical spec (1400 lines, 20 sections, 8 ADRs)
 - `docs/ADR-006-bun-only-runtime.md` — Bun-only runtime decision
 - `context.md` — Project context (this file)
@@ -220,12 +228,17 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - `ctx.fmt.alloc()` creates heap buffers (not SAB-backed). Data is copied into SAB on `ctx.write()`. JSDoc corrected.
 - Resource proxy sends `args[0]` (first argument) to `resourceManager.execute`, not the rest array. Fixed from original `args` spread.
 - **createVm is heavy**: real subprocess, JSON-serialized IPC, no Tier 2 across boundary. Deliberately limited (no actors/supervision) to prevent overuse. Prefer createSupervisor for normal workloads.
-- **Worker resourceLimits** (Node parity): ⚠️ **NOT enforced on Bun 1.4.2** — JSC has no per-VM heap ceiling, values accepted but no capping. Upstream tracking PR #32896. For hard memory isolation use createVm (OS process boundary).
+- **Worker resourceLimits** (Node parity): ⚠️ **NOT enforced on Bun 1.4.4** — JSC has no per-VM heap ceiling, values accepted but no capping. Upstream tracking PR #32896. For hard memory isolation use createVm (OS process boundary).
 - **slang-ts SuperPromise abort/timeout is cooperative** (verified in slang source: timeout fires the signal; executors ignoring it hang forever). Noted for upstream fix in slang — do not work around it in future.
 - **slang-ts safeTry `{ throw: true }` re-throws synchronously** for sync callbacks (rejects for async ones). Non-Error thrown values become `Err(JSON.stringify(value))` (0.2.3), not `Err(String(value))`.
 - **Bun IPC for VMs**: parent `Bun.spawn({ cmd, ipc: (msg) => ..., serialization: "json" })` + `child.send()`. Child side: `process.on("message")` / `process.send()` (Node fork-style). NOT `process.parentPort`.
+- **Remote Tier 2 is impossible by design**: SAB handles never cross a transport; remote `data` must be JSON. Large remote data needs Phase 8 (chunking/remote refs).
+- **Cluster auth is node-level HMAC**: any node holding the secret can claim any actor in the cluster. Per-actor capability tokens are Phase 7.
+- **No remote supervision yet**: cross-node link/monitor/DOWN is not implemented; transport failure is a delivery `Err`, never actor death.
+- **No offline queue/retry**: sends while a peer is disconnected fail (`transport_failed`); HTTP replies require explicit `peers`.
 
 ## Recent Changes
+- Phase 4 (additions doc): cluster groups + remote transport. `createClusterGroup` binds a transport (`socket.io` via socket.io/socket.io-client, or `http` via Bun.serve), HMAC auth, and policies; declare it on a supervisor, group, or actor (actor → group → supervisor). One strict zod `RemoteEnvelope` for both transports, canonical JSON + HMAC-SHA256, ±30s timestamp, bounded replay cache, allowlist, token-bucket rate limit, 1 MiB frame cap. Same-node sends stay local; remote sends go through the cluster; unclustered actors are local-only; cross-cluster → `cluster_mismatch`. Socket.IO inbound connections double as reply routes. Worker SEND_TO and children carry cluster binding. Tier 2 stays local; no cross-node DOWN/retries/request yet. Docs: README Clusters & Remote, `docs/transport.md`, spec §5.
 - DX pass on Phase 3: `self.emit` renamed from `self.send` (broadcast vs directed is unambiguous; `VmSelf` too); `ActorSendResult` typed codes over slang `Result` (`error` = code, `raw` = `{ code, message }`); `link`/`monitor`/`terminateActor` accept a ref or address; `createSupervisor()` works with no config (defaults 100 actors / 8×1mb pool); diagnostics tests moved to `bun:test`.
 - Phase 3 (additions doc): actor addressing — `ActorAddress { node, actor }` routable identity; `ActorId` remains the instance id. `config.name` is the stable/lookup address component (unique per supervisor, survives supervised restart); unnamed actors use the instance id. `Message.from`, `InboxEntry.from` and DOWN payloads carry addresses (DOWN = `{ address, reason }`, envelope from `__system__`). New `ctx.send` / `supervisor.send` → `ActorSendResult` routed through local pump or worker `MSG`; workers use a `SEND_TO`/`SEND_RESULT` protocol pair with timeout. Foreign nodes return `Err("foreign_node")` until Phase 4. New `ActorRef.address`, `self.address`, `supervisor.node`; `ActorConfig.name` uniqueness enforced. Local routing only; directed Tier 2 is a later phase.
 - slang-ts 0.0.8 → 0.2.3 (latest): `superPromise`/`Executor`/`SuperPromiseOptions` API unchanged for Phase 2 use. Breaking typings: `safeTry` gained `NestedValueGuard`/`AsyncCallbackGuard` rest-parameter guards that reject generic return types — `pubsub.request` now types its promise as the non-generic `WorkerToMainMessage` and casts back to `T`. Runtime changes: `match` non-exhaustive message uses `:` not `—`; non-Error throws serialize via JSON (`Err('{"custom":"object"}')`); `{ throw: true }` re-throws sync errors synchronously. Fixed restored Phase 2 code calling `.then` on a sync `safeTry` Result (local task notify) and worker handlers now `await safeTry`.

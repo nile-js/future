@@ -243,15 +243,15 @@ describe("directed sends", () => {
     await sup.shutdown();
   });
 
-  it("returns Err for foreign nodes until Phase 4", async () => {
+  it("unclustered actors are local-only", async () => {
     const sup = createSup("node-a");
     const actor = sup.spawn(() => {}, { name: "local-only" });
 
     const result = await sup.send({ node: "node-b", actor: actor.address.actor }, "x");
     expect(result.isErr).toBe(true);
     if (result.isErr) {
-      expect(result.error).toBe("foreign_node");
-      expect(result.raw?.message).toContain("Phase 4");
+      expect(result.error).toBe("cluster_mismatch");
+      expect(result.raw?.message).toContain("local-only");
     }
 
     await sup.shutdown();

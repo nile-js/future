@@ -45,6 +45,7 @@ type PendingEntry = {
 
 let actorId: string;
 let actorAddress: ActorAddress;
+let clusterName: string | undefined;
 let callback: ActorCallback | undefined;
 let config: WorkerInitPayload["config"];
 let isCancelled = false;
@@ -184,18 +185,19 @@ function createActorContext(): ActorContext {
 
     /** Directed send via supervisor; Result is returned over SEND_RESULT. */
     send: (to, msg, data) => new Promise<ActorSendResult>((resolve) => {
+      const target = toAddress(to);
       const requestId = `send-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const timeout = config.timeouts?.defaultLeaseMs ?? 5000;
       const timer = setTimeout(() => {
         pendingSends.delete(requestId);
-        resolve(actorErr("send_timeout", `Send timeout: ${to.node}/${to.actor}`));
+        resolve(actorErr("send_timeout", `Send timeout: ${target.node}/${target.actor}`));
       }, timeout);
       pendingSends.set(requestId, {
         resolve: () => resolve(actorOk()),
         reject: (error) => resolve(actorErr(error.code, error.message)),
         timer,
       });
-      postToMain({ type: "SEND_TO", requestId, to, msg, data });
+      postToMain({ type: "SEND_TO", requestId, to: target, msg, data });
     }),
 
     spawn: (childCallback: ActorCallback): Promise<ActorRef> =>
@@ -215,7 +217,13 @@ function createActorContext(): ActorContext {
           },
           reject, timer,
         });
-        postToMain({ type: "SPAWN_CHILD", requestId, callback: childCallback.toString(), config: {} });
+        postToMain({
+          type: "SPAWN_CHILD",
+          requestId,
+          callback: childCallback.toString(),
+          config: {},
+          cluster: clusterName,
+        });
       }),
 
     fmt,
@@ -279,6 +287,7 @@ function rejectAllPending(reason: string): void {
 function handleInit(msg: WorkerInitPayload): void {
   actorId = msg.actorId;
   actorAddress = msg.address;
+  clusterName = msg.cluster;
   config = msg.config;
   sab = (workerData as { sab: SharedArrayBuffer }).sab;
 

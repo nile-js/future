@@ -114,7 +114,7 @@ Future draws from three decades of battle-tested concurrency:
 npm install @nilejs/future
 ```
 
-**Requirements:** Bun v1.4+ (tested on 1.4.2), TypeScript v4.5+
+**Requirements:** Bun v1.4+ (tested on 1.4.4), TypeScript v4.5+
 
 Future is designed for the Bun runtime. Node.js support is planned but not yet available.
 
@@ -124,7 +124,7 @@ Actors are **logically isolated**: callbacks are serialized, all state lives in
 `msg`/`ctx`, and each actor runs in its own worker thread. Each worker receives
 Node-compatible `resourceLimits` (default old gen 128MB / young gen 8MB).
 
-> **Known limitation:** Bun 1.4.2 does **not enforce** `resourceLimits` — JSC
+> **Known limitation:** Bun 1.4.4 does **not enforce** `resourceLimits` — JSC
 > has no per-VM heap ceiling, so the values are accepted but allocation is not
 > capped (Node behavior lands in upstream PR #32896). For hard memory
 > isolation today, use `createVm`, which gives a real OS process boundary.
@@ -232,26 +232,27 @@ Worker/remote callbacks are serialized (`fn.toString()` → reconstructed): `let
 Actors are addressed by plain, serializable data — never by a process handle:
 
 ```typescript
-type ActorAddress = { node: string; actor: string };
+// Internal — you never build one yourself.
+type ActorAddress = { cluster?: string; node: string; actor: string };
 ```
 
-`actor` is the stable `config.name` (unique per supervisor, preserved across supervised restarts); unnamed actors fall back to their instance id. `node` identifies the runtime — transports arrive in Phase 4, so addresses stay transport-agnostic.
+`actor` is the stable `config.name` (unique per supervisor, preserved across supervised restarts); unnamed actors fall back to their instance id. `cluster` is only present for remote-capable actors. Addresses stay opaque: pass the actor handle you have.
 
 ```typescript
 const supervisor = createSupervisor({ node: "node-a" }); // every option has a default
 const greeter = supervisor.spawn(handler, { name: "greeter" });
 
-const result = await supervisor.send(greeter.address, "greet", { text: "hi" });
+const result = await supervisor.send(greeter, "greet", { text: "hi" });
 if (result.isErr) {
   // Branch on the code; the readable detail rides slang's `raw`.
   if (result.error === "unknown_address") println(result.raw?.message);
 }
 
-// From inside any actor (local or worker):
-const sent = await ctx.send(greeter.address, "greet", { text: "hi" });
+// From inside any actor (local or worker) — pass the handle you have:
+const sent = await ctx.send(greeter, "greet", { text: "hi" });
 ```
 
-`send` returns `Promise<ActorSendResult>` (`Result<void, "unknown_address" | "actor_terminated" | "foreign_node" | "send_timeout" | "delivery_failed">`): `Ok` means routed into a live actor's queue (not proof of handling); `Err` is one of those codes. Messages carry the sender's address in `from`. `self.emit` broadcasts to subscribers — directed delivery is `ctx.send` / `supervisor.send`.
+`send(to: ActorRef | ActorAddress, …)` returns `Promise<ActorSendResult>` (`Result<void, ActorErrorCode>`). Codes: `unknown_address`, `actor_terminated`, `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`, `send_timeout`, `delivery_failed`. `Ok` means routed into a live actor's queue (not proof of handling). Messages carry the sender's address in `from`. `self.emit` broadcasts to subscribers — directed delivery is `ctx.send` / `supervisor.send`.
 
 `link`, `monitor`, and `terminateActor` accept a ref **or** an address, so discovering an actor by address is enough:
 
@@ -259,6 +260,56 @@ const sent = await ctx.send(greeter.address, "greet", { text: "hi" });
 watcher.monitor(target.address);
 supervisor.terminateActor(target.address);
 ```
+
+### Clusters & Remote
+
+Remote messaging is declared, not hand-wired. A **cluster group** binds transport, auth, and policies; pass it to a supervisor, a supervision group, or one actor. Everything else looks exactly like local code.
+
+```typescript
+import { createClusterGroup, createSupervisor } from "@nilejs/future";
+
+const compute = createClusterGroup({
+  name: "compute",
+  transport: {
+    type: "socket.io",                          // or { type: "http" }
+    listen: { port: 4700 },                     // optional inbound peers; host defaults to 127.0.0.1
+    peers: { "node-b": "ws://10.0.0.2:4701" },  // node id -> endpoint (Socket.IO)
+  },
+  auth: { secret: clusterSecret },              // HMAC on the handshake and every envelope
+  policies: {
+    maxMessageBytes: 1_048_576,
+    rateLimit: { perSecond: 200, burst: 400 },
+    allowActors: ["echo", "worker"],            // optional addressability allowlist
+  },
+});
+
+const supervisor = createSupervisor({ node: "node-a", cluster: compute });
+const echo = supervisor.spawn(handler, { name: "echo" }); // inherits compute
+
+// Same call as local — addresses are extracted internally.
+await supervisor.send(echo, "ping", { n: 1 });
+
+// Inside a callback, reply to the handle that arrived in `msg.from`:
+// await ctx.send(msg.from, "pong", { n: 1 });
+```
+
+HTTP uses the same envelope and the same API:
+
+```typescript
+const ingest = createClusterGroup({
+  name: "ingest",
+  transport: {
+    type: "http",
+    listen: { port: 8080 },
+    peers: { "node-b": "http://10.0.0.2:8081" },
+  },
+  auth: { secret: clusterSecret },
+});
+```
+
+Binding resolution is actor → supervision group → supervisor. Actors with no cluster stay local-only; sending across clusters returns `Err("cluster_mismatch")`. One zod-validated, HMAC-signed JSON envelope (`v`, `id`, `ts`, `from`, `to`, `msg`, `data`) crosses either transport; receivers check signature, timestamp, replay id, cluster name, and the allowlist.
+
+**Tier 2 is local-only.** SAB handles never cross a transport; remote `data` is JSON. Cross-node link/monitor/`DOWN` is not implemented yet.
 
 ### Context
 
@@ -274,7 +325,7 @@ Injected into every actor callback. Everything the actor needs:
 | `ctx.resources.*` | 1 | Call main-thread services through a proxy |
 | `ctx.link(actor \| address)` | 1 | Bi-directional failure propagation |
 | `ctx.monitor(actor \| address)` | 1 | Get a `DOWN` notification when an actor dies |
-| `ctx.send(address, msg, data?)` | 1 | Directed message by `ActorAddress`; returns `Promise<ActorSendResult>` |
+| `ctx.send(actor \| address, msg, data?)` | 1 | Directed message; returns `Promise<ActorSendResult>` |
 | `ctx.spawn(callback)` | 1 | Create a child actor from inside a worker |
 | `ctx.task(name, executor, opts?)` | n/a | Start/replace a named owned SuperPromise; settle auto-sends `task-settled` |
 | `ctx.abortTask(name)` | n/a | Abort a named owned task; returns whether one was running |
@@ -292,7 +343,7 @@ Injected into every actor callback. Everything the actor needs:
 ### Message Shape
 
 ```typescript
-type ActorAddress = { readonly node: string; readonly actor: string };
+type ActorAddress = { readonly cluster?: string; readonly node: string; readonly actor: string };
 
 type Message = {
   readonly msg: string;         // Dispatch key

@@ -9,24 +9,111 @@ export type ActorId = string;
  * node is resolved separately (Phase 4), so addresses stay transport-agnostic.
  * `actor` is the stable `ActorConfig.name` when set, else the instance id.
  */
-export type ActorAddress = { readonly node: string; readonly actor: string };
+export type ActorAddress = {
+  /** Cluster scope — absent for local-only actors. Opaque to user code. */
+  readonly cluster?: string;
+  readonly node: string;
+  readonly actor: string;
+};
 /**
  * Typed delivery failure for directed sends — branch on `code`, log `message`.
- * Transport (Phase 4) reuses the same codes instead of inventing a second error model.
+ * Transport reuses the same codes instead of inventing a second error model.
  */
 export type ActorErrorCode =
   | "unknown_address"
   | "actor_terminated"
-  | "foreign_node"
+  | "unknown_node"
+  | "transport_failed"
+  | "auth_failed"
+  | "cluster_mismatch"
+  | "rate_limited"
   | "send_timeout"
   | "delivery_failed";
 export type ActorError = { readonly code: ActorErrorCode; readonly message: string };
 /**
  * Directed-send outcome. `error` is the machine-readable code (slang `Err`
  * carries strings); the human-readable detail rides slang's non-enumerable
- * `raw` — `if (r.isErr) r.error === "foreign_node"; r.raw?.message`.
+ * `raw` — `if (r.isErr) r.error === "unknown_node"; r.raw?.message`.
  */
 export type ActorSendResult = Result<void, ActorErrorCode> & { readonly raw?: ActorError };
+
+// ============================================================================
+// Clusters & remote transport (Phase 4)
+// ============================================================================
+
+/** Address inside a cluster envelope — cluster is required on the wire. */
+export type RemoteActorAddress = { readonly cluster: string; readonly node: string; readonly actor: string };
+
+/** The single zod-validated envelope used by every transport. */
+export type RemoteEnvelope = {
+  readonly v: 1;
+  readonly kind: "send";
+  readonly id: string;
+  readonly ts: number;
+  readonly from: RemoteActorAddress;
+  readonly to: RemoteActorAddress;
+  readonly msg: string;
+  readonly data?: unknown;
+  readonly sig: string;
+};
+
+export type ClusterTransportConfig =
+  | {
+      readonly type: "socket.io";
+      readonly listen?: { readonly port: number; readonly host?: string };
+      /** node id -> ws://host:port */
+      readonly peers?: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly type: "http";
+      readonly listen?: { readonly port: number; readonly host?: string };
+      /** node id -> http://host:port */
+      readonly peers?: Readonly<Record<string, string>>;
+    };
+
+export type ClusterPolicies = {
+  /** Default 1 MiB. Applies to outbound and inbound frames. */
+  readonly maxMessageBytes?: number;
+  readonly rateLimit?: { readonly perSecond: number; readonly burst: number };
+  /** Addressable actor names in this cluster. Omit to allow all. */
+  readonly allowActors?: readonly string[];
+};
+
+export type ClusterConfig = {
+  readonly name: string;
+  readonly transport: ClusterTransportConfig;
+  /** Shared cluster secret — HMAC key for handshake and envelope signatures. */
+  readonly auth: { readonly secret: string };
+  readonly policies?: ClusterPolicies;
+};
+
+/**
+ * Handle returned by `createClusterGroup`. Declare it on a supervisor, group,
+ * or actor to bind that actor's communication to the cluster.
+ * A handle is node-scoped — create one per runtime node.
+ */
+export type ClusterGroup = {
+  readonly name: string;
+  readonly config: ClusterConfig;
+  /** Resolves once the listener is bound; exposes the actual port when `port: 0`. */
+  readonly ready: () => Promise<{ readonly port?: number }>;
+  /** Force-close the cluster regardless of supervisors still bound to it. */
+  readonly close: () => Promise<void>;
+};
+
+/** Internal runtime shape — created by `createClusterGroup`. */
+export type ClusterRuntime = ClusterGroup & {
+  readonly sendDirected: (params: {
+    readonly from: ActorAddress;
+    readonly to: ActorAddress;
+    readonly msg: string;
+    readonly data?: unknown;
+  }) => Promise<ActorSendResult>;
+  readonly onEnvelope: (fn: (envelope: RemoteEnvelope) => void) => () => void;
+  /** Supervisor binding refcount; the listener closes when it reaches zero. */
+  readonly retain: (node: string) => void;
+  readonly release: () => Promise<void>;
+};
 /** Serialization format for shared-memory messages — determines encode/decode path */
 export type FmtType = "json" | "string" | "binary" | "cbor";
 /** Lock on a shared-memory box. Epoch prevents use-after-free on recycled boxes. */
@@ -111,7 +198,7 @@ export type ActorContext = {
    * a live actor's delivery queue (not proof of handling). `Err` carries a
    * typed code: unknown address, terminated target, timeout, or foreign node.
    */
-  readonly send: (to: ActorAddress, msg: string, data?: unknown) => Promise<ActorSendResult>;
+  readonly send: (to: ActorRef | ActorAddress, msg: string, data?: unknown) => Promise<ActorSendResult>;
   readonly spawn: (callback: ActorCallback) => Promise<ActorRef>;
   readonly terminate: () => void;
   readonly isCancelled: boolean;
@@ -176,6 +263,8 @@ export type ActorRef = {
  */
 export type ActorConfig = {
   readonly name?: string; readonly timeoutMs?: number;
+  /** Cluster override for this actor (falls back to group/supervisor binding). */
+  readonly cluster?: ClusterGroup;
   /**
    * Execution mode — where the actor runs. `local` (default) runs the callback
    * in-process with full lexical scope; `worker` serializes it into an isolated
@@ -192,7 +281,11 @@ export type SupervisionStrategy = "one-for-one" | "one-for-all" | "rest-for-one"
 /** Retry backoff — prevents thundering herd on rapid failures. */
 export type RetryConfig = { readonly max: number; readonly backoff: "exponential" | "linear" | "fixed"; readonly delayMs?: number };
 /** Actor group config — isolates supervision policies per group. */
-export type ActorGroupConfig = { readonly strategy: SupervisionStrategy; readonly retry?: RetryConfig };
+export type ActorGroupConfig = {
+  readonly strategy: SupervisionStrategy; readonly retry?: RetryConfig;
+  /** Cluster inherited by every actor in this supervision group. */
+  readonly cluster?: ClusterGroup;
+};
 /** Actor group — scoped spawn/terminate with shared supervision policy. */
 export type ActorGroup = {
   readonly id: string;
@@ -226,7 +319,7 @@ export type TimeoutConfig = { readonly defaultLeaseMs: number; readonly actorTim
 /**
  * Per-worker heap caps (Node-compatible surface).
  *
- * ⚠️ NOT ENFORCED on Bun 1.3.9: JSC has no per-VM heap ceiling, so Bun accepts
+ * ⚠️ NOT ENFORCED on Bun 1.4.4: JSC has no per-VM heap ceiling, so Bun accepts
  * these values but does not limit allocation. Kept for API parity with Node's
  * worker_threads and for forward-compatibility if Bun gains enforcement
  * (upstream PR #32896). Do not rely on this for isolation today.
@@ -256,10 +349,12 @@ export type SupervisorConfig = {
   readonly memory?: MemoryConfig;
   /** Node identity used in `ActorAddress.node`. Defaults to a generated id. */
   readonly node?: string;
+  /** Default cluster for every actor spawned by this supervisor. */
+  readonly cluster?: ClusterGroup;
   readonly resources?: ResourcesConfig; readonly timeouts?: TimeoutConfig;
   readonly strategy?: SupervisionStrategy; readonly retry?: RetryConfig;
   readonly diagnostics?: DiagnosticsConfig;
-  /** Per-worker resourceLimits (Node parity). NOT enforced on Bun 1.3.9 — see ResourceLimitsConfig. */
+  /** Per-worker resourceLimits (Node parity). NOT enforced on Bun 1.4.4 — see ResourceLimitsConfig. */
   readonly resourceLimits?: ResourceLimitsConfig;
 };
 
@@ -270,7 +365,7 @@ export type Supervisor = {
   readonly node: string;
   readonly spawn: (callback: ActorCallback, options?: ActorConfig) => ActorRef;
   /** Directed message by address — same `Result` semantics as `ctx.send`. */
-  readonly send: (to: ActorAddress, msg: string, data?: unknown) => Promise<ActorSendResult>;
+  readonly send: (to: ActorRef | ActorAddress, msg: string, data?: unknown) => Promise<ActorSendResult>;
   readonly createGroup: (config: ActorGroupConfig) => ActorGroup;
   /** Accepts either the instance id or the routable address. */
   readonly terminateActor: (target: ActorId | ActorAddress) => void;
@@ -305,6 +400,8 @@ export type WorkerInitPayload = {
   readonly config: { readonly memory: MemoryConfig; readonly timeouts?: TimeoutConfig };
   readonly actorId: ActorId;
   readonly address: ActorAddress;
+  /** Cluster name inherited by children spawned from this worker. */
+  readonly cluster?: string;
 };
 /** Worker spawn payload — delivers initial message to actor callback. */
 export type WorkerSpawnPayload = { readonly type: "SPAWN"; readonly data: unknown };
@@ -334,7 +431,12 @@ export type MonitorMessage = {
   readonly fromId?: ActorId;
 };
 /** Worker requests spawning a child actor. */
-export type SpawnChildMessage = { readonly type: "SPAWN_CHILD"; readonly requestId: string; readonly callback: string; readonly config?: ActorConfig };
+export type SpawnChildMessage = {
+  readonly type: "SPAWN_CHILD"; readonly requestId: string;
+  readonly callback: string; readonly config?: ActorConfig;
+  /** Cluster name inherited from the spawning worker. */
+  readonly cluster?: string;
+};
 /** Worker requests directed delivery to an address (Phase 3). */
 export type SendToMessage = {
   readonly type: "SEND_TO"; readonly requestId: string;

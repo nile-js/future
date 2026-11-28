@@ -170,7 +170,9 @@ When an actor completes its current message handler, the supervisor delivers the
 ## 4. Supervisor Configuration
 
 Every field is optional: `createSupervisor()` is valid. Defaults are
-`maxActors: 100` and `memory: { poolSize: 8, boxSize: "1mb" }`.
+`maxActors: 100` and `memory: { poolSize: 8, boxSize: "1mb" }`. Set an explicit
+`node` when enabling a cluster; `cluster` is the default binding for all actors
+(see Clusters & Remote Transport below).
 
 ```typescript
 const supervisor = createSupervisor({
@@ -262,16 +264,54 @@ resolved only by the supervisor that owns it; other `node` values return
   supervisor and stay stable across supervised restarts; unnamed actors use the
   generated instance id and are not stable across restart.
 * `supervisor.node` is the node component (config `node`, else generated).
-* `ctx.send(to, msg, data?)` and `supervisor.send(to, msg, data?)` return
-  `Promise<ActorSendResult>` — `Result<void, ActorErrorCode>`, where the code is
-  `"unknown_address" | "actor_terminated" | "foreign_node" | "send_timeout" |
-  "delivery_failed"`. `Ok` means the message was routed into a live actor's
-  delivery queue — not that it was handled. The readable detail rides slang's
-  `raw`: `if (r.isErr) println(r.error, r.raw?.message)`.
+* `ctx.send(to, msg, data?)` and `supervisor.send(to, msg, data?)` take an
+  `ActorRef` or `ActorAddress` and return `Promise<ActorSendResult>` —
+  `Result<void, ActorErrorCode>`. Codes: `unknown_address`, `actor_terminated`,
+  `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`,
+  `rate_limited`, `send_timeout`, `delivery_failed`. `Ok` means the message was
+  routed into a live actor's delivery queue — not that it was handled. The
+  readable detail rides slang's `raw`:
+  `if (r.isErr) println(r.error, r.raw?.message)`.
 * `link`, `monitor`, and `terminateActor` accept an `ActorRef`/`ActorId` **or** an
   `ActorAddress`.
 * `ActorRef.address` and `self.address` expose the actor's own address.
 * `self.emit` broadcasts to subscribers; `ctx.send` is the directed path.
+
+### Clusters & Remote Transport (Phase 4)
+
+A cluster group binds transport, auth, and policies. It is declared on a
+supervisor, a supervision group, or an actor (`actor → group → supervisor`
+resolution). Actors without a cluster are local-only.
+
+```typescript
+const compute = createClusterGroup({
+  name: "compute",
+  transport:
+    | { type: "socket.io"; listen?: { port: number; host?: string }; peers?: Record<string, string> }
+    | { type: "http"; listen?: { port: number; host?: string }; peers?: Record<string, string> },
+  auth: { secret: string },              // HMAC key (handshake + envelopes)
+  policies: {
+    maxMessageBytes?: number,            // default 1 MiB
+    rateLimit?: { perSecond: number; burst: number },
+    allowActors?: readonly string[],
+  },
+});
+
+const supervisor = createSupervisor({ node: "node-a", cluster: compute });
+```
+
+- **One envelope, both transports.** `RemoteEnvelope = { v: 1, kind: "send", id,
+  ts, from, to, msg, data?, sig }`, strict zod schema, HMAC-SHA256 signature,
+  ±30 s timestamp window, bounded replay cache, optional actor allowlist.
+- **Auth is node-level.** A cluster member can claim any actor within its
+  cluster; per-actor capabilities are a later phase.
+- **Same semantics.** `send` accepts a ref or address everywhere; `Ok` means
+  handed to the transport, not handled. Transport failures never kill actors.
+- **Tier 2 stays local.** No SAB/handles cross a transport; wire `data` is JSON.
+- **Socket.IO** keeps one connection per peer; inbound connections double as
+  reply routes. **HTTP** is a stateless POST to `/future/send`.
+- Cross-node `link`/`monitor`/`DOWN`, request/response, retries, offline queues,
+  node discovery, and remote spawn are out of scope for this phase.
 
 ### Actor Callback Interface
 

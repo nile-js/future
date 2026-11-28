@@ -1,117 +1,171 @@
-# Intent: Phase 3 — actor addressing
+# Intent: Phase 4 — remote transport via cluster groups
 
-## Approved shape (user-approved)
-- `ActorAddress = { node: string; actor: string }` — serializable data, transport-agnostic.
-- `node` = runtime identity (opaque; transport resolved separately in Phase 4).
-- `actor` = stable routable name (`ActorConfig.name`), unique per supervisor.
-- `ActorId` stays the internal instance identity (diagnostics, maps, sets).
-- `Message.from` becomes an `ActorAddress`; directed actor→actor Tier 1 send.
-- Local routing only in this phase. Foreign `node` throws "remote transport not implemented (Phase 4)".
+Status: **implemented** (Socket.IO + HTTP, cluster groups, envelope auth). See task.md.
 
-## Types (`src/future/types.ts`)
-```ts
-export type ActorAddress = { readonly node: string; readonly actor: string };
+## Direction (user-directed)
+- **Socket.IO** is the WebSocket transport; **HTTP POST** is the HTTP transport.
+  Each cluster picks one transport type when declared.
+- **One zod-validated envelope** for both transports — the same JSON crosses
+  either layer.
+- **Cluster group** declares transport, auth, and shared policies. Binding it to
+  a supervision tree or a single actor determines that actor's communication.
+- **Remote actor auth** is required.
+- **DX invariant:** apart from declaration, working with remote actors looks and
+  behaves exactly like local actors. The only capability remote actors lack is
+  Tier 2 (SAB) messaging.
 
-// ActorConfig: name is now the routable identity (required-unique when set).
-// SupervisorConfig: node?: string (default generateId("node")); Supervisor.node: string.
-// ActorSelf: + address: ActorAddress (id remains the instance id).
-// ActorContext: + send(to: ActorAddress, msg: string, data?: unknown): Promise<Result<void, string>>.
-// Supervisor: + node: string; + send(...): Promise<Result<void, string>>.
-// ActorRef: + address: ActorAddress.
-// Message: from: ActorAddress.
-// InboxEntry.from / WorkerInboxMessage.from: ActorAddress.
-// WorkerInitPayload: + address: ActorAddress.
-// WorkerToMainMessage: + SendToMessage { type: "SEND_TO"; requestId; to; msg; data? }.
-// MainToWorkerMessage: + SendResultMessage { type: "SEND_RESULT"; requestId; error? }.
+## Cluster model
+```typescript
+const cluster = createClusterGroup({
+  name: "compute",                          // identity; scopes addresses inside the cluster
+  transport:
+    | {
+        type: "socket.io";
+        listen?: { port: number; host?: string };       // host default 127.0.0.1
+        peers?: Record<string, string>;                 // node id -> ws://host:port
+      }
+    | {
+        type: "http";
+        listen?: { port: number; host?: string };
+        peers?: Record<string, string>;                 // node id -> http://host:port
+      },
+  auth: { secret: string },                 // cluster secret (HMAC key)
+  policies: {
+    maxMessageBytes?: number;               // default 1 MiB
+    rateLimit?: { perSecond: number; burst: number };
+    allowActors?: readonly string[];         // addressable actor names; omit = all
+  },
+});
 ```
-`BoxEntry.from`, `linkedActors`, `monitoredActors`, `ShareConfig` arrays and diagnostics keep
-`ActorId` — they are process-local bookkeeping, not addresses.
+Binding resolution: `ActorConfig.cluster` → `ActorGroupConfig.cluster` →
+`SupervisorConfig.cluster` → none.
+- Actor with **no** cluster = local-only; cannot cross a node boundary.
+- Send allowed only when both endpoints share the same cluster `name`; anything
+  else returns `Err("cluster_mismatch")`.
+- `ActorAddress` gains an internal optional `cluster` field; user code never
+  builds addresses (see DX below). Same-cluster, same-node sends stay on the
+  existing local path — no socket hop.
 
-## Semantics
-- **Identity**: on spawn, `address = { node: supervisor.node, actor: options.name ?? actorId }`.
-  Duplicate live name in the same supervisor throws (name doubles as the existing
-  timeout-override key, so uniqueness is now enforced).
-- **Stability**: group restart re-spawns with the stored config; a named actor keeps its
-  address and the address→state route follows the new instance. Unnamed actors get the
-  generated instance id as `actor` and are not stable across restart.
-- **`send` returns `Promise<Result<void, string>>`** everywhere (`supervisor.send`,
-  `ctx.send`), the same awaitable shape as `ctx.write` — so local, worker and Phase 4
-  remote callers share one API and the transport can slot in unchanged. Never throws.
-  - `Ok(undefined)` = message was routed into a live actor's delivery queue (not proof of
-    handling; processing failures still surface via the actor's error path).
-  - `Err` = unknown address, terminated target, foreign `node` ("remote transport not
-    implemented (Phase 4)"), or worker request timeout.
-- **Delivery**: local target → one Tier 1 `Message { msg, data, from }` through the existing
-  path (local pump queue / worker `MSG`). Worker sender → `SEND_TO { requestId, to, msg,
-  data }`; supervisor routes and replies `SEND_RESULT { requestId, error? }` (Result is not
-  auto-cloneable across the worker boundary). Supervisor injects `from` from sender state.
-  No new queue semantics.
-- **Sender identity**: main-thread `supervisor.send` uses
-  `{ node, actor: "__main_thread__" }` (the existing authorization sentinel).
-- **`self.send` is unchanged**: it publishes to subscribers/pubSub. `ctx.send` is the
-  directed path to another actor's callback. Different intents, both retained.
-- **DOWN** payload becomes `{ address, reason }` (was `{ id, reason }`).
+## Envelope (single schema, both transports)
+`src/future/envelope.ts` — zod strict schema, size-checked before parse:
+```typescript
+type RemoteEnvelope = {
+  v: 1;
+  kind: "send";
+  id: string;                     // correlation id; replay cache key
+  ts: number;                     // epoch ms; freshness window
+  from: { cluster: string; node: string; actor: string };
+  to:   { cluster: string; node: string; actor: string };
+  msg: string;
+  data?: unknown;                 // JSON only — no SAB/handles across the wire
+  sig: string;                    // HMAC-SHA256 over canonical fields
+};
+```
+- Socket.IO sends it as a `send` event payload.
+- HTTP sends it as the POST body to `/future/send`.
+- Oversize, malformed, unknown `kind`, or wrong `v` is rejected (HTTP 400 /
+  socket close); nothing reaches an actor callback.
+
+## Auth
+- **Membership:** socket.io handshake auth / HTTP `Authorization` header proves
+  the peer node holds the cluster secret.
+- **Per-envelope:** HMAC over `v, kind, id, ts, from, to, msg, data` binds the
+  sender address and prevents tampering. Receiver checks:
+  signature → cluster name → timestamp window (default ±30 s) → replay cache
+  (bounded LRU by `id`) → target resolution.
+- **Trust level:** node-level trust. A compromised node holding the secret can
+  claim any actor in its cluster. True per-actor authority (keys/capability
+  tokens) is Phase 7; noted, not built.
+- Failures map to `Err("auth_failed")` on send; inbound auth failures are
+  dropped and counted, never delivered.
+
+## Semantics (unchanged local surface)
+- `ctx.send` / `supervisor.send` accept the actor handle you already have:
+  `send(to: ActorRef | ActorAddress, msg, data?)` extracts `.address` internally.
+  Docs/snippets pass `greeter`, never `{ cluster, node, actor }`.
+- A remote handle is just the address another actor sent you; passing it is the
+  only remote concept. No remote-object proxying.
+- `Ok` = handed to the transport (queued/socket-written/HTTP 2xx accepted), not
+  proof of handling. Phase 5 `request()` provides that.
+- Local sends keep today's behavior exactly; callbacks, match, emit, tasks,
+  supervision, and resource calls are unchanged.
+- **Tier 2 stays local.** `ctx.write`/SAB handles never cross the wire; remote
+  `data` must be JSON-serializable. This is the one documented capability gap.
+- No ordering guarantee across nodes/connections; per-connection order is the
+  transport's.
+- Transport failure is a delivery failure, **not** an actor death — no local
+  supervision/link cascade. Cross-node DOWN is out of scope.
+- Socket.IO reconnection is allowed to reconnect the socket, but sends while
+  disconnected fail rather than queue (`transport_failed`). No app-level retry
+  or fan-out queue until Phase 5.
+- Cluster transport lifecycle: refcounted — each supervisor retains a cluster on
+  first use and releases on `shutdown()`; the listener/sockets close at zero.
+  `cluster.close()` also forces it.
+
+## Error codes
+`ActorErrorCode` becomes: `unknown_address`, `actor_terminated`, `unknown_node`,
+`transport_failed`, `auth_failed`, `cluster_mismatch`, `send_timeout`,
+`delivery_failed`. `foreign_node` is removed (it was the "not implemented" code).
+
+## slang-ts
+Existing `Result`/`safeTry`/`match` stay the backbone. `createSignal` is used for
+transport shutdown, and `createChannel` backs the inbound envelope queue only if
+it removes code — no new task abstraction (`createStepper`/`taskGroup` unused).
 
 ## Implementation
-1. `types.ts` — add types above; update `Message`/`InboxEntry`/worker protocol unions/JSDoc.
-2. `supervisor.ts`:
-   - `SupervisorConfig.node` resolution; expose `supervisor.node`.
-   - Address creation in `spawnLocalActor` and `spawnActor` (worker); store on
-     `InternalActorState.address`; `addressToId` index keyed `${node}\u0000${actor}`.
-   - Duplicate-name guard; clean the index in `terminateActor`.
-   - `deliverToActor(targetId, message)` helper: local → `state.local.enqueue`, worker →
-     `channel.send({ type: "MSG", data: message })`.
-   - `supervisor.send`, local `ctx.send`; `SEND_TO` handler for workers (resolve the
-     request with `SEND_RESULT`).
-   - `handleSend`/`handleCommit`/DOWN construct `from` from `state.address`.
-   - `createActorRef` receives `address`.
-3. `worker-bootstrap.ts` — `self.address` from INIT; `ctx.send` posts `SEND_TO` with a
-   `pendingSends` correlation map (same timeout pattern as resource calls) and resolves
-   `Result` from `SEND_RESULT`.
-4. `actor.ts` — `ActorRef.address`.
-5. Tests — new `tests/future/addressing.spec.ts`; update `from` assertions in
-   `supervisor.spec.ts`; docs-verify coverage for the README snippet.
-6. Docs — README "Addressing" section, `spec.md` identity/address section, `context.md`.
+1. `types.ts` — `ClusterConfig`, `ClusterGroup`, `RemoteEnvelope`,
+   `SupervisorConfig.cluster?`, `ActorGroupConfig.cluster?`,
+   `ActorConfig.cluster?`, `ActorAddress.cluster?`, error-code union, `send`
+   target union.
+2. `envelope.ts` — zod schemas + canonicalization + HMAC sign/verify + replay
+   cache + size check.
+3. `cluster.ts` — `createClusterGroup` (validates config, owns transport,
+   node registry, per-peer connection state) + `createSocketIOTransport` and
+   `createHttpTransport` behind one internal adapter:
+   `{ send(envelope), onEnvelope(fn), close() }`.
+4. `supervisor.ts` — resolve the actor's cluster at spawn (actor → group →
+   supervisor); `routeSend` checks `cluster_mismatch`, then same-node vs
+   transport; inbound envelope → local `deliverToActor`; `send` accepts refs;
+   shutdown releases clusters.
+5. `errors.ts` — only new codes.
+6. Tests `tests/future/transport.spec.ts` + `cluster.spec.ts`.
+7. Docs — README "Clusters & Remote", `docs/transport.md`, spec section,
+   supervision note, context.md.
 
-## Test plan (`tests/future/addressing.spec.ts`, ~11)
-1. `ref.address` = `{ node: sup.node, actor: "name" }`; default node differs per supervisor.
-2. Unnamed actor address uses the instance id.
-3. Duplicate name throws.
-4. local→local `ctx.send` delivers with `from` = sender address.
-5. `supervisor.send` delivers with `from` = main-thread address.
-6. worker→local and local→worker `ctx.send`.
-7. Unknown / terminated address → `Err`; `send` never throws.
-8. Foreign node → `Err("remote transport not implemented (Phase 4)")`.
-9. Named actor keeps its address across group restart; address reaches the new instance.
-10. `self.send` and Tier 2 `INBOX` carry address `from`.
-11. DOWN payload carries address.
+## Test plan
+1. Same callback body runs unchanged on a local actor and a remote cluster actor.
+2. Socket.IO: named actor on B receives A's `send`; `from` is A's address.
+3. Socket.IO reply over the inbound connection without configuring B's peers.
+4. HTTP: same envelope delivered via POST; `Ok` on 2xx.
+5. Worker actor → remote node and remote node → worker actor (SEND_TO path).
+6. Local-only actors unchanged (no cluster, no transport).
+7. Errors: `unknown_node`, `transport_failed`, `auth_failed`,
+   `cluster_mismatch`, unknown remote actor dropped.
+8. Auth: bad signature, replay `id`, stale `ts`, wrong secret rejected.
+9. Limits: oversize frame and rate-limit breach rejected.
+10. Address with cluster survives supervised restart; remote send reaches the
+    restarted instance.
+11. Tier 2 remote gap documented (JSON data only; no handle crosses).
 
 ## Non-goals
-- `link`/`monitor` by address (Phase 4, with cross-node failure semantics).
-- Directed Tier 2 (sending a box handle to one actor) — Phase 8 distributed data.
-- Transport, node discovery, remote routing, request/response (Phases 4–5).
-- Capabilities/authority (Phase 7); knowing an address grants local routing only.
-- Cross-supervisor registry — an address is resolvable by the supervisor that owns it.
+- `request()`/response, acks, retries, offline queues (Phase 5).
+- Cross-node link/monitor/DOWN.
+- Remote spawn/code mobility; `mode: "remote"` stays unsupported.
+- Tier 2/SAB over the network or large-data transfer (Phase 8).
+- Per-actor capability tokens/keys; resource authorization policies (Phase 7).
+- Node discovery/registry; cluster config is explicit per node.
 
-## Blast radius
-- `Message.from` type change touches `handleSend`, `handleCommit`, DOWN, both ctx builders;
-  3 existing test assertions assume a string `from` and must change; docs mention it.
-- `ActorConfig.name` becomes unique — no current suite spawns duplicate names (checked).
-- All other changes are additive to public types (`node`, `address`, `send`).
-- No worker protocol removals; two union variants added (`SEND_TO`, `SEND_RESULT`).
+## Dependencies (needs install approval)
+- `socket.io` + `socket.io-client` (runtime). `zod` already present.
+- HTTP transport uses `Bun.serve`; verify socket.io works on Bun 1.4.4 before
+  committing to it (fallback: engine-level WS via Bun, same envelope).
 
-## DX follow-ups (approved after review)
-- `self.send` → `self.emit` (broadcast); `ctx.send`/`supervisor.send` stay directed.
-  `VmSelf` renamed too for consistency.
-- `ActorSendResult = Result<void, ActorErrorCode> & { raw?: ActorError }` — slang
-  `Err` carries a string, so the code is `error` and the message rides `raw`.
-- `link`, `monitor`, `terminateActor` accept an `ActorRef`/`ActorId` or an
-  `ActorAddress`; worker LINK/MONITOR protocol carries `{ address, fromId? }`.
-- `createSupervisor()` works with no config (defaults `maxActors: 100`,
-  `memory: { poolSize: 8, boxSize: "1mb" }`).
-- Test runner unified on `bun:test` (diagnostics spec no longer imports vitest).
-
-## Known limitation to document
-- `Ok` means "routed to a live actor's queue", not "handled". Any stronger delivery
-  reporting belongs to a future `request()`/capability layer, not `send`.
-- `self.emit` stays `void` (broadcast to subscribers) — it is not directed delivery.
+## Decisions to confirm
+1. Binding resolution actor → group → supervisor, with cluster-scoped sends and
+   `cluster_mismatch` for cross-cluster attempts.
+2. Internal `ActorAddress.cluster` (addresses stay opaque to users).
+3. Auth: cluster-secret HMAC at node level now; per-actor capabilities Phase 7.
+4. Phase 4 cluster policies limited to size/rate/actor allowlist; resource
+   policies deferred to capabilities.
+5. Refcounted cluster lifetime (close on last supervisor shutdown) vs explicit
+   `cluster.close()` only.
