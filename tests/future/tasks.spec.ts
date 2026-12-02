@@ -1,13 +1,13 @@
 /**
- * Actor-owned SuperPromises: ctx.task / ctx.abortTask.
+ * Actor-owned SuperPromises: ctx.task / ctx.stopTask.
  * Settle auto-sends a plain "task-settled" envelope to self; failure arrives
- * as a message and never kills the actor (Phase 3); terminate aborts owned
+ * as a message and never kills the actor (Phase 3); stop aborts owned
  * tasks (worker tasks die with the worker).
  */
 
 import { describe, expect, it } from "bun:test";
 import { createSupervisor, match } from "../../index";
-import type { Message, TaskSettled } from "../../index";
+import type { Message } from "../../index";
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -38,12 +38,12 @@ describe("actor tasks", () => {
   it("task runs, settles with envelope, and is directly awaitable", async () => {
     const sup = createSup();
     const a = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         start: async () => {
           const r = await ctx.task("quick", async () => 41);
-          self.emit("awaited", { value: r.isOk ? r.value : -1 });
+          self.send("awaited", { value: r.isOk ? r.value : -1 });
         },
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -61,7 +61,7 @@ describe("actor tasks", () => {
           _: (u) => skipped.push(u.msg),
         });
       });
-      a.receive({ msg: "start" });
+      a.receive("start");
     });
     expect(seen.awaited).toBe(41);
     expect(seen.settled).toMatchObject({ name: "quick", ok: true, value: 41 });
@@ -71,18 +71,18 @@ describe("actor tasks", () => {
   it("task failure arrives as a message; the actor lives (Phase 3)", async () => {
     const sup = createSup();
     const a = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         start: () => {
           ctx.task("failer", async () => { throw new Error("task-fail"); });
         },
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
       watchSettled(a.subscribe.bind(a), resolve, skipped);
-      a.receive({ msg: "start" });
+      a.receive("start");
     });
     expect(settled.name).toBe("failer");
     expect(settled.ok).toBe(false);
@@ -90,19 +90,19 @@ describe("actor tasks", () => {
     await sup.shutdown();
   });
 
-  it("abortTask cancels a pending task; unknown names return false", async () => {
+  it("stopTask cancels a pending task; unknown names return false", async () => {
     const sup = createSup();
     const a = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         start: () => {
           ctx.task("waiter", (signal) => new Promise<string>((resolve) => {
             if (signal.aborted) { resolve("already-aborted"); return; }
             signal.addEventListener("abort", () => resolve("aborted!"));
           }));
-          self.emit("started", {});
+          self.send("started", {});
         },
-        abort: () => self.emit("abort-result", { value: ctx.abortTask("waiter") }),
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        abort: () => self.send("abort-result", { value: ctx.stopTask("waiter") }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -115,19 +115,18 @@ describe("actor tasks", () => {
       };
       a.subscribe((msg) => {
         match(msg, {
-          started: () => a.receive({ msg: "abort" }),
+          started: () => a.receive("abort"),
           "abort-result": (m) => { aborted = (m.data as { value: boolean }).value; done(); },
           "task-settled": (m) => { settled = m.data as SettleData; done(); },
           _: (u) => skipped.push(u.msg),
         });
       });
-      a.receive({ msg: "start" });
+      a.receive("start");
     });
     expect(out.aborted).toBe(true);
     expect(out.settled).toMatchObject({ name: "waiter", ok: false });
     expect(a.getDiagnostics().isOk).toBe(true);
 
-    // Unknown name → false (checked inline above via error-free flow)
     await sup.shutdown();
   });
 
@@ -137,15 +136,15 @@ describe("actor tasks", () => {
       const waiter = (tag: string) => (signal: AbortSignal) => new Promise<string>((resolve) => {
         signal.addEventListener("abort", () => resolve(`${tag}-aborted`));
       });
-      match(msg as { msg: string }, {
+      match(msg, {
         start: () => {
           ctx.task("job", waiter("first"));
-          self.emit("started", {});
+          self.send("started", {});
         },
         again: () => {
           ctx.task("job", async () => "second-done");
         },
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -154,7 +153,7 @@ describe("actor tasks", () => {
       const got: SettleData[] = [];
       a.subscribe((msg) => {
         match(msg, {
-          started: () => a.receive({ msg: "again" }),
+          started: () => a.receive("again"),
           "task-settled": (m) => {
             got.push(m.data as SettleData);
             if (got.length === 2) resolve(got);
@@ -162,36 +161,36 @@ describe("actor tasks", () => {
           _: (u) => skipped.push(u.msg),
         });
       });
-      a.receive({ msg: "start" });
+      a.receive("start");
     });
     expect(settled[0]).toMatchObject({ name: "job", ok: false, error: "Aborted" });
     expect(settled[1]).toMatchObject({ name: "job", ok: true, value: "second-done" });
     await sup.shutdown();
   });
 
-  it("terminate aborts owned tasks; no settle message reaches a dead actor", async () => {
+  it("stop aborts owned tasks; no settle message reaches a dead actor", async () => {
     const sup = createSup();
     const delivered: string[] = [];
     const a = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         start: () => {
           ctx.task("waiter", (signal) => new Promise<string>((resolve) => {
             signal.addEventListener("abort", () => resolve("done"));
           }));
-          self.emit("started", {});
+          self.send("started", {});
         },
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
     const skipped: string[] = [];
     a.subscribe((msg) => {
       match(msg, {
-        started: () => { delivered.push("started"); a.terminate(); },
+        started: () => { delivered.push("started"); a.stop(); },
         "task-settled": (m) => delivered.push(`settled:${(m.data as SettleData).name}`),
         _: (u) => skipped.push(u.msg),
       });
     });
-    a.receive({ msg: "start" });
+    a.receive("start");
     await wait(400);
     expect(delivered).toEqual(["started"]);
     expect(a.getDiagnostics().isErr).toBe(true);
@@ -201,7 +200,7 @@ describe("actor tasks", () => {
   it("task options flow through (timeout aborts a cooperative executor)", async () => {
     const sup = createSup();
     const a = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         start: () => {
           // slang timeout is cooperative: it aborts the signal, the executor
           // must settle (here via the abort listener) for timeout to take effect
@@ -213,14 +212,14 @@ describe("actor tasks", () => {
             });
           }), { timeout: 200 });
         },
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
       watchSettled(a.subscribe.bind(a), resolve, skipped);
-      a.receive({ msg: "start" });
+      a.receive("start");
     });
     expect(settled.name).toBe("slow");
     expect(settled.ok).toBe(false);
@@ -228,22 +227,22 @@ describe("actor tasks", () => {
   });
 });
 
-describe("actor tasks", () => {
+describe("worker actor tasks", () => {
   it("settle envelope arrives from worker tasks", async () => {
     const sup = createSup();
     const a = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         start: () => {
           ctx.task("wjob", async () => 7 * 6);
         },
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
       watchSettled(a.subscribe.bind(a), resolve, skipped);
-      a.receive({ msg: "start" });
+      a.receive("start");
     });
     expect(settled).toMatchObject({ name: "wjob", ok: true, value: 42 });
     await sup.shutdown();
@@ -252,18 +251,18 @@ describe("actor tasks", () => {
   it("worker task failure arrives as a message; worker lives", async () => {
     const sup = createSup();
     const a = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         start: () => {
           ctx.task("wfail", async () => { throw new Error("worker-task-fail"); });
         },
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
       watchSettled(a.subscribe.bind(a), resolve, skipped);
-      a.receive({ msg: "start" });
+      a.receive("start");
     });
     expect(settled.name).toBe("wfail");
     expect(settled.ok).toBe(false);
@@ -271,18 +270,18 @@ describe("actor tasks", () => {
     await sup.shutdown();
   });
 
-  it("worker abortTask via message cancels the task", async () => {
+  it("worker stopTask via message cancels the task", async () => {
     const sup = createSup();
     const a = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         start: () => {
           ctx.task("wwait", (signal) => new Promise<string>((resolve) => {
             signal.addEventListener("abort", () => resolve("aborted!"));
           }));
-          self.emit("started", {});
+          self.send("started", {});
         },
-        abort: () => self.emit("abort-result", { value: ctx.abortTask("wwait") }),
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        abort: () => self.send("abort-result", { value: ctx.stopTask("wwait") }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -295,13 +294,13 @@ describe("actor tasks", () => {
       };
       a.subscribe((msg) => {
         match(msg, {
-          started: () => a.receive({ msg: "abort" }),
+          started: () => a.receive("abort"),
           "abort-result": (m) => { aborted = (m.data as { value: boolean }).value; done(); },
           "task-settled": (m) => { settled = m.data as SettleData; done(); },
           _: (u) => skipped.push(u.msg),
         });
       });
-      a.receive({ msg: "start" });
+      a.receive("start");
     });
     expect(out.aborted).toBe(true);
     expect(out.settled).toMatchObject({ name: "wwait", ok: false });

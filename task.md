@@ -64,8 +64,19 @@
 - [x] Tests (`wasm-protocol.spec.ts`, `wasm.spec.ts`, `file-source.spec.ts`, `docs-verify.spec.ts`)
 - [x] Docs (`docs/wasm.md`, `docs/architecture.md`, `README.md`, `spec.md`, `context.md`, `intent.md`)
 
+## DX & Documentation Overhaul
+- [x] Universal `fn(msg, data?, options?)` across `receive`, `self.send`, `ctx.send`, `supervisor.send`, `fanOut`, `ctx.write`
+- [x] One-way reactive model: removed public `request` / `ctx.reply` / `RequestMessage` / `isRequestMessage` / `describeActorError` (internal data cache round-trip preserved privately)
+- [x] Symmetric handle verbs across `ActorRef`, `Vm`, and `Wasm`: `receive`, `subscribe`, `stop` (`supervisor.stop`, `group.stopAll`, `ctx.stop`, `ctx.stopTask`)
+- [x] Unified `match(value, handlers)` handling `Result`, `Option`, and `Message` without colliding with `slang-ts`
+- [x] Slang-aligned `FutureResult<T>` & `FutureErrorCategory` (human `.error`, UPPER_SNAKE `.category`, non-enumerable `.raw`)
+- [x] Ergonomics: typed `msg: Message` default in callbacks, `ctx.write` auto-encode/type-infer, `ctx.use` / `actor.use` / `group.use` auto-release, `createCluster` rename
+- [x] Full test suite + benchmarks migrated + new `dx-ergonomics.spec.ts`
+- [x] Docs overhaul (`README.md`, `docs/README.md`, `docs/messaging.md` replacing `request-response.md`, all `docs/*.md` updated to `writing-guide.md`)
+- [x] Bundled agent skill `skill/SKILL.md` shipped via `package.json` `files: ["dist", "skill"]`
+
 ## Verification
-- typecheck clean, **559/559 tests** across 33 files, build clean.
+- typecheck clean, **546/546 tests** across 33 files, build clean.
 - Docs: README sections and deep links, spec §5 additions, context.md, docs-verify phases 4–10, and new `docs/` pages for addressing, request/reply, fan-out, tasks, capabilities, data, scheduling, and persistence.
 - README rewritten for approachability: one actor, feature table, isolation levels, Tier 1/Tier 2, remote actors, supervision, resources/capabilities, API summary, constraints, deep links.
 

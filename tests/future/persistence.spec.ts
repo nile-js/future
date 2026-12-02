@@ -1,5 +1,5 @@
 /**
- * Phase 10 — SQLite-backed actor state (opt-in, JSON values, name-scoped).
+ * SQLite-backed actor state (opt-in, JSON values, name-scoped).
  */
 
 import { describe, expect, it } from "bun:test";
@@ -14,7 +14,7 @@ function createSup(store?: Store): Supervisor {
 }
 
 describe("actor state", () => {
-  it("sets, gets, lists, and deletes from a local actor", async () => {
+  it("sets, gets, lists, and deletes from an actor", async () => {
     const store = createStore({ path: ":memory:" });
     const sup = createSup(store);
     const actor = sup.spawn(async (self, _msg, ctx) => {
@@ -23,7 +23,7 @@ describe("actor state", () => {
       const keys = await ctx.state.keys();
       await ctx.state.delete("count");
       const after = await ctx.state.get("count");
-      self.emit("state", {
+      self.send("state", {
         set: set.isOk,
         got: got.isOk ? got.value : "error",
         keys: keys.isOk ? keys.value : [],
@@ -47,9 +47,9 @@ describe("actor state", () => {
     const sup = createSup(store);
 
     const make = (name: string) => sup.spawn(async (self, msg, ctx) => {
-      await ctx.state.set("shared", msg);
+      await ctx.state.set("shared", msg.data);
       const got = await ctx.state.get("shared");
-      self.emit("value", got.isOk ? got.value : "error");
+      self.send("value", got.isOk ? got.value : "error");
     }, { name });
 
     const first = make("one");
@@ -60,8 +60,8 @@ describe("actor state", () => {
     });
     const one = read(first);
     const two = read(second);
-    first.receive(1);
-    second.receive(2);
+    first.receive("set", 1);
+    second.receive("set", 2);
 
     expect(await one).toBe(1);
     expect(await two).toBe(2);
@@ -76,7 +76,7 @@ describe("actor state", () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
       const set = await ctx.state.set("worker", { n: 7 });
       const got = await ctx.state.get("worker");
-      self.emit("state", {
+      self.send("state", {
         ok: set.isOk && got.isOk,
         value: got.isOk ? got.value : undefined,
         keys: (await ctx.state.keys()).isOk ? "yes" : "no",
@@ -94,38 +94,38 @@ describe("actor state", () => {
     store.close();
   });
 
-  it("returns store_unavailable without a configured store", async () => {
+  it("returns STORE_UNAVAILABLE without a configured store", async () => {
     const sup = createSup();
     const actor = sup.spawn(async (self, _msg, ctx) => {
       const got = await ctx.state.get("x");
-      self.emit("state", { code: got.isErr ? got.error : "ok" });
+      self.send("state", { category: got.isErr ? got.category : "ok" });
     }, { name: "no-store" });
 
-    const result = new Promise<{ code: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "state") resolve(m.data as { code: string }); });
+    const result = new Promise<{ category: string }>((resolve) => {
+      actor.subscribe((m) => { if (m.msg === "state") resolve(m.data as { category: string }); });
     });
     actor.receive("go");
 
-    expect(await result).toEqual({ code: "store_unavailable" });
+    expect(await result).toEqual({ category: "STORE_UNAVAILABLE" });
     await sup.shutdown();
   });
 
-  it("rejects non-JSON values", async () => {
+  it("rejects non-JSON values with DELIVERY_FAILED", async () => {
     const store = createStore({ path: ":memory:" });
     const sup = createSup(store);
     const actor = sup.spawn(async (self, _msg, ctx) => {
       const cyclic: Record<string, unknown> = {};
       cyclic.self = cyclic;
       const result = await ctx.state.set("bad", cyclic);
-      self.emit("state", { code: result.isErr ? result.error : "ok" });
+      self.send("state", { category: result.isErr ? result.category : "ok" });
     }, { name: "bad-state" });
 
-    const result = new Promise<{ code: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "state") resolve(m.data as { code: string }); });
+    const result = new Promise<{ category: string }>((resolve) => {
+      actor.subscribe((m) => { if (m.msg === "state") resolve(m.data as { category: string }); });
     });
     actor.receive("go");
 
-    expect(await result).toEqual({ code: "delivery_failed" });
+    expect(await result).toEqual({ category: "DELIVERY_FAILED" });
 
     await sup.shutdown();
     store.close();
@@ -141,7 +141,7 @@ describe("recovery", () => {
     const sup1 = createSup(store1);
     const writer = sup1.spawn(async (self, _msg, ctx) => {
       const result = await ctx.state.set("counter", 5);
-      self.emit("saved", { ok: result.isOk });
+      self.send("saved", { ok: result.isOk });
     }, { name: "counter" });
 
     const saved = new Promise<boolean>((resolve) => {
@@ -157,7 +157,7 @@ describe("recovery", () => {
     const sup2 = createSup(store2);
     const reader = sup2.spawn(async (self, _msg, ctx) => {
       const got = await ctx.state.get("counter");
-      self.emit("restored", { value: got.isOk ? got.value : "error" });
+      self.send("restored", { value: got.isOk ? got.value : "error" });
     }, { name: "counter" });
 
     const restored = new Promise<unknown>((resolve) => {

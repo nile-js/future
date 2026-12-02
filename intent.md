@@ -1,37 +1,38 @@
-# Intent: WASM Isolate (`createWasm`) + File Source QoL (`{ file }`)
+# Intent: Library & Docs DX Overhaul (Slang-Aligned, One-Way Reactive Model)
 
-Status: **implemented** (559/559 tests pass across 33 files, typecheck clean, build clean).
+Status: **implemented**
 
 ## Goal
-Add a WebAssembly isolate primitive (`createWasm`) with `createVm`-aligned ergonomics for safe, polyglot execution (JS default, Python, raw WASI/WASIX `.wasm` binaries) relayed through Future's JSON message layer — without exposing Wasmer internals in the public API. Add coherent `{ file: string }` source input across `createWasm`, `createVm`, and `supervisor.spawn` / `group.spawn`.
+Simplify and unify `@nilejs/future`'s public DX and documentation around `slang-ts`'s ergonomics and a single reactive actor model: one universal `fn(msg, data?, options?)` signature, symmetric handles across `ActorRef`/`Vm`/`Wasm`, pure reactive messaging (no separate `request`/`ctx.reply` path), `slang-ts`-style humanized `Result` errors with string `.category`, unified `match`, ergonomic Tier 2 `ctx.write` + `ctx.use`, and complete docs + bundled `skill/SKILL.md`.
 
-## Phase 0 Verified Facts (Bun 1.4.5 + `@wasmer/sdk@0.19.1`)
-- `@wasmer/sdk/node` initializes cleanly in ~130–315ms and exits cleanly on `wasmer.close()` (no hanging handles or worker crashes).
-- `python/python@=3.13.20` (`python -u`) and `wasmer/edgejs@0.2.0` (`node`) both support interactive piped `stdin`/`stdout`/`stderr`, run offline once cached, and support forced `process.kill()` (~150ms on hung infinite loop).
-- EdgeJS `process.exit(0)` does not synchronously unwind the current callback turn — guest JS shim must set `isCancelled`, close readline, and `return` immediately.
-- `@wasmer/sdk@0.19.1` provides virtual in-memory `sandbox.fs` (`SandboxFileSystem`), `network: { mode: "disabled" | "host" }`, `env`, `files`, and `wasmer.packages.load(bytes)` for raw WASI/WASIX `.wasm`/`.webc`. Host directory mounts are implemented safely by seeding host files into `sandbox.fs` (copy-on-write by default; opt-in `syncOnClose`).
+## Core DX Decisions
+1. **Universal `fn(msg, data?, options?)` everywhere**:
+   - `actor.receive(msg, data?)` / `vm.receive(msg, data?)` / `wasm.receive(msg, data?)` → immediately returns `FutureResult<void>` acknowledging delivery/queuing.
+   - `self.send(msg, data?)` → broadcasts out to subscribers (`FutureResult<void>`).
+   - `ctx.send(msg, data?, { to })` / `supervisor.send(msg, data?, { to })` → directed delivery (`Promise<FutureResult<void>>`).
+   - `supervisor.fanOut(msg, data?, { to, dataFor?, concurrency? })` / `ctx.fanOut(...)` → bounded-concurrency reactive dispatch returning delivery `FanOutReport` (`results`, `fulfilled`, `failed`).
+   - `ctx.write(msg, data, options?)` → auto-infers `type` from `data` (`Uint8Array` → `"binary"`, `string` → `"string"`, object → `"json"`) and auto-encodes; `options?: { type?, share? }`.
+2. **One reactive messaging model (no public `request` / `ctx.reply`)**:
+   - Every operation returns an immediate `FutureResult` acknowledging whether the delivery succeeded or failed; actor responses travel back reactively through `ctx.send(..., { to: msg.from })` or `self.send(...)` + `subscribe(...)`.
+   - Internal `supervisor.data` / `ctx.data` keeps its private cache round-trip hidden inside the runtime so distributed data refs continue working seamlessly.
+3. **Symmetric handle verbs across `ActorRef`, `Vm`, `Wasm`**:
+   - `receive(msg, data?)` = IN to actor/isolate
+   - `subscribe(fn)` = listen to messages OUT
+   - `stop()` = stop & reclaim (`supervisor.stop(target)`, `actor.stop()`, `vm.stop()`, `wasm.stop()`, `ctx.stop()`, `ctx.stopTask(name)`)
+   - Inside guest/actor: `self.send(msg, data?)` = OUT
+4. **Ergonomics & type safety**:
+   - Unified `match(value, handlers)` works on `slang-ts` `Result`, `Option`, AND Future `Message` (no import collision).
+   - `ActorCallback` / `VmCallback` / `WasmCallback` default `msg` typed as `Message` (eliminates `as` casts).
+   - Scoped `ctx.use(msg, fn)` / `actor.use(msg, fn)` auto-releases Tier 2 handles in `finally`.
+   - `createCluster` replaces `createClusterGroup` (avoids clash with supervision groups).
+5. **Slang-aligned errors (`FutureResult<T>` & `FutureErrorCategory`)**:
+   - `result.error` carries a plain-English human message.
+   - `result.category` carries a stable UPPER_SNAKE_CASE string category (`UNKNOWN_ADDRESS`, `ACTOR_STOPPED`, `UNKNOWN_NODE`, `TRANSPORT_FAILED`, `AUTH_FAILED`, `CLUSTER_MISMATCH`, `RATE_LIMITED`, `SEND_TIMEOUT`, `DATA_NOT_FOUND`, `STORE_UNAVAILABLE`, `DELIVERY_FAILED`, `POOL_EXHAUSTED`, `INVALID_INPUT`, `ISOLATE_CLOSED`).
+   - `result.raw` keeps diagnostic `{ category, message }` non-enumerably for logs.
+6. **Docs & Agent Skill**:
+   - Refresh `README.md` with `slang-ts`-style *"Choose by what you want to solve"* table and clean examples.
+   - Add `docs/README.md` index; update all `docs/*.md` to `writing-guide.md` standards (replace `docs/request-response.md` with `docs/messaging.md`, fix `docs/persistence.md` `Result` bug, strip internal mechanics from `docs/shared-memory.md`).
+   - Ship `skill/SKILL.md` in `package.json` `files: ["dist", "skill"]`.
 
-## What Changes
-1. **New module `src/future/wasm/`** (factories only, no classes, ≤400 LOC/file, `safeTry`):
-   - `protocol.ts`: `\x1e`-prefixed NDJSON codec (`v: 1`), Zod validation, `maxFrameBytes` cap (default 1 MiB), stray stdout filtering. Mirrors `MainToVmMessage` / `VmToMainMessage` (`INIT`, `MSG`, `CLOSE` / `READY`, `SEND`, `ERROR`, `CLOSED`).
-   - `backend.ts`: Internal `WasmBackend` contract + lazy refcounted `@wasmer/sdk/node` implementation (auto-closes shared `Wasmer` client when last active isolate closes) + injectable backend seam for deterministic offline tests.
-   - `js-guest.ts`: Embedded `/workspace/_future_guest.js` reconstructing serialized callbacks or running inline/file JS with `self` (`id`, `emit`), `ctx` (`isCancelled`, `terminate`, `match`), and bare `match` global.
-   - `python-guest.ts`: Embedded `/workspace/_future_guest.py` loading inline/file Python code and invoking `on_message(self, msg, ctx)` (configurable via `entry`) with `self` (`id`, `emit`) and `ctx` (`is_cancelled`, `terminate`).
-   - `fs-sync.ts`: Safe host-to-sandbox directory/file seeding + optional `syncOnClose` write-back when `permissions.fs` configures host mounts.
-   - `index.ts`: `createWasm(source, options?)` factory returning `Wasm` (`id`, `runtime`, `send`, `receive`, `close`, `fs?`).
-2. **Types & Exports**:
-   - `src/future/types.ts`: `FileSource`, `ActorSource`, `VmSource`, `WasmId`, `WasmRuntime`, `WasmPermissions`, `WasmFsMount`, `WasmOptions`, `WasmSelf`, `WasmContext`, `WasmCallback`, `WasmSource`, `WasmMessage`, `WasmFileSystem`, `Wasm`, `MainToWasmMessage`, `WasmToMainMessage`.
-   - `src/future/index.ts`: Export `createWasm` and WASM/FileSource types.
-3. **Coherent `{ file }` Source QoL**:
-   - `src/future/vm.ts` + `src/future/vm-bootstrap.ts`: Accept `VmCallback | FileSource`; bootstrap dynamically imports default export from resolved file path and buffers pre-init messages.
-   - `src/future/supervisor.ts` + `src/future/worker-bootstrap.ts` + `src/future/group-manager.ts`: Accept `ActorCallback | FileSource` in `spawn` and group restarts; worker bootstrap imports default export cleanly.
-4. **Packaging & Build**:
-   - `package.json`: `@wasmer/sdk` as optional peer dependency (`peerDependencies` + `peerDependenciesMeta`) and devDependency.
-   - `tsdown.config.ts`: Mark `@wasmer/sdk` and `@wasmer/sdk/node` external (`neverBundle`) so users not using `createWasm` pay zero bundle cost.
-   - `.gitignore`: Ignore `.wasmer/`.
-
-## Expected Impact & Tradeoffs
-- Zero breaking changes to existing worker actors, `createVm`, or the 532 existing tests.
-- Deny-by-default sandbox: `network: false`, `fs: false`, `env: {}`. Every capability is explicit opt-in via `permissions`.
-- Wasmer is fully hidden behind `WasmBackend` — swapping WASM engines later breaks zero public callers.
-- Tier 2 `SharedArrayBuffer` does not cross the WASM linear memory boundary; communication uses Tier 1 JSON envelopes (same boundary as `createVm` and remote actors).
+## Backups
+Original `src/`, `docs/`, `benchmarks/`, `package.json`, `README.md`, `spec.md`, `context.md`, `task.md`, `intent.md` backed up in `.backup/dx-overhaul/`.

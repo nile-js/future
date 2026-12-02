@@ -1,21 +1,15 @@
 # Clusters and Transport
 
-**Category:** Guide
-
-Connect several Future runtimes so actors can message each other across nodes
-
-## Intent
-
-Actors should not change shape when they move across a network. A cluster group
-declares how nodes reach each other and who may join. Once bound, `send`,
-`request`, and data references work the same way locally and remotely.
+Connect multiple Future runtimes over Socket.IO or HTTP so actors message across nodes with the same API
 
 ## Declaring a cluster
 
-```typescript
-import { createClusterGroup, createSupervisor } from "@nilejs/future";
+Create a cluster handle with `createCluster` and bind it to your supervisor:
 
-const compute = createClusterGroup({
+```typescript
+import { createCluster, createSupervisor } from "@nilejs/future";
+
+const compute = createCluster({
   name: "compute",
   transport: {
     type: "socket.io",
@@ -33,115 +27,87 @@ const compute = createClusterGroup({
 const supervisor = createSupervisor({ node: "node-a", cluster: compute });
 ```
 
-For HTTP, use `type: "http"` and `http://` peer addresses.
+For HTTP transport, set `type: "http"` and use `http://` peer URLs.
 
-## Binding
+Call `await compute.ready()` when using `port: 0` or when you need to wait until the listener is bound before dialing peers.
 
-An actor joins a cluster through the nearest declaration:
+## Binding rules
+
+An actor joins the cluster declared closest to it:
 
 1. `ActorConfig.cluster`
 2. `ActorGroupConfig.cluster`
 3. `SupervisorConfig.cluster`
-4. none, so the actor stays local
+4. none (the actor stays local to its supervisor)
 
-Children inherit their parent's cluster. An actor with no cluster can message
-actors on the same supervisor only.
+Child actors inherit their parent's cluster. Actors in different clusters cannot message each other.
 
-Actors in different clusters cannot message each other.
+## Sending across nodes
 
-## Sending
+`send`, `fanOut`, and reactive replies work identically locally and across nodes:
 
 ```typescript
 const echo = supervisor.spawn(handler, { name: "echo" });
 
-const sent = await supervisor.send(echo, "ping", { n: 1 });
+const sent = await supervisor.send("ping", { n: 1 }, { to: echo });
+if (sent.isErr) {
+  println(sent.category, sent.error);
+}
 ```
 
-Inside an actor body, use `ctx.send(other, "ping", { n: 1 })`. The call accepts an
-actor handle or an address. A message includes `from`, the sender's address. See
-[Addressing](./addressing.md).
-
-## Request and response
-
-```typescript
-const reply = await supervisor.request(echo, "ping", { n: 1 }, { timeoutMs: 2000 });
-```
-
-The target replies with `ctx.reply(m, data)`. Replies return over the connection
-used for the request. See [Request and Response](./request-response.md).
+Inside an actor body, reply to remote senders with `ctx.send("pong", data, { to: msg.from })`. Over Socket.IO, replies can travel back over the inbound connection even when the responding node has no `peers` entry for the caller.
 
 ## Data references
 
-Store a value once and send a reference:
+Store a large JSON payload once on the cluster node and send only its reference:
 
 ```typescript
-const ref = await supervisor.data.put({ report: "..." });
-await supervisor.send(remoteActor, "use-report", { ref });
+const put = await supervisor.data.put({ report: "..." });
+if (put.isOk) {
+  await supervisor.send("use-report", { ref: put.value }, { to: remoteActor });
+}
 ```
 
 See [Data References](./data.md).
 
-## Errors
+## Error categories
 
-`send` and `request` return a typed result. The common codes are:
-
-| Code | Meaning |
+| Category | Meaning |
 |---|---|
-| `unknown_address` | No live actor matches the address |
-| `actor_terminated` | The target stopped before delivery |
-| `unknown_node` | No peer is configured for the target node |
-| `transport_failed` | The connection or write failed |
-| `auth_failed` | The peer rejected the connection or signature |
-| `cluster_mismatch` | Sender and target are not in the same cluster |
-| `rate_limited` | The peer rejected the message for rate |
-| `send_timeout` | An HTTP send timed out |
-| `request_timeout` | No reply arrived in time |
-| `delivery_failed` | The message was invalid or too large |
-
-Read the code for branching and the message for a readable detail:
-
-```typescript
-const sent = await supervisor.send(remoteActor, "ping");
-if (sent.isErr) {
-  println(sent.error, sent.raw?.message);
-}
-```
+| `UNKNOWN_ADDRESS` | No live actor matches the target address |
+| `ACTOR_STOPPED` | The target stopped before delivery |
+| `UNKNOWN_NODE` | No peer is configured for the target node |
+| `TRANSPORT_FAILED` | The connection or network write failed |
+| `AUTH_FAILED` | The peer rejected the connection, signature, or actor allowlist |
+| `CLUSTER_MISMATCH` | Sender and target are not in the same cluster |
+| `RATE_LIMITED` | The peer rejected the message for exceeding its rate limit |
+| `SEND_TIMEOUT` | Delivery timed out waiting for the peer |
+| `DELIVERY_FAILED` | The message was invalid or exceeded `maxMessageBytes` |
 
 ## Security
 
-- Each node proves cluster membership and each message is signed with the cluster secret.
-- A cluster secret must be at least 16 bytes. Use 32 or more.
-- Signing proves origin and detects changes. It does not encrypt. Terminate TLS in front of the transport.
-- A node holding the secret can act for any actor in the cluster.
-- `allowActors` limits which actor names a node accepts.
-- `maxMessageBytes` limits one message. `rateLimit` limits messages per peer.
+- Every node proves cluster membership and signs every message with `auth.secret`.
+- `auth.secret` must be at least 16 bytes; use 32 or more in production.
+- Signing verifies origin and integrity; terminate TLS in front of the transport for encryption.
+- `allowActors` restricts which actor names a node accepts from remote peers.
+- `maxMessageBytes` caps individual frame size; `rateLimit` bounds per-peer message rate.
 
 ## Connection behavior
 
-- Socket.IO keeps one connection per peer. An inbound connection also carries replies, so a node which dials in can answer without a peer entry back.
-- HTTP sends each message as a POST. A request returns the reply in the response. A send returns once the peer accepts it.
-- Socket.IO preserves order on one connection. There is no ordering across nodes or connections.
-- A transport failure is a delivery error. It does not stop actors or trigger supervision.
+- **Socket.IO:** maintains one persistent connection per peer and preserves order on a single connection.
+- **HTTP:** sends each message as a POST and resolves once the peer accepts it.
+- A transport failure returns an `Err` to the sender; it never crashes actors or triggers supervision.
 
-## Limits
+## Lifecycle and constraints
 
-- Shared memory and Tier 2 handles stay local. Remote payloads are JSON.
-- No automatic retries and no offline queue. A send to a disconnected peer fails.
-- Peer addresses are explicit. There is no discovery service.
-- Remote supervision events stay within a supervisor.
-
-## Lifecycle
-
-A supervisor binds a cluster on creation or when its first actor uses it, and
-releases it on `shutdown()`. The listener and connections close when the last
-supervisor releases. `cluster.close()` closes immediately.
-
-A cluster handle belongs to one node. Supervisors on the same node may share it.
-Binding the same handle to a different node throws.
+- A supervisor binds its cluster on creation (or first use) and releases it on `shutdown()`. The listener closes once the last bound supervisor shuts down, or immediately on `cluster.close()`.
+- One cluster handle belongs to one node; binding the same handle to a second node throws.
+- Shared memory stays local to one runtime; remote payloads are JSON.
+- Delivery is direct with no offline queue or automatic retry.
 
 ## See Also
 
+- [Messaging](./messaging.md)
 - [Addressing](./addressing.md)
-- [Request and Response](./request-response.md)
 - [Data References](./data.md)
 - [Capabilities](./capabilities.md)

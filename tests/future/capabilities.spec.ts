@@ -39,9 +39,9 @@ describe("capability enforcement", () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
       try {
         await ctx.resources.db!.query!({ n: 1 });
-        self.emit("result", { ok: true });
+        self.send("result", { ok: true });
       } catch (error) {
-        self.emit("result", { ok: false, error: error instanceof Error ? error.message : String(error) });
+        self.send("result", { ok: false, error: error instanceof Error ? error.message : String(error) });
       }
     }, { name: "no-caps" });
 
@@ -59,9 +59,9 @@ describe("capability enforcement", () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
       try {
         await ctx.resources.db!.query!({ n: 1 });
-        self.emit("result", { ok: true });
+        self.send("result", { ok: true });
       } catch (error) {
-        self.emit("result", { ok: false, error: error instanceof Error ? error.message : String(error) });
+        self.send("result", { ok: false, error: error instanceof Error ? error.message : String(error) });
       }
     }, { name: "no-caps" });
 
@@ -91,7 +91,7 @@ describe("capability enforcement", () => {
       };
       const first = await call();
       const second = await call();
-      self.emit("result", { first, second });
+      self.send("result", { first, second });
     }, { name: "capped", capabilities: [cap] });
 
     const result = new Promise<{ first: { ok: boolean }; second: { ok: boolean } }>((resolve) => {
@@ -119,9 +119,9 @@ describe("capability enforcement", () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
       try {
         await ctx.resources.db!.query!({ n: 1 });
-        self.emit("result", { ok: true });
+        self.send("result", { ok: true });
       } catch {
-        self.emit("result", { ok: false });
+        self.send("result", { ok: false });
       }
     }, { name: "expired", capabilities: [expired] });
 
@@ -141,13 +141,13 @@ describe("share, transfer, extend", () => {
     const cap = createCapability({ resource: "db", methods: ["query"] });
 
     const receiver = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         go: async () => {
           try {
             await ctx.resources.db!.query!({ n: 1 });
-            self.emit("result", { ok: true });
+            self.send("result", { ok: true });
           } catch (error) {
-            self.emit("result", { ok: false, error: error instanceof Error ? error.message : String(error) });
+            self.send("result", { ok: false, error: error instanceof Error ? error.message : String(error) });
           }
         },
         _: () => {},
@@ -155,10 +155,11 @@ describe("share, transfer, extend", () => {
     }, { name: "receiver" });
 
     const owner = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string; data: { to: ActorAddress; capId: string } }, {
+      match(msg, {
         share: async (m) => {
-          const result = await ctx.capabilities.share(m.data.capId, m.data.to);
-          self.emit("shared", { ok: result.isOk, error: result.isErr ? result.error : undefined });
+          const { to, capId } = m.data as { to: ActorAddress; capId: string };
+          const result = await ctx.capabilities.share(capId, to);
+          self.send("shared", { ok: result.isOk, category: result.isErr ? result.category : undefined });
         },
         _: () => {},
       });
@@ -167,13 +168,13 @@ describe("share, transfer, extend", () => {
     const shared = new Promise<{ ok: boolean }>((resolve) => {
       owner.subscribe((m) => { if (m.msg === "shared") resolve(m.data as { ok: boolean }); });
     });
-    owner.receive({ msg: "share", data: { to: receiver.address, capId: cap.id } });
+    owner.receive("share", { to: receiver.address, capId: cap.id });
     expect((await shared).ok).toBe(true);
 
     const used = new Promise<{ ok: boolean }>((resolve) => {
       receiver.subscribe((m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
     });
-    receiver.receive({ msg: "go" });
+    receiver.receive("go");
     expect((await used).ok).toBe(true);
 
     await sup.shutdown();
@@ -184,13 +185,13 @@ describe("share, transfer, extend", () => {
     const cap = createCapability({ resource: "db", methods: ["query"] });
 
     const receiver = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string }, {
+      match(msg, {
         go: async () => {
           try {
             await ctx.resources.db!.query!({ n: 1 });
-            self.emit("result", { ok: true });
+            self.send("result", { ok: true });
           } catch (error) {
-            self.emit("result", { ok: false, error: error instanceof Error ? error.message : String(error) });
+            self.send("result", { ok: false, error: error instanceof Error ? error.message : String(error) });
           }
         },
         _: () => {},
@@ -198,17 +199,18 @@ describe("share, transfer, extend", () => {
     }, { name: "receiver" });
 
     const owner = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string; data?: { to: ActorAddress; capId: string } }, {
+      match(msg, {
         transfer: async (m) => {
-          const result = await ctx.capabilities.transfer(m.data!.capId, m.data!.to);
-          self.emit("transferred", { ok: result.isOk, error: result.isErr ? result.error : undefined });
+          const { to, capId } = m.data as { to: ActorAddress; capId: string };
+          const result = await ctx.capabilities.transfer(capId, to);
+          self.send("transferred", { ok: result.isOk, category: result.isErr ? result.category : undefined });
         },
         use: async () => {
           try {
             await ctx.resources.db!.query!({ n: 1 });
-            self.emit("owner-use", { ok: true });
+            self.send("owner-use", { ok: true });
           } catch (error) {
-            self.emit("owner-use", { ok: false, error: error instanceof Error ? error.message : String(error) });
+            self.send("owner-use", { ok: false, error: error instanceof Error ? error.message : String(error) });
           }
         },
         _: () => {},
@@ -218,19 +220,19 @@ describe("share, transfer, extend", () => {
     const transferred = new Promise<{ ok: boolean }>((resolve) => {
       owner.subscribe((m) => { if (m.msg === "transferred") resolve(m.data as { ok: boolean }); });
     });
-    owner.receive({ msg: "transfer", data: { to: receiver.address, capId: cap.id } });
+    owner.receive("transfer", { to: receiver.address, capId: cap.id });
     expect((await transferred).ok).toBe(true);
 
     const receiverUse = new Promise<{ ok: boolean }>((resolve) => {
       receiver.subscribe((m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
     });
-    receiver.receive({ msg: "go" });
+    receiver.receive("go");
     expect((await receiverUse).ok).toBe(true);
 
     const ownerUse = new Promise<{ ok: boolean }>((resolve) => {
       owner.subscribe((m) => { if (m.msg === "owner-use") resolve(m.data as { ok: boolean }); });
     });
-    owner.receive({ msg: "use" });
+    owner.receive("use");
     expect((await ownerUse).ok).toBe(false);
 
     await sup.shutdown();
@@ -249,16 +251,17 @@ describe("share, transfer, extend", () => {
           return { ok: false, error: error instanceof Error ? error.message : String(error) };
         }
       };
-      match(msg as { msg: string; data?: { capId: string } }, {
-        first: async () => self.emit("first", await call()),
+      match(msg, {
+        first: async () => self.send("first", await call()),
         extend: async (m) => {
-          const result = await ctx.capabilities.extend(m.data!.capId, {});
-          self.emit("extended", { ok: result.isOk, maxUses: result.isOk ? result.value.maxUses : undefined });
+          const { capId } = m.data as { capId: string };
+          const result = await ctx.capabilities.extend(capId, {});
+          self.send("extended", { ok: result.isOk, maxUses: result.isOk ? result.value.maxUses : undefined });
         },
         twice: async () => {
           const one = await call();
           const two = await call();
-          self.emit("twice", { one: one.ok, two: two.ok });
+          self.send("twice", { one: one.ok, two: two.ok });
         },
         _: () => {},
       });
@@ -269,15 +272,15 @@ describe("share, transfer, extend", () => {
     });
 
     const first = next<{ ok: boolean }>("first");
-    actor.receive({ msg: "first" });
+    actor.receive("first");
     expect((await first).ok).toBe(true);
 
     const extended = next<{ ok: boolean; maxUses?: number }>("extended");
-    actor.receive({ msg: "extend", data: { capId: cap.id } });
+    actor.receive("extend", { capId: cap.id });
     expect(await extended).toEqual({ ok: true, maxUses: 1 });
 
     const twice = next<{ one: boolean; two: boolean }>("twice");
-    actor.receive({ msg: "twice" });
+    actor.receive("twice");
     expect(await twice).toEqual({ one: true, two: false });
 
     await sup.shutdown();
@@ -288,17 +291,19 @@ describe("share, transfer, extend", () => {
     const cap = createCapability({ resource: "db", methods: ["query", "insert"] });
 
     const actor = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string; data?: { capId: string } }, {
+      match(msg, {
         narrow: async (m) => {
-          const result = await ctx.capabilities.extend(m.data!.capId, { methods: ["query"] });
-          self.emit("narrowed", {
+          const { capId } = m.data as { capId: string };
+          const result = await ctx.capabilities.extend(capId, { methods: ["query"] });
+          self.send("narrowed", {
             ok: result.isOk,
             methods: result.isOk ? result.value.methods : undefined,
           });
         },
         widen: async (m) => {
-          const result = await ctx.capabilities.extend(m.data!.capId, { methods: ["delete"] });
-          self.emit("widened", { ok: result.isOk, code: result.isErr ? result.error : undefined });
+          const { capId } = m.data as { capId: string };
+          const result = await ctx.capabilities.extend(capId, { methods: ["delete"] });
+          self.send("widened", { ok: result.isOk, category: result.isErr ? result.category : undefined });
         },
         _: () => {},
       });
@@ -307,14 +312,14 @@ describe("share, transfer, extend", () => {
     const narrowed = new Promise<{ ok: boolean; methods?: readonly string[] }>((resolve) => {
       actor.subscribe((m) => { if (m.msg === "narrowed") resolve(m.data as { ok: boolean; methods?: readonly string[] }); });
     });
-    actor.receive({ msg: "narrow", data: { capId: cap.id } });
+    actor.receive("narrow", { capId: cap.id });
     expect(await narrowed).toEqual({ ok: true, methods: ["query"] });
 
-    const widened = new Promise<{ ok: boolean; code?: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "widened") resolve(m.data as { ok: boolean; code?: string }); });
+    const widened = new Promise<{ ok: boolean; category?: string }>((resolve) => {
+      actor.subscribe((m) => { if (m.msg === "widened") resolve(m.data as { ok: boolean; category?: string }); });
     });
-    actor.receive({ msg: "widen", data: { capId: cap.id } });
-    expect(await widened).toEqual({ ok: false, code: "auth_failed" });
+    actor.receive("widen", { capId: cap.id });
+    expect(await widened).toEqual({ ok: false, category: "AUTH_FAILED" });
 
     await sup.shutdown();
   });
@@ -326,40 +331,40 @@ describe("share, transfer, extend", () => {
     const other = sup.spawn(() => {}, { name: "other" });
 
     const actor = sup.spawn(async (self, msg, ctx) => {
-      match(msg as {
-        msg: string;
-        data?: { to: ActorAddress; closedId: string; openId: string };
-      }, {
+      match(msg, {
         share: async (m) => {
-          const result = await ctx.capabilities.share(m.data!.closedId, m.data!.to);
-          self.emit("share", { code: result.isErr ? result.error : "ok" });
+          const { to, closedId } = m.data as { to: ActorAddress; closedId: string; openId: string };
+          const result = await ctx.capabilities.share(closedId, to);
+          self.send("share", { category: result.isErr ? result.category : "ok" });
         },
         transfer: async (m) => {
-          const result = await ctx.capabilities.transfer(m.data!.closedId, m.data!.to);
-          self.emit("transfer", { code: result.isErr ? result.error : "ok" });
+          const { to, closedId } = m.data as { to: ActorAddress; closedId: string; openId: string };
+          const result = await ctx.capabilities.transfer(closedId, to);
+          self.send("transfer", { category: result.isErr ? result.category : "ok" });
         },
         remote: async (m) => {
+          const { openId } = m.data as { to: ActorAddress; closedId: string; openId: string };
           const remote: ActorAddress = { node: "elsewhere", actor: "x" };
-          const result = await ctx.capabilities.share(m.data!.openId, remote);
-          self.emit("remote", { code: result.isErr ? result.error : "ok" });
+          const result = await ctx.capabilities.share(openId, remote);
+          self.send("remote", { category: result.isErr ? result.category : "ok" });
         },
         _: () => {},
       });
     }, { name: "holder", capabilities: [closed, open] });
 
-    const outcome = (msg: string) => new Promise<{ code: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === msg) resolve(m.data as { code: string }); });
+    const outcome = (msg: string) => new Promise<{ category: string }>((resolve) => {
+      actor.subscribe((m) => { if (m.msg === msg) resolve(m.data as { category: string }); });
     });
     const data = { to: other.address, closedId: closed.id, openId: open.id };
 
-    actor.receive({ msg: "share", data });
-    expect(await outcome("share")).toEqual({ code: "auth_failed" });
+    actor.receive("share", data);
+    expect(await outcome("share")).toEqual({ category: "AUTH_FAILED" });
 
-    actor.receive({ msg: "transfer", data });
-    expect(await outcome("transfer")).toEqual({ code: "auth_failed" });
+    actor.receive("transfer", data);
+    expect(await outcome("transfer")).toEqual({ category: "AUTH_FAILED" });
 
-    actor.receive({ msg: "remote", data });
-    expect(await outcome("remote")).toEqual({ code: "cluster_mismatch" });
+    actor.receive("remote", data);
+    expect(await outcome("remote")).toEqual({ category: "CLUSTER_MISMATCH" });
 
     await sup.shutdown();
   });
@@ -370,18 +375,19 @@ describe("worker capabilities", () => {
     const sup = createSup(true);
     const cap = createCapability({ resource: "db", methods: ["query", "insert"] });
     const actor = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string; data?: { capabilityId: string } }, {
+      match(msg, {
         use: async () => {
           try {
             await ctx.resources.db!.query!({ n: 1 });
-            self.emit("use", { ok: true });
+            self.send("use", { ok: true });
           } catch (error) {
-            self.emit("use", { ok: false, error: error instanceof Error ? error.message : String(error) });
+            self.send("use", { ok: false, error: error instanceof Error ? error.message : String(error) });
           }
         },
         extend: async (m) => {
-          const result = await ctx.capabilities.extend(m.data!.capabilityId, { methods: ["query"] });
-          self.emit("extend", { ok: result.isOk, methods: result.isOk ? result.value.methods : undefined });
+          const { capabilityId } = m.data as { capabilityId: string };
+          const result = await ctx.capabilities.extend(capabilityId, { methods: ["query"] });
+          self.send("extend", { ok: result.isOk, methods: result.isOk ? result.value.methods : undefined });
         },
         _: () => {},
       });
@@ -390,13 +396,13 @@ describe("worker capabilities", () => {
     const use = new Promise<{ ok: boolean }>((resolve) => {
       actor.subscribe((m) => { if (m.msg === "use") resolve(m.data as { ok: boolean }); });
     });
-    actor.receive({ msg: "use" });
+    actor.receive("use");
     expect((await use).ok).toBe(true);
 
     const extended = new Promise<{ ok: boolean; methods?: readonly string[] }>((resolve) => {
       actor.subscribe((m) => { if (m.msg === "extend") resolve(m.data as { ok: boolean; methods?: readonly string[] }); });
     });
-    actor.receive({ msg: "extend", data: { capabilityId: cap.id } });
+    actor.receive("extend", { capabilityId: cap.id });
     expect(await extended).toEqual({ ok: true, methods: ["query"] });
 
     await sup.shutdown();

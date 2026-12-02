@@ -1,85 +1,69 @@
-# Fan-out and Reduction
+# Fan-out
 
-**Category:** Guide
-
-Run one request across many actors, collect the outcomes, and reduce them where
-you started
-
-## Intent
-
-A single actor often cannot carry a whole workload. Fan-out sends the same kind
-of request to several actor handles, keeps each result or failure, and lets the
-originator combine the successes. It is built on `request`, so cluster rules and
-timeouts apply to every target.
+Dispatch one message across many actors with bounded concurrency and per-target delivery reporting
 
 ## Running a fan-out
 
+Use `supervisor.fanOut(msg, data, options)` from the main thread, or `ctx.fanOut(msg, data, options)` inside an actor:
+
 ```typescript
-const report = await supervisor.fanOut(workers, "work", {
+const report = await supervisor.fanOut("work", undefined, {
+  to: workers,
   dataFor: (_target, index) => ({ shard: index }),
-  timeoutMs: 5000,
   concurrency: 4,
-  reduce: (replies) => replies.reduce(
-    (sum, reply) => sum + (reply.data as { n: number }).n,
-    0,
-  ),
 });
 
-report.fulfilled; // number of successes
-report.failed;    // number of failures
+report.fulfilled; // number of targets which accepted the message
+report.failed;    // number of targets which failed delivery
 report.results;   // one entry per target, in input order
-report.reduced;   // reducer output, when at least one target succeeded
 ```
 
-Inside an actor body, use `ctx.fanOut` with the same arguments.
+If every target receives the same payload, pass it as `data` and omit `dataFor`:
 
-## Payloads
+```typescript
+const report = await supervisor.fanOut("refresh", { version: 3 }, {
+  to: workers,
+  concurrency: 2,
+});
+```
 
-- `data` is one value shared by every target.
-- `dataFor(target, index)` builds a value per target.
-- Both run at the originator. They do not cross the network.
+## Collecting results reactively
 
-## Results and reduction
+Each target receives the message with `msg.from` set to the originator. Workers send results back with `ctx.send("work-done", payload, { to: msg.from })` or publish to subscribers with `self.send("work-done", payload)`.
 
-Each `results` entry has:
+## Report shape
+
+`fanOut` never rejects when individual targets fail. Every target gets an entry in input order:
 
 ```typescript
 type FanOutEntry = {
-  index: number;
-  ok: boolean;
-  reply?: Message;
-  error?: ActorError;
+  readonly index: number;
+  readonly ok: boolean;
+  readonly error?: FutureError;
+};
+
+type FanOutReport = {
+  readonly results: readonly FanOutEntry[];
+  readonly fulfilled: number;
+  readonly failed: number;
 };
 ```
 
-`index` is the target's position in the input list. Failures carry the same error
-codes as `request`.
+Failed entries carry the same `FutureError` (`category` and `message`) returned by `send`.
 
-`reduce` receives successful replies in input order. It runs only when at least
-one target succeeded. If the reducer throws, the report contains `reduceError`
-and no `reduced` value.
+## Concurrency and validation
 
-## Concurrency and failures
-
-- `concurrency` limits how many requests run at once. It defaults to the number of targets and must be a positive integer.
-- One target failing does not fail the fan-out. The report records the outcome.
-- Invalid concurrency throws before any request is sent.
-- No automatic retries, no resend of failed targets, and no offline queue.
+- `concurrency` limits how many dispatches run at once. It defaults to `to.length` and must be a positive integer.
+- An invalid `concurrency` throws before any message is dispatched.
+- Passing an empty `to` array resolves immediately with `{ results: [], fulfilled: 0, failed: 0 }`.
+- One failing target never cancels delivery to the remaining targets.
 
 ## Remote targets
 
-Targets can be same-node or remote actors. Each call is a normal request, so
-a target in another cluster or without a peer returns a typed error in its entry.
-See [Request and Response](./request-response.md).
-
-## Non-goals
-
-- Choosing targets by capability or load
-- Streaming results as they arrive
-- Distributed reduction outside the originator
+`to` accepts a mix of local handles and remote addresses. Each dispatch obeys the same cluster and transport rules as `send`: a target in another cluster or on an unconfigured peer records its failure in `report.results`.
 
 ## See Also
 
-- [Request and Response](./request-response.md)
+- [Messaging](./messaging.md)
 - [Addressing](./addressing.md)
 - [Clusters and Transport](./transport.md)

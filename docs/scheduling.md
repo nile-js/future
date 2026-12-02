@@ -1,79 +1,64 @@
 # Scheduling
 
-**Category:** Guide
-
-Run work on an interval, at a time, or on a cron expression
-
-## Intent
-
-Some work runs on a clock: periodic maintenance, delayed jobs, or scheduled
-workflows. The scheduler is separate from actors. A scheduled handler starts
-normal Future work, such as sending a message or starting an actor task.
+Run work on intervals, at specific timestamps, or on cron expressions
 
 ## Timers
+
+The scheduler stays separate from actors so scheduled callbacks can dispatch normal Future work:
 
 ```typescript
 import { createScheduler } from "@nilejs/future";
 
 const scheduler = createScheduler();
 
-scheduler.every(60_000, () => supervisor.send(worker, "tick"));
-scheduler.at(Date.now() + 5_000, () => supervisor.send(worker, "once"));
+scheduler.every(60_000, () => supervisor.send("tick", undefined, { to: worker }));
+scheduler.at(Date.now() + 5_000, () => supervisor.send("once", undefined, { to: worker }));
 ```
 
-- `every(ms, handler)` runs again after each handler finishes.
-- `at(when, handler)` runs once. A past time runs on the next tick.
+- `every(ms, handler)` schedules the next run after each handler completes.
+- `at(when, handler)` runs once; a past timestamp runs on the next tick.
 
-Both return a job with `cancel()`.
+Both return a job handle with `id` and `cancel()`.
 
-## Cron
+## Cron schedules
 
 ```typescript
-const job = scheduler.cron("0 9 * * MON", () => {
-  supervisor.send(worker, "weekly-report");
-}, { timezone: "America/New_York" });
+const job = scheduler.cron(
+  "0 9 * * MON",
+  () => {
+    supervisor.send("weekly-report", undefined, { to: worker });
+  },
+  { timezone: "America/New_York" },
+);
 ```
 
-The expression has five fields: minute, hour, day of month, month, and day of
-week. A sixth leading field adds seconds. Names and ranges are supported.
-
-`timezone` uses the standard time zone database. Without it, the runtime's time
-zone applies. `noOverlap` behavior is on: a run is skipped while the previous run
-is still active.
+- Standard 5-field expressions (minute, hour, day of month, month, day of week) and 6-field expressions with leading seconds are supported.
+- Omit `timezone` to use the runtime's local time zone.
+- Overlapping runs are skipped automatically while a previous run is still active.
 
 ## Managing jobs
 
 ```typescript
 scheduler.cancel(job.id); // true when the job existed
 scheduler.stop();         // stops every job
-scheduler.size();         // current job count
+scheduler.size();         // active job count
 ```
 
-Invalid intervals and invalid cron expressions throw when you register them.
-Errors thrown by a handler do not stop the schedule.
+## Error behavior
+
+- Invalid intervals throw `RangeError`.
+- Invalid cron expressions throw `Error`.
+- Calling `every`, `at`, or `cron` after `stop()` throws.
+- Errors thrown inside a job handler are ignored so future runs continue on schedule.
 
 ## Constraints
 
-- Jobs live in the process. They are not durable and do not survive a restart.
-- A scheduler belongs to one runtime. It does not coordinate across nodes.
-- A handler runs in the process which created the scheduler.
-- Timer callbacks do not keep the process alive on their own.
-
-## Failure modes
-
-- An invalid interval throws `RangeError`.
-- An invalid cron expression throws an `Error`.
-- A throwing handler is ignored by the scheduler, so later runs still happen.
-- Using a stopped scheduler throws.
-
-## Non-goals
-
-- Distributed scheduling
-- Persisted jobs
-- Workflow recovery
+- Jobs live in memory and are not persisted across process restarts.
+- Each scheduler is local to one runtime.
+- Active timers do not keep the process alive on their own.
 
 ## See Also
 
 - [Tasks](./tasks.md)
-- [Request and Response](./request-response.md)
+- [Messaging](./messaging.md)
 - [Persistence](./persistence.md)

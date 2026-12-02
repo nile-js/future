@@ -7,22 +7,23 @@
 
 import { pathToFileURL } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
-import { Ok, Err, safeTry, superPromise } from "slang-ts";
-import type { Result } from "slang-ts";
+import { Ok, safeTry, superPromise } from "slang-ts";
 import type { Executor, SuperPromise, SuperPromiseOptions } from "slang-ts";
+import { useSharedBox } from "./actor";
 import { match } from "./match-msg";
 import { watchTaskSettlement } from "./task-notify";
-import { actorErr, actorFail, actorOk, describeActorError } from "./errors";
+import { actorErr, actorFail, actorOk, toFutureError } from "./errors";
 import { runFanOut } from "./fan-out";
 import { createFormatUtils } from "./fmt-utils";
 import { createDataCache } from "./data-cache";
+import { isFileSource } from "./wasm/prepare";
 import type {
-  ActorAddress, ActorError, ActorErrorCode, ActorSendResult, ActorSelf, ActorContext, ActorCallback,
-  ActorRef, Capability, CapabilityConstraints, CapabilityResultMessage, DataNamespace, DataRef,
-  FanOutOptions, FanOutReport, StateResultMessage,
-  FormatUtils, Lock, Message, WorkerInitPayload, WorkerSpawnPayload, SupervisorConfig,
-  ChildSpawnedMessage, ChildSpawnErrorMessage, InboxMessage, WriteGrantedMessage,
-  SendResultMessage, RequestResultMessage,
+  ActorAddress, ActorCallback, ActorContext, ActorRef, ActorSelf, ActorSource,
+  Capability, CapabilityConstraints, CapabilityResultMessage, ChainableReader,
+  ChildSpawnErrorMessage, ChildSpawnedMessage, DataRef, FanOutOptions, FanOutReport,
+  FmtType, FutureError, FutureResult, InboxMessage, Lock, Message,
+  RequestResultMessage, SendOptions, SendResultMessage, StateResultMessage,
+  WorkerInitPayload, WorkerSpawnPayload, WriteGrantedMessage, WriteOptions,
 } from "./types";
 
 if (!parentPort) throw new Error("worker-bootstrap must run inside a worker thread");
@@ -64,22 +65,22 @@ const pendingChildSpawns = new Map<string, PendingEntry>();
 /** Directed sends awaiting SEND_RESULT from the supervisor (typed ActorError). */
 const pendingSends = new Map<string, {
   resolve: () => void;
-  reject: (error: ActorError) => void;
+  reject: (error: FutureError) => void;
   timer: ReturnType<typeof setTimeout> | null;
 }>();
-/** Outbound worker requests awaiting REQUEST_RESULT. */
+/** Internal data-ref fetches awaiting REQUEST_RESULT. */
 const pendingRequests = new Map<string, {
-  resolve: (result: Result<Message, ActorErrorCode>) => void;
+  resolve: (result: FutureResult<Message>) => void;
   timer: ReturnType<typeof setTimeout> | null;
 }>();
 /** Capability share/transfer/extend awaiting CAPABILITY_RESULT. */
 const pendingCapabilityOps = new Map<string, {
-  resolve: (result: Result<Capability | undefined, ActorErrorCode>) => void;
+  resolve: (result: FutureResult<Capability | undefined>) => void;
   timer: ReturnType<typeof setTimeout> | null;
 }>();
 /** Durable state ops awaiting STATE_RESULT. */
 const pendingStateOps = new Map<string, {
-  resolve: (result: Result<{ value?: unknown; keys?: readonly string[] }, ActorErrorCode>) => void;
+  resolve: (result: FutureResult<{ value?: unknown; keys?: readonly string[] }>) => void;
   timer: ReturnType<typeof setTimeout> | null;
 }>();
 /** Actor-owned SuperPromises by task name — aborted on TERMINATE. */
@@ -120,7 +121,11 @@ function createActorSelf(): ActorSelf {
   return {
     id: actorId,
     address: actorAddress,
-    emit: (msg, data) => postToMain({ type: "SEND", msg, data }),
+    send: (msg, data) => {
+      if (isCancelled) return actorErr("ACTOR_STOPPED", `Actor ${actorId} is stopped`);
+      postToMain({ type: "SEND", msg, data });
+      return actorOk();
+    },
   };
 }
 
@@ -157,19 +162,19 @@ function createActorContext(): ActorContext {
   const resources = createResourcesProxy();
   const decoder = new TextDecoder();
 
-  /** Request/response via supervisor; reply arrives over REQUEST_RESULT. */
-  const requestViaSupervisor = (
+  /** Internal round-trip used only by cluster data references. */
+  const requestDataActor = (
     to: ActorRef | ActorAddress,
     msg: string,
     data?: unknown,
     options?: { readonly timeoutMs?: number },
-  ): Promise<Result<Message, ActorErrorCode>> => new Promise((resolve) => {
+  ): Promise<FutureResult<Message>> => new Promise((resolve) => {
     const target = toAddress(to);
     const requestId = `request-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const timeoutMs = options?.timeoutMs ?? 5000;
     const timer = setTimeout(() => {
       pendingRequests.delete(requestId);
-      resolve(actorFail<Message>("request_timeout", `request timed out: ${target.node}/${target.actor}`));
+      resolve(actorFail<Message>("SEND_TIMEOUT", `Timed out waiting for data node ${target.node}`));
     }, timeoutMs + 1000);
     pendingRequests.set(requestId, { resolve, timer });
     try {
@@ -177,7 +182,7 @@ function createActorContext(): ActorContext {
     } catch (error) {
       clearTimeout(timer);
       pendingRequests.delete(requestId);
-      resolve(actorFail<Message>("delivery_failed", error instanceof Error ? error.message : String(error)));
+      resolve(actorFail<Message>("DELIVERY_FAILED", error instanceof Error ? error.message : String(error)));
     }
   });
 
@@ -186,12 +191,12 @@ function createActorContext(): ActorContext {
     capabilityId: string,
     to?: ActorRef | ActorAddress,
     constraints?: CapabilityConstraints,
-  ): Promise<Result<Capability | undefined, ActorErrorCode>> =>
+  ): Promise<FutureResult<Capability | undefined>> =>
     new Promise((resolve) => {
       const requestId = `capability-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const timer = setTimeout(() => {
         pendingCapabilityOps.delete(requestId);
-        resolve(actorFail<Capability | undefined>("send_timeout", "capability operation timed out"));
+        resolve(actorFail<Capability | undefined>("SEND_TIMEOUT", "Capability operation timed out"));
       }, 5000);
       pendingCapabilityOps.set(requestId, { resolve, timer });
       try {
@@ -207,7 +212,7 @@ function createActorContext(): ActorContext {
         clearTimeout(timer);
         pendingCapabilityOps.delete(requestId);
         resolve(actorFail<Capability | undefined>(
-          "delivery_failed",
+          "DELIVERY_FAILED",
           error instanceof Error ? error.message : String(error),
         ));
       }
@@ -217,12 +222,12 @@ function createActorContext(): ActorContext {
     op: "get" | "set" | "delete" | "keys",
     key?: string,
     value?: unknown,
-  ): Promise<Result<{ value?: unknown; keys?: readonly string[] }, ActorErrorCode>> =>
+  ): Promise<FutureResult<{ value?: unknown; keys?: readonly string[] }>> =>
     new Promise((resolve) => {
       const requestId = `state-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const timer = setTimeout(() => {
         pendingStateOps.delete(requestId);
-        resolve(actorFail<{ value?: unknown; keys?: readonly string[] }>("delivery_failed", "state operation timed out"));
+        resolve(actorFail<{ value?: unknown; keys?: readonly string[] }>("DELIVERY_FAILED", "State operation timed out"));
       }, 5000);
       pendingStateOps.set(requestId, { resolve, timer });
       try {
@@ -231,207 +236,252 @@ function createActorContext(): ActorContext {
         clearTimeout(timer);
         pendingStateOps.delete(requestId);
         resolve(actorFail<{ value?: unknown; keys?: readonly string[] }>(
-          "delivery_failed",
+          "DELIVERY_FAILED",
           error instanceof Error ? error.message : String(error),
         ));
       }
     });
 
+  const sendDirected = (
+    msg: string,
+    data: unknown,
+    options: SendOptions,
+  ): Promise<FutureResult<void>> => new Promise<FutureResult<void>>((resolve) => {
+    if (!options?.to) {
+      resolve(actorErr("INVALID_INPUT", "send() requires options.to"));
+      return;
+    }
+    const target = toAddress(options.to);
+    const requestId = `send-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const timeout = config.timeouts?.defaultLeaseMs ?? 5000;
+    const timer = setTimeout(() => {
+      pendingSends.delete(requestId);
+      resolve(actorErr("SEND_TIMEOUT", `Timed out sending to ${target.node}/${target.actor}`));
+    }, timeout);
+    pendingSends.set(requestId, {
+      resolve: () => resolve(actorOk()),
+      reject: (error) => resolve(actorErr(error.category, error.message)),
+      timer,
+    });
+    try {
+      postToMain({ type: "SEND_TO", requestId, to: target, msg, data });
+    } catch (error) {
+      clearTimeout(timer);
+      pendingSends.delete(requestId);
+      resolve(actorErr("DELIVERY_FAILED", error instanceof Error ? error.message : String(error)));
+    }
+  });
+
+  const readFromSab = (msg: Message): ChainableReader | null => {
+    if (!msg.handle) return null;
+    const boxSize = Number(config.memory.boxSize);
+    const offset = msg.handle.boxIndex * boxSize;
+    const view = new Uint8Array(sab, offset, boxSize);
+    const stripNulls = (bytes: Uint8Array): Uint8Array => {
+      let end = bytes.length;
+      while (end > 0 && bytes[end - 1] === 0) end--;
+      return bytes.subarray(0, end);
+    };
+    return {
+      json: () => JSON.parse(decoder.decode(stripNulls(view))),
+      string: () => decoder.decode(stripNulls(view)),
+      binary: () => new Uint8Array(view),
+      cbor: () => { throw new Error("CBOR not implemented"); },
+      raw: () => new Uint8Array(view),
+    };
+  };
+
+  const releaseBox = (handle: Lock): void => {
+    postToMain({ type: "RELEASE", lock: handle });
+  };
+
   const capabilityId = (capability: Capability | string): string =>
     typeof capability === "string" ? capability : capability.id;
 
-  const capabilityError = (result: { readonly raw?: unknown; readonly error: string }): string =>
-    describeActorError(result).message;
-
   return {
     heartbeat: () => postToMain({ type: "HEARTBEAT" }),
-    terminate: () => { postToMain({ type: "TERMINATE" }); process.exit(0); },
+    stop: () => {
+      isCancelled = true;
+      postToMain({ type: "TERMINATE" });
+      process.exit(0);
+    },
     get isCancelled() { return isCancelled; },
 
-    /** Acquire box → copy data → commit. WRITE_REQUEST → WRITE_GRANTED → COMMIT. */
-    write: (params) => new Promise<Result<Lock, string>>((resolve) => {
-      const { msg, type, data, share = "owner" } = params;
+    /** Acquire box -> encode -> copy -> commit. Auto-infers type and encodes plain values. */
+    write: (msg: string, rawData: unknown, options?: WriteOptions) => new Promise<FutureResult<Lock>>((resolve) => {
+      const inferredType: FmtType = options?.type ?? (
+        rawData instanceof Uint8Array
+          ? "binary"
+          : typeof rawData === "string"
+            ? "string"
+            : "json"
+      );
+      const share = options?.share ?? "owner";
+
+      let bytes: Uint8Array;
+      const encoded = safeTry((): Uint8Array => {
+        if (rawData instanceof Uint8Array) return rawData;
+        if (inferredType === "string") return fmt.string.encode(String(rawData));
+        if (inferredType === "cbor") return fmt.cbor.encode(rawData);
+        return fmt.json.encode(rawData);
+      });
+      if (encoded.isErr) {
+        resolve(actorFail<Lock>("INVALID_INPUT", `Could not encode payload for write: ${encoded.error}`));
+        return;
+      }
+      bytes = encoded.value;
+
       pendingWrite = {
         resolve: (lock) => {
           const boxSize = Number(config.memory.boxSize);
           const offset = lock.boxIndex * boxSize;
-          const view = new Uint8Array(sab, offset, Math.min(data.length, boxSize));
-          view.set(data.subarray(0, boxSize));
+          const view = new Uint8Array(sab, offset, Math.min(bytes.length, boxSize));
+          view.set(bytes.subarray(0, boxSize));
           postToMain({ type: "COMMIT", lock });
-          resolve(Ok(lock));
+          resolve(Ok(lock) as FutureResult<Lock>);
         },
-        reject: (err) => resolve(Err(err)),
+        reject: (err) => resolve(actorFail<Lock>("POOL_EXHAUSTED", err)),
       };
-      postToMain({ type: "WRITE_REQUEST", msg, fmt: type, data, share });
+      postToMain({ type: "WRITE_REQUEST", msg, fmt: inferredType, data: bytes, share });
     }),
 
-    /** Sync read from SAB. Returns null for Tier 1 (no handle). */
-    read: (msg: Message) => {
-      if (!msg.handle) return null;
-      const boxSize = Number(config.memory.boxSize);
-      const offset = msg.handle.boxIndex * boxSize;
-      const view = new Uint8Array(sab, offset, boxSize);
-      /** Strip trailing null bytes for text/JSON decoding (SAB is zero-initialized) */
-      const stripNulls = (bytes: Uint8Array): Uint8Array => {
-        let end = bytes.length;
-        while (end > 0 && bytes[end - 1] === 0) end--;
-        return bytes.subarray(0, end);
-      };
-      return {
-        json: () => JSON.parse(decoder.decode(stripNulls(view))),
-        string: () => decoder.decode(stripNulls(view)),
-        binary: () => new Uint8Array(view),
-        cbor: () => { throw new Error("CBOR not implemented"); },
-        raw: () => new Uint8Array(view),
-      };
-    },
+    read: readFromSab,
+    release: releaseBox,
+    use: <R>(msg: Message, fn: (reader: ChainableReader) => R): FutureResult<R> =>
+      useSharedBox({ msg, read: readFromSab, release: releaseBox, fn }),
 
-    release: (handle) => postToMain({ type: "RELEASE", lock: handle }),
     resources,
     link: (actor) => postToMain({ type: "LINK", address: toAddress(actor) }),
     monitor: (actor) => postToMain({ type: "MONITOR", address: toAddress(actor) }),
-
-    /** Directed send via supervisor; Result is returned over SEND_RESULT. */
-    send: (to, msg, data) => new Promise<ActorSendResult>((resolve) => {
-      const target = toAddress(to);
-      const requestId = `send-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const timeout = config.timeouts?.defaultLeaseMs ?? 5000;
-      const timer = setTimeout(() => {
-        pendingSends.delete(requestId);
-        resolve(actorErr("send_timeout", `Send timeout: ${target.node}/${target.actor}`));
-      }, timeout);
-      pendingSends.set(requestId, {
-        resolve: () => resolve(actorOk()),
-        reject: (error) => resolve(actorErr(error.code, error.message)),
-        timer,
-      });
-      try {
-        postToMain({ type: "SEND_TO", requestId, to: target, msg, data });
-      } catch (error) {
-        clearTimeout(timer);
-        pendingSends.delete(requestId);
-        resolve(actorErr("delivery_failed", error instanceof Error ? error.message : String(error)));
-      }
-    }),
-
-    request: requestViaSupervisor,
-
-    /** Reply to a request message; returns false when the message has no id. */
-    reply: (m, data) => {
-      if (!m.id) return false;
-      postToMain({ type: "REPLY", id: m.id, data });
-      return true;
-    },
+    send: sendDirected,
 
     state: {
       get: async (key) => {
         const result = await stateOp("get", key);
-        return result.isOk
-          ? Ok(result.value.value)
-          : actorFail<unknown>(result.error, capabilityError(result));
+        if (result.isOk) return Ok(result.value.value) as FutureResult<unknown>;
+        const err = toFutureError(result);
+        return actorFail<unknown>(err.category, err.message);
       },
       set: async (key, value) => {
         const result = await stateOp("set", key, value);
-        return result.isOk ? Ok(undefined) : actorFail<void>(result.error, capabilityError(result));
+        if (result.isOk) return actorOk();
+        const err = toFutureError(result);
+        return actorFail<void>(err.category, err.message);
       },
       delete: async (key) => {
         const result = await stateOp("delete", key);
-        return result.isOk ? Ok(undefined) : actorFail<void>(result.error, capabilityError(result));
+        if (result.isOk) return actorOk();
+        const err = toFutureError(result);
+        return actorFail<void>(err.category, err.message);
       },
       keys: async () => {
         const result = await stateOp("keys");
-        return result.isOk
-          ? Ok(result.value.keys ?? [])
-          : actorFail<readonly string[]>(result.error, capabilityError(result));
+        if (result.isOk) return Ok(result.value.keys ?? []) as FutureResult<readonly string[]>;
+        const err = toFutureError(result);
+        return actorFail<readonly string[]>(err.category, err.message);
       },
     },
 
     data: {
       put: async (value, options) => {
         if (!dataActorAddress) {
-          return actorFail<DataRef>("cluster_mismatch", "data requires a supervisor cluster");
+          return actorFail<DataRef>("CLUSTER_MISMATCH", "Data references require a supervisor cluster");
         }
         const key = `data-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        const result = await requestViaSupervisor(
+        const result = await requestDataActor(
           dataActorAddress,
           "__data_put",
           { key, value, ttlMs: options?.ttlMs },
           { timeoutMs: 5000 },
         );
-        if (result.isErr) return actorFail<DataRef>(result.error, capabilityError(result));
+        if (result.isErr) {
+          const err = toFutureError(result);
+          return actorFail<DataRef>(err.category, err.message);
+        }
         const reply = result.value.data as { ok?: boolean; error?: string };
-        if (!reply?.ok) return actorFail<DataRef>("delivery_failed", reply?.error ?? "data put failed");
+        if (!reply?.ok) return actorFail<DataRef>("DELIVERY_FAILED", reply?.error ?? "Could not store data value");
         return Ok({
           cluster: dataActorAddress.cluster!,
           node: dataActorAddress.node,
           actor: dataActorAddress.actor,
           key,
-        });
+        }) as FutureResult<DataRef>;
       },
       get: async (ref) => {
         if (!dataActorAddress) {
-          return actorFail<unknown>("cluster_mismatch", "data requires a supervisor cluster");
+          return actorFail<unknown>("CLUSTER_MISMATCH", "Data references require a supervisor cluster");
         }
-        const result = await requestViaSupervisor(
+        const result = await requestDataActor(
           { cluster: ref.cluster, node: ref.node, actor: ref.actor },
           "__data_get",
           { key: ref.key },
           { timeoutMs: 5000 },
         );
-        if (result.isErr) return actorFail<unknown>(result.error, capabilityError(result));
+        if (result.isErr) {
+          const err = toFutureError(result);
+          return actorFail<unknown>(err.category, err.message);
+        }
         const reply = result.value.data as { found?: boolean; value?: unknown };
-        if (!reply?.found) return actorFail<unknown>("data_not_found", `data key not found: ${ref.key}`);
-        return Ok(reply.value);
+        if (!reply?.found) return actorFail<unknown>("DATA_NOT_FOUND", `Data key not found: ${ref.key}`);
+        return Ok(reply.value) as FutureResult<unknown>;
       },
       delete: async (ref) => {
         if (!dataActorAddress) {
-          return actorFail<void>("cluster_mismatch", "data requires a supervisor cluster");
+          return actorFail<void>("CLUSTER_MISMATCH", "Data references require a supervisor cluster");
         }
-        const result = await requestViaSupervisor(
+        const result = await requestDataActor(
           { cluster: ref.cluster, node: ref.node, actor: ref.actor },
           "__data_delete",
           { key: ref.key },
           { timeoutMs: 5000 },
         );
-        if (result.isErr) return actorFail<void>(result.error, capabilityError(result));
+        if (result.isErr) {
+          const err = toFutureError(result);
+          return actorFail<void>(err.category, err.message);
+        }
         const reply = result.value.data as { deleted?: boolean };
-        if (!reply?.deleted) return actorFail<void>("data_not_found", `data key not found: ${ref.key}`);
-        return Ok(undefined);
+        if (!reply?.deleted) return actorFail<void>("DATA_NOT_FOUND", `Data key not found: ${ref.key}`);
+        return actorOk();
       },
     },
 
     capabilities: {
       share: async (capability, to) => {
         const result = await capabilityOp("share", capabilityId(capability), to);
-        if (result.isErr) return actorFail<Capability>(result.error, capabilityError(result));
-        if (!result.value) return actorFail<Capability>("delivery_failed", "missing capability result");
-        return Ok(result.value);
+        if (result.isErr) {
+          const err = toFutureError(result);
+          return actorFail<Capability>(err.category, err.message);
+        }
+        if (!result.value) return actorFail<Capability>("DELIVERY_FAILED", "Missing capability result");
+        return Ok(result.value) as FutureResult<Capability>;
       },
       transfer: async (capability, to) => {
         const result = await capabilityOp("transfer", capabilityId(capability), to);
-        if (result.isErr) return actorFail<void>(result.error, capabilityError(result));
-        return Ok(undefined);
+        if (result.isErr) {
+          const err = toFutureError(result);
+          return actorFail<void>(err.category, err.message);
+        }
+        return actorOk();
       },
       extend: async (capability, constraints) => {
         const result = await capabilityOp("extend", capabilityId(capability), undefined, constraints);
-        if (result.isErr) return actorFail<Capability>(result.error, capabilityError(result));
-        if (!result.value) return actorFail<Capability>("delivery_failed", "missing capability result");
-        return Ok(result.value);
+        if (result.isErr) {
+          const err = toFutureError(result);
+          return actorFail<Capability>(err.category, err.message);
+        }
+        if (!result.value) return actorFail<Capability>("DELIVERY_FAILED", "Missing capability result");
+        return Ok(result.value) as FutureResult<Capability>;
       },
     },
 
-    fanOut: <R>(
-      targets: readonly (ActorRef | ActorAddress)[],
-      msg: string,
-      options?: FanOutOptions<R>,
-    ): Promise<FanOutReport<R>> =>
-      runFanOut<R>({
-        targets,
+    fanOut: (msg: string, data: unknown, options: FanOutOptions): Promise<FanOutReport> =>
+      runFanOut({
+        data,
         options,
-        request: (target, data) => requestViaSupervisor(target, msg, data, { timeoutMs: options?.timeoutMs }),
+        send: (target, payload) => sendDirected(msg, payload, { to: target }),
       }),
 
-    spawn: (childCallback: ActorCallback): Promise<ActorRef> =>
+    spawn: (childSource: ActorSource): Promise<ActorRef> =>
       new Promise<ActorRef>((resolve, reject) => {
         const requestId = `child-spawn-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         const timeout = config.timeouts?.defaultLeaseMs ?? 5000;
@@ -446,12 +496,15 @@ function createActorContext(): ActorContext {
             const child = value as { readonly id: string; readonly address: ActorAddress };
             resolve(createChildActorRef(child.id, child.address));
           },
-          reject, timer,
+          reject,
+          timer,
         });
         postToMain({
           type: "SPAWN_CHILD",
           requestId,
-          callback: childCallback.toString(),
+          ...(isFileSource(childSource)
+            ? { file: childSource.file }
+            : { callback: childSource.toString() }),
           config: {},
           cluster: clusterName,
         });
@@ -459,9 +512,6 @@ function createActorContext(): ActorContext {
 
     fmt,
     match,
-    // Owned tasks live in-worker and die with it. Settle notifies via SEND —
-    // a plain envelope: Result instances would not survive postMessage cloning.
-    // Uncloneable values yield an error envelope, never an unhandled rejection.
     task: <T>(name: string, executor: Executor<T>, options?: SuperPromiseOptions): SuperPromise<T> => {
       const prev = ownedTasks.get(name);
       if (prev) { prev.abort(); ownedTasks.delete(name); }
@@ -470,7 +520,7 @@ function createActorContext(): ActorContext {
       taskWatcher.watch(name, sp);
       return sp;
     },
-    abortTask: (name: string): boolean => {
+    stopTask: (name: string): boolean => {
       const sp = ownedTasks.get(name);
       if (!sp) return false;
       sp.abort();
@@ -487,12 +537,16 @@ function createChildActorRef(childId: string, address: ActorAddress): ActorRef {
   return {
     id: childId,
     address,
-    receive: (msg) => postToMain({ type: "CHILD_MESSAGE", childId, data: msg }),
+    receive: (msg, data) => {
+      postToMain({ type: "CHILD_MESSAGE", childId, data: { msg, data, from: actorAddress } });
+      return actorOk();
+    },
     subscribe: throwCtx,
-    terminate: () => postToMain({ type: "TERMINATE_CHILD", childId }),
+    stop: () => postToMain({ type: "TERMINATE_CHILD", childId }),
     read: throwCtx,
     release: throwCtx,
-    getDiagnostics: () => Err("Diagnostics not available in worker context"),
+    use: () => actorFail("INVALID_INPUT", "Shared-memory read on child handles is not available in worker context"),
+    getDiagnostics: () => actorFail("INVALID_INPUT", "Diagnostics are not available in worker context"),
     link: (other) => postToMain({ type: "LINK", address: toAddress(other), fromId: childId }),
     monitor: (other) => postToMain({ type: "MONITOR", address: toAddress(other), fromId: childId }),
   };
@@ -508,22 +562,22 @@ function rejectAllPending(reason: string): void {
   pendingChildSpawns.clear();
   for (const [, p] of pendingSends) {
     if (p.timer) clearTimeout(p.timer);
-    p.reject({ code: "actor_terminated", message: reason });
+    p.reject({ category: "ACTOR_STOPPED", message: reason });
   }
   pendingSends.clear();
   for (const [, p] of pendingRequests) {
     if (p.timer) clearTimeout(p.timer);
-    p.resolve(actorFail<Message>("actor_terminated", reason));
+    p.resolve(actorFail<Message>("ACTOR_STOPPED", reason));
   }
   pendingRequests.clear();
   for (const [, p] of pendingCapabilityOps) {
     if (p.timer) clearTimeout(p.timer);
-    p.resolve(actorFail<Capability | undefined>("actor_terminated", reason));
+    p.resolve(actorFail<Capability | undefined>("ACTOR_STOPPED", reason));
   }
   pendingCapabilityOps.clear();
   for (const [, p] of pendingStateOps) {
     if (p.timer) clearTimeout(p.timer);
-    p.resolve(actorFail<{ value?: unknown; keys?: readonly string[] }>("actor_terminated", reason));
+    p.resolve(actorFail<{ value?: unknown; keys?: readonly string[] }>("ACTOR_STOPPED", reason));
   }
   pendingStateOps.clear();
 }
@@ -539,7 +593,12 @@ async function handleInit(msg: WorkerInitPayload): Promise<void> {
   sab = (workerData as { sab: SharedArrayBuffer }).sab;
 
   if (msg.config.dataCache) {
-    Object.assign(globalThis, { dataCache: createDataCache(msg.config.dataCache) });
+    Object.assign(globalThis, {
+      dataCache: createDataCache(msg.config.dataCache),
+      __dataReply: (m: Message, data?: unknown) => {
+        if (m.id) postToMain({ type: "REPLY", id: m.id, data });
+      },
+    });
   }
 
   if (msg.file) {
@@ -595,7 +654,7 @@ async function handleSpawn(msg: WorkerSpawnPayload): Promise<void> {
   const fn = callback;
   const self = createActorSelf();
   const ctx = createActorContext();
-  const result = await safeTry(() => fn(self, msg.data, ctx));
+  const result = await safeTry(() => fn(self, msg.data as Message, ctx));
   if (result.isErr) postToMain({ type: "ERROR", error: result.error });
 }
 
@@ -635,7 +694,7 @@ async function deliverToCallback(data: unknown): Promise<void> {
   const fn = callback;
   const self = createActorSelf();
   const ctx = createActorContext();
-  const result = await safeTry(() => fn(self, data, ctx));
+  const result = await safeTry(() => fn(self, data as Message, ctx));
   if (result.isErr) postToMain({ type: "ERROR", error: result.error });
 }
 
@@ -677,8 +736,8 @@ function handleStateResult(msg: StateResultMessage): void {
   if (!pending) return;
   if (pending.timer) clearTimeout(pending.timer);
   pendingStateOps.delete(msg.requestId);
-  if (msg.error) pending.resolve(actorFail(msg.error.code, msg.error.message));
-  else pending.resolve(Ok({ value: msg.value, keys: msg.keys }));
+  if (msg.error) pending.resolve(actorFail(msg.error.category, msg.error.message));
+  else pending.resolve(Ok({ value: msg.value, keys: msg.keys }) as FutureResult<{ value?: unknown; keys?: readonly string[] }>);
 }
 
 function handleCapabilityResult(msg: CapabilityResultMessage): void {
@@ -686,8 +745,8 @@ function handleCapabilityResult(msg: CapabilityResultMessage): void {
   if (!pending) return;
   if (pending.timer) clearTimeout(pending.timer);
   pendingCapabilityOps.delete(msg.requestId);
-  if (msg.error) pending.resolve(actorFail<Capability | undefined>(msg.error.code, msg.error.message));
-  else pending.resolve(Ok(msg.capability));
+  if (msg.error) pending.resolve(actorFail<Capability | undefined>(msg.error.category, msg.error.message));
+  else pending.resolve(Ok(msg.capability) as FutureResult<Capability | undefined>);
 }
 
 function handleRequestResult(msg: RequestResultMessage): void {
@@ -697,14 +756,14 @@ function handleRequestResult(msg: RequestResultMessage): void {
   pendingRequests.delete(msg.requestId);
 
   if (msg.error) {
-    pending.resolve(actorFail<Message>(msg.error.code, msg.error.message));
+    pending.resolve(actorFail<Message>(msg.error.category, msg.error.message));
     return;
   }
   if (!msg.reply) {
-    pending.resolve(actorFail<Message>("delivery_failed", "request result missing reply"));
+    pending.resolve(actorFail<Message>("DELIVERY_FAILED", "Internal response missing reply payload"));
     return;
   }
-  pending.resolve(Ok({ msg: msg.reply.msg, data: msg.reply.data, from: msg.reply.from }));
+  pending.resolve(Ok({ msg: msg.reply.msg, data: msg.reply.data, from: msg.reply.from }) as FutureResult<Message>);
 }
 
 function handleChildSpawnError(msg: ChildSpawnErrorMessage): void {

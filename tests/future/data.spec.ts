@@ -1,18 +1,11 @@
 /**
- * Phase 8 — cluster data refs (bounded JSON cache, fetched over the cluster).
+ * Cluster data refs (bounded JSON cache, fetched over the cluster).
  */
 
 import { describe, expect, it } from "bun:test";
 import { createServer } from "node:net";
-import { createClusterGroup, createSupervisor, match } from "../../index";
-import type {
-  ActorAddress,
-  ActorSelf,
-  ClusterGroup,
-  DataRef,
-  Message,
-  Supervisor,
-} from "../../index";
+import { createCluster, createSupervisor, match } from "../../index";
+import type { Cluster, DataRef, Supervisor } from "../../index";
 
 const SECRET = "test-cluster-secret-value";
 const CLUSTER = "compute";
@@ -27,24 +20,24 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-function createSup(node: string, cluster?: ClusterGroup): Supervisor {
+function createSup(node: string, cluster?: Cluster): Supervisor {
   return createSupervisor({ node, cluster, maxActors: 32 });
 }
 
-async function stop(...parts: Array<Supervisor | ClusterGroup>): Promise<void> {
+async function stop(...parts: Array<Supervisor | Cluster>): Promise<void> {
   for (const part of parts) if ("shutdown" in part) await part.shutdown();
   for (const part of parts) if ("close" in part && "config" in part) await part.close();
 }
 
-async function linkedPair(policies?: Parameters<typeof createClusterGroup>[0]["policies"]) {
+async function linkedPair(policies?: Parameters<typeof createCluster>[0]["policies"]) {
   const [portA, portB] = [await freePort(), await freePort()];
-  const a = createClusterGroup({
+  const a = createCluster({
     name: CLUSTER,
     transport: { type: "socket.io", listen: { port: portA }, peers: { b: `ws://127.0.0.1:${portB}` } },
     auth: { secret: SECRET },
     policies,
   });
-  const b = createClusterGroup({
+  const b = createCluster({
     name: CLUSTER,
     transport: { type: "socket.io", listen: { port: portB }, peers: { a: `ws://127.0.0.1:${portA}` } },
     auth: { secret: SECRET },
@@ -54,8 +47,8 @@ async function linkedPair(policies?: Parameters<typeof createClusterGroup>[0]["p
   return { a, b };
 }
 
-async function soloCluster(policies?: Parameters<typeof createClusterGroup>[0]["policies"]) {
-  const cluster = createClusterGroup({
+async function soloCluster(policies?: Parameters<typeof createCluster>[0]["policies"]) {
+  const cluster = createCluster({
     name: CLUSTER,
     transport: { type: "socket.io", listen: { port: 0 } },
     auth: { secret: SECRET },
@@ -83,7 +76,7 @@ describe("local data refs", () => {
 
     const missing = await sup.data.get(put.value);
     expect(missing.isErr).toBe(true);
-    if (missing.isErr) expect(missing.error).toBe("data_not_found");
+    if (missing.isErr) expect(missing.category).toBe("DATA_NOT_FOUND");
 
     await stop(sup, cluster);
   });
@@ -97,26 +90,26 @@ describe("local data refs", () => {
     if (put.isOk) {
       const big = await sup.data.put({ blob: "x".repeat(200) });
       expect(big.isErr).toBe(true);
-      if (big.isErr) expect(big.error).toBe("delivery_failed");
+      if (big.isErr) expect(big.category).toBe("DELIVERY_FAILED");
 
       await wait(60);
       const expired = await sup.data.get(put.value);
       expect(expired.isErr).toBe(true);
-      if (expired.isErr) expect(expired.error).toBe("data_not_found");
+      if (expired.isErr) expect(expired.category).toBe("DATA_NOT_FOUND");
     }
 
     await stop(sup, cluster);
   });
 
-  it("works from an actor and a worker", async () => {
+  it("works from worker actors", async () => {
     const cluster = await soloCluster();
     const sup = createSup("a", cluster);
 
     const local = sup.spawn(async (self, _msg, ctx) => {
       const put = await ctx.data.put({ from: "local" });
-      if (!put.isOk) { self.emit("local", { ok: false }); return; }
+      if (!put.isOk) { self.send("local", { ok: false }); return; }
       const got = await ctx.data.get(put.value);
-      self.emit("local", { ok: got.isOk, data: got.isOk ? got.value : undefined });
+      self.send("local", { ok: got.isOk, data: got.isOk ? got.value : undefined });
     }, { name: "local-data" });
 
     const localResult = new Promise<{ ok: boolean; data?: unknown }>((resolve) => {
@@ -127,13 +120,13 @@ describe("local data refs", () => {
 
     const workerActor = sup.spawn(async (self, _msg, ctx) => {
       const put = await ctx.data.put({ from: "worker" });
-      if (!put.isOk) { self.emit("worker", { ok: false, code: put.error }); return; }
+      if (!put.isOk) { self.send("worker", { ok: false, category: put.category }); return; }
       const got = await ctx.data.get(put.value);
-      self.emit("worker", { ok: got.isOk, data: got.isOk ? got.value : undefined });
+      self.send("worker", { ok: got.isOk, data: got.isOk ? got.value : undefined });
     }, { name: "worker-data" });
 
-    const workerResult = new Promise<{ ok: boolean; data?: unknown; code?: string }>((resolve) => {
-      workerActor.subscribe((m) => { if (m.msg === "worker") resolve(m.data as { ok: boolean; data?: unknown; code?: string }); });
+    const workerResult = new Promise<{ ok: boolean; data?: unknown; category?: string }>((resolve) => {
+      workerActor.subscribe((m) => { if (m.msg === "worker") resolve(m.data as { ok: boolean; data?: unknown; category?: string }); });
     });
     workerActor.receive("go");
     expect(await workerResult).toEqual({ ok: true, data: { from: "worker" } });
@@ -159,7 +152,7 @@ describe("local data refs", () => {
     const sup = createSup("a");
     const result = await sup.data.put({ n: 1 });
     expect(result.isErr).toBe(true);
-    if (result.isErr) expect(result.error).toBe("cluster_mismatch");
+    if (result.isErr) expect(result.category).toBe("CLUSTER_MISMATCH");
     await sup.shutdown();
   });
 });
@@ -191,30 +184,30 @@ describe("remote data refs", () => {
     if (!put.isOk) return;
 
     const reader = supB.spawn((self, msg, ctx) => {
-      match(msg as { msg: string; data: { ref: DataRef } }, {
+      match(msg, {
         read: async (m) => {
-          const result = await ctx.data.get(m.data.ref);
-          self.emit("read", {
+          const result = await ctx.data.get((m.data as { ref: DataRef }).ref);
+          self.send("read", {
             ok: result.isOk,
             data: result.isOk ? result.value : undefined,
-            code: result.isErr ? result.error : undefined,
+            category: result.isErr ? result.category : undefined,
           });
         },
         _: () => {},
       });
     }, { name: "reader" });
 
-    const read = new Promise<{ ok: boolean; data?: unknown; code?: string }>((resolve) => {
-      reader.subscribe((m) => { if (m.msg === "read") resolve(m.data as { ok: boolean; data?: unknown; code?: string }); });
+    const read = new Promise<{ ok: boolean; data?: unknown; category?: string }>((resolve) => {
+      reader.subscribe((m) => { if (m.msg === "read") resolve(m.data as { ok: boolean; data?: unknown; category?: string }); });
     });
-    reader.receive({ msg: "read", data: { ref: put.value } });
+    reader.receive("read", { ref: put.value });
 
-    expect(await read).toEqual({ ok: true, data: { payload: 42 }, code: undefined });
+    expect(await read).toEqual({ ok: true, data: { payload: 42 }, category: undefined });
 
     await stop(supA, supB, a, b);
   });
 
-  it("returns data_not_found for unknown refs", async () => {
+  it("returns DATA_NOT_FOUND for unknown refs", async () => {
     const { a, b } = await linkedPair();
     const supA = createSup("a", a);
     const supB = createSup("b", b);
@@ -226,7 +219,7 @@ describe("remote data refs", () => {
     await supA.data.delete(put.value);
     const result = await supB.data.get(put.value);
     expect(result.isErr).toBe(true);
-    if (result.isErr) expect(result.error).toBe("data_not_found");
+    if (result.isErr) expect(result.category).toBe("DATA_NOT_FOUND");
 
     await stop(supA, supB, a, b);
   });

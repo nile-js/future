@@ -1,28 +1,10 @@
 # Diagnostics
 
-**Category:** Reference
-
-## Intent
-
-Document the diagnostics system in future: configuration options, available metrics, sampling, and zero-cost behavior when disabled.
-
-## Responsibilities
-
-- Configuration reference for all diagnostic options
-- Per-metric tracking toggles
-- Sampling via sampleRate
-- Zero-cost behavior when disabled
-- Per-actor diagnostics access
-- Supervisor-level diagnostics access
-
-## Non-Goals
-
-- Does not cover architecture or internals (see [Architecture](https://github.com/nile-js/future/blob/main/docs/architecture.md))
-- Does not cover supervision (see [Supervision](https://github.com/nile-js/future/blob/main/docs/supervision.md))
+Configure runtime metric collection, sampling, and inspect supervisor or per-actor diagnostics
 
 ## Configuration
 
-Diagnostics are configured when creating the supervisor:
+Enable diagnostics when creating a supervisor:
 
 ```typescript
 const supervisor = createSupervisor({
@@ -41,52 +23,42 @@ const supervisor = createSupervisor({
 });
 ```
 
-### Configuration Fields
+### Configuration fields
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `boolean` | `false` | Master switch. When false, produces a no-op collector. |
-| `sampleRate` | `number` | `1.0` | Gates tracking via `Math.random() < sampleRate`. Range 0.0 to 1.0. |
-| `track` | `object` | `{}` | Per-metric toggles. Omitted metrics are not collected. |
+| `enabled` | `boolean` | `false` | Master switch; disabled mode incurs zero collection overhead |
+| `sampleRate` | `number` | `1.0` | Fraction of events sampled, from `0.0` to `1.0` |
+| `track` | `object` | `{}` | Per-metric toggles; omitted metrics are not collected |
 
-### Track Options
+### Track options
 
 | Option | Type | Description |
 |---|---|---|
-| `actorLifetimes` | `boolean` | Actor start and stop timestamps |
+| `actorLifetimes` | `boolean` | Actor start and stop durations |
 | `startTimes` | `boolean` | Actor creation time |
 | `processLifetimes` | `boolean` | Worker thread uptime |
-| `writeQueueWait` | `boolean` | Box allocation wait time |
+| `writeQueueWait` | `boolean` | Shared memory box allocation wait time |
 | `writeQueueDepth` | `boolean` | Pending write queue length |
 | `messageLatency` | `boolean` | Send-to-receive latency |
-| `bufferUtilization` | `boolean` | Memory pool usage |
-| `heartbeatIntervals` | `boolean` | Time between heartbeats |
-| `resourceCallLatency` | `boolean` | Resource handler duration |
-| `authorizationEvents` | `boolean` | Granted versus denied reads |
+| `bufferUtilization` | `boolean` | Shared memory pool usage |
+| `heartbeatIntervals` | `boolean` | Time between actor heartbeats |
+| `resourceCallLatency` | `boolean` | Resource handler execution time |
+| `authorizationEvents` | `boolean` | Granted versus denied shared memory reads |
 | `inboxDepth` | `boolean` | Per-actor inbox queue size |
-| `refCountHistory` | `boolean` | Box reference count history |
+| `refCountHistory` | `boolean` | Shared memory box reference count history |
 
-## Sampling
+## Per-actor diagnostics
 
-The `sampleRate` field reduces diagnostic overhead at scale by sampling a fraction of events. It uses `Math.random() < sampleRate` to gate tracking. When a metric is omitted from `track`, it is not collected regardless of `sampleRate`.
-
-## Zero-Cost When Disabled
-
-When `diagnostics.enabled` is `false`, the diagnostics collector is a no-op. All method calls return immediately with no work performed. There is no memory allocation or performance impact.
-
-## Per-Actor Diagnostics
-
-Each actor exposes diagnostics via `actor.getDiagnostics()`:
+Call `actor.getDiagnostics()` to read live metrics for one actor. Returns `FutureResult<ActorDiagnostics>`:
 
 ```typescript
 const diag = actor.getDiagnostics();
 if (diag.isOk) {
-  console.log(diag.value.lifetimeMs);
-  console.log(diag.value.heartbeatCount);
+  println("Lifetime ms:", diag.value.lifetimeMs);
+  println("Heartbeats:", diag.value.heartbeatCount);
 }
 ```
-
-The `ActorDiagnostics` type:
 
 ```typescript
 type ActorDiagnostics = {
@@ -99,19 +71,19 @@ type ActorDiagnostics = {
 };
 ```
 
-## Supervisor-Level Diagnostics
+Calling `getDiagnostics()` on a stopped actor returns an `Err` with category `ACTOR_STOPPED`.
 
-The supervisor exposes aggregate diagnostics via `supervisor.getDiagnostics()`:
+## Supervisor diagnostics
+
+Call `supervisor.getDiagnostics()` for aggregate metrics across all actors and the shared memory pool:
 
 ```typescript
 const diag = supervisor.getDiagnostics();
 if (diag.isOk) {
-  console.log("Active actors:", diag.value.activeActors);
-  console.log("Pool utilization:", diag.value.memoryPool.utilization);
+  println("Active actors:", diag.value.activeActors);
+  println("Pool utilization:", diag.value.memoryPool.utilization);
 }
 ```
-
-The `SupervisorDiagnostics` type:
 
 ```typescript
 type SupervisorDiagnostics = {
@@ -133,4 +105,10 @@ type SupervisorDiagnostics = {
 };
 ```
 
-Optional fields are populated only when the corresponding `track` option is enabled.
+Optional metric fields appear only when enabled under `track`.
+
+## See Also
+
+- [Architecture](./architecture.md)
+- [Supervision](./supervision.md)
+- [Shared Memory](./shared-memory.md)

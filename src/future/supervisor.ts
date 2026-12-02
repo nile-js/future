@@ -2,17 +2,15 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
-import { Ok, Err, safeTry } from "slang-ts";
-import type { Result } from "slang-ts";
+import { Ok, safeTry } from "slang-ts";
 import { isFileSource } from "./wasm";
 import { createMemoryPool } from "./memory-pool";
 import { createPubSub, createMessageChannel } from "./pubsub";
 import { createResourceManager } from "./resource-manager";
-import { createActorRef } from "./actor";
+import { createActorRef, useSharedBox } from "./actor";
 import { createGroupManager } from "./group-manager";
 import { createDiagnosticsCollector } from "./diagnostics";
-import { match } from "./match-msg";
-import { actorErr, actorFail, actorOk, describeActorError } from "./errors";
+import { actorErr, actorFail, actorOk, toFutureError } from "./errors";
 import { DEFAULT_REQUEST_TIMEOUT_MS, clampRequestTimeout } from "./envelope";
 import { runFanOut } from "./fan-out";
 import { capabilityMatches, capabilityUsable, extendCapability } from "./capability";
@@ -21,38 +19,30 @@ import type {
   ActorAddress,
   ActorCallback,
   ActorConfig,
-  ActorContext,
   ActorDiagnostics,
-  ActorError,
-  ActorErrorCode,
   ActorGroup,
   ActorGroupConfig,
   ActorId,
   ActorRef,
-  ActorSelf,
-  ActorSendResult,
   ActorSource,
   BoxEntry,
   Capability,
   CapabilityConstraints,
   CapabilityNamespace,
   CapabilityOpMessage,
-  ChildMessage,
   ChainableReader,
-  CommitMessage,
-  ClusterGroup,
+  ChildMessage,
+  Cluster,
   ClusterRuntime,
+  CommitMessage,
   DataNamespace,
   DataOptions,
   DataRef,
   FanOutOptions,
-  StateNamespace,
-  StateOpMessage,
-  WorkerErrorMessage,
-  WorkerSendMessage,
-  WriteRequestMessage,
   FanOutReport,
   FmtType,
+  FutureError,
+  FutureResult,
   InboxEntry,
   InternalActorState,
   LinkMessage,
@@ -60,21 +50,25 @@ import type {
   MainToWorkerMessage,
   Message,
   MonitorMessage,
-  RemoteEnvelope,
   ReleaseMessage,
+  RemoteEnvelope,
   ReplyMessage,
-  RequestOptions,
   RequestToMessage,
   ResourceRequestMessage,
+  SendOptions,
   SendToMessage,
-  SpawnChildMessage,
-  TerminateChildMessage,
   ShareConfig,
+  SpawnChildMessage,
+  StateNamespace,
+  StateOpMessage,
   Supervisor,
   SupervisorConfig,
   SupervisorDiagnostics,
-  WorkerSpawnPayload,
+  TerminateChildMessage,
+  WorkerErrorMessage,
+  WorkerSendMessage,
   WorkerToMainMessage,
+  WriteRequestMessage,
 } from "./types";
 
 // ============================================================================
@@ -101,9 +95,10 @@ type WriteRequest = {
   readonly enqueuedAt: number;
 };
 
-// The hidden data actor's serialized body resolves this bare global inside its
-// worker. This declaration emits no code in the supervisor.
+// The hidden data actor's serialized body resolves these bare globals inside its
+// worker. These declarations emit no code in the supervisor.
 declare const dataCache: import("./data-cache").DataCache;
+declare const __dataReply: (m: Message, data?: unknown) => void;
 
 // ============================================================================
 // Supervisor factory
@@ -152,30 +147,30 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
   function createStateNamespace(address: ActorAddress): StateNamespace {
     const prefix = statePrefix(address);
-    const unavailable = <T>(): Result<T, ActorErrorCode> =>
-      actorFail<T>("store_unavailable", "persistence is not configured (SupervisorConfig.store)");
+    const unavailable = <T>(): FutureResult<T> =>
+      actorFail<T>("STORE_UNAVAILABLE", "Persistence is not configured (SupervisorConfig.store)");
     const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
     return Object.freeze({
       get: async (key: string) => {
         if (!stateStore) return unavailable<unknown>();
-        try { return Ok(stateStore.get(prefix + key)); } catch (error) { return actorFail("delivery_failed", message(error)); }
+        try { return Ok(stateStore.get(prefix + key)) as FutureResult<unknown>; } catch (error) { return actorFail("DELIVERY_FAILED", message(error)); }
       },
       set: async (key: string, value: unknown) => {
         if (!stateStore) return unavailable<void>();
-        try { stateStore.set(prefix + key, value); return Ok(undefined); } catch (error) { return actorFail<void>("delivery_failed", message(error)); }
+        try { stateStore.set(prefix + key, value); return actorOk(); } catch (error) { return actorFail<void>("DELIVERY_FAILED", message(error)); }
       },
       delete: async (key: string) => {
         if (!stateStore) return unavailable<void>();
-        try { stateStore.delete(prefix + key); return Ok(undefined); } catch (error) { return actorFail<void>("delivery_failed", message(error)); }
+        try { stateStore.delete(prefix + key); return actorOk(); } catch (error) { return actorFail<void>("DELIVERY_FAILED", message(error)); }
       },
       keys: async () => {
         if (!stateStore) return unavailable<readonly string[]>();
         try {
           const keys = stateStore.keys(prefix).map((key) => key.slice(prefix.length));
-          return Ok(keys);
+          return Ok(keys) as FutureResult<readonly string[]>;
         } catch (error) {
-          return actorFail<readonly string[]>("delivery_failed", message(error));
+          return actorFail<readonly string[]>("DELIVERY_FAILED", message(error));
         }
       },
     });
@@ -221,13 +216,13 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
   type PendingOutboundRequest = {
     readonly target: ActorAddress;
-    readonly resolve: (result: Result<Message, ActorErrorCode>) => void;
+    readonly resolve: (result: FutureResult<Message>) => void;
     readonly timer: ReturnType<typeof setTimeout>;
   };
   type PendingInboundRequest = {
     readonly targetId: ActorId;
     readonly reply: (data?: unknown) => void;
-    readonly fail: (error: ActorError) => void;
+    readonly fail: (error: FutureError) => void;
   };
   const outboundRequests = new Map<string, PendingOutboundRequest>();
   const inboundRequests = new Map<string, PendingInboundRequest>();
@@ -288,31 +283,29 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return { ok: false, message: `capability required for ${resource}.${method}` };
   }
 
-  function resolveCapabilityTarget(target: ActorRef | ActorAddress): Result<ActorId, ActorErrorCode> {
+  function resolveCapabilityTarget(target: ActorRef | ActorAddress): FutureResult<ActorId> {
     const address = toAddress(target);
     if (address.node !== nodeId) {
-      return actorFail<ActorId>("cluster_mismatch", "capabilities are local to a supervisor");
+      return actorFail<ActorId>("CLUSTER_MISMATCH", "Capabilities are local to a supervisor");
     }
     const targetId = addressToId.get(addressKey(address));
     if (!targetId) {
-      return actorFail<ActorId>("unknown_address", `Unknown actor address: ${address.node}/${address.actor}`);
+      return actorFail<ActorId>("UNKNOWN_ADDRESS", `Unknown actor address: ${address.node}/${address.actor}`);
     }
-    return Ok(targetId);
+    return Ok(targetId) as FutureResult<ActorId>;
   }
 
-  /** Hidden worker that serves this node's data cache over messages. */
+  /** Hidden worker that serves this node's data cache over internal messages. */
   function ensureDataActor(): ActorRef | undefined {
     if (!config.cluster) return undefined;
     if (dataActorRef) return dataActorRef;
 
-    // Use ctx.match, not the imported match: this body is serialized, and the
-    // built package is minified, so imported identifiers are not in worker scope.
     const callback: ActorCallback = (_self, msg, ctx) => {
-      ctx.match(msg as Message, {
+      ctx.match(msg, {
         __data_put: (m) => {
           const payload = m.data as { key?: unknown; value?: unknown; ttlMs?: unknown };
           if (typeof payload?.key !== "string") {
-            ctx.reply(m, { ok: false, error: "data put requires a key" });
+            __dataReply(m, { ok: false, error: "Data put requires a key" });
             return;
           }
           const result = dataCache.put(
@@ -320,22 +313,22 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
             payload.value,
             typeof payload.ttlMs === "number" ? payload.ttlMs : undefined,
           );
-          ctx.reply(m, result.ok ? { ok: true } : { ok: false, error: result.error });
+          __dataReply(m, result.ok ? { ok: true } : { ok: false, error: result.error });
         },
         __data_get: (m) => {
           const key = (m.data as { key?: unknown })?.key;
           if (typeof key !== "string") {
-            ctx.reply(m, { found: false });
+            __dataReply(m, { found: false });
             return;
           }
           const result = dataCache.get(key);
-          ctx.reply(m, result.found ? { found: true, value: result.value } : { found: false });
+          __dataReply(m, result.found ? { found: true, value: result.value } : { found: false });
         },
         __data_delete: (m) => {
           const key = (m.data as { key?: unknown })?.key;
-          ctx.reply(m, { deleted: typeof key === "string" ? dataCache.delete(key) : false });
+          __dataReply(m, { deleted: typeof key === "string" ? dataCache.delete(key) : false });
         },
-        _: (m) => ctx.reply(m, { ok: false, error: `unknown data op: ${m.msg}` }),
+        _: (m) => __dataReply(m, { ok: false, error: `Unknown data op: ${m.msg}` }),
       });
     };
 
@@ -357,7 +350,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return Object.freeze({
       put: async (value: unknown, options?: DataOptions) => {
         const target = dataTargetFor(from);
-        if (!target) return actorFail<DataRef>("cluster_mismatch", "data requires a cluster-bound supervisor and actor");
+        if (!target) return actorFail<DataRef>("CLUSTER_MISMATCH", "Data references require a cluster-bound supervisor and actor");
         const { actor } = target;
         const key = randomUUID();
         const result = await routeRequest(
@@ -365,47 +358,56 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
           { cluster: from.cluster!, node: nodeId, actor: actor.id },
           "__data_put",
           { key, value, ttlMs: options?.ttlMs },
-          { timeoutMs: 5000 },
+          5000,
         );
-        if (result.isErr) return actorFail<DataRef>(result.error, errorDetail(result));
+        if (result.isErr) {
+          const err = toFutureError(result);
+          return actorFail<DataRef>(err.category, err.message);
+        }
 
         const reply = result.value.data as { ok?: boolean; error?: string };
-        if (!reply?.ok) return actorFail<DataRef>("delivery_failed", reply?.error ?? "data put failed");
-        return Ok({ cluster: from.cluster!, node: nodeId, actor: actor.id, key });
+        if (!reply?.ok) return actorFail<DataRef>("DELIVERY_FAILED", reply?.error ?? "Could not store data value");
+        return Ok({ cluster: from.cluster!, node: nodeId, actor: actor.id, key }) as FutureResult<DataRef>;
       },
       get: async (ref: DataRef) => {
         if (!config.cluster || ref.cluster !== config.cluster.name) {
-          return actorFail<unknown>("cluster_mismatch", "data ref is not for this cluster");
+          return actorFail<unknown>("CLUSTER_MISMATCH", "Data reference is not for this cluster");
         }
         const result = await routeRequest(
           from,
           { cluster: ref.cluster, node: ref.node, actor: ref.actor },
           "__data_get",
           { key: ref.key },
-          { timeoutMs: 5000 },
+          5000,
         );
-        if (result.isErr) return actorFail<unknown>(result.error, errorDetail(result));
+        if (result.isErr) {
+          const err = toFutureError(result);
+          return actorFail<unknown>(err.category, err.message);
+        }
 
         const reply = result.value.data as { found?: boolean; value?: unknown };
-        if (!reply?.found) return actorFail<unknown>("data_not_found", `data key not found: ${ref.key}`);
-        return Ok(reply.value);
+        if (!reply?.found) return actorFail<unknown>("DATA_NOT_FOUND", `Data key not found: ${ref.key}`);
+        return Ok(reply.value) as FutureResult<unknown>;
       },
       delete: async (ref: DataRef) => {
         if (!config.cluster || ref.cluster !== config.cluster.name) {
-          return actorFail<void>("cluster_mismatch", "data ref is not for this cluster");
+          return actorFail<void>("CLUSTER_MISMATCH", "Data reference is not for this cluster");
         }
         const result = await routeRequest(
           from,
           { cluster: ref.cluster, node: ref.node, actor: ref.actor },
           "__data_delete",
           { key: ref.key },
-          { timeoutMs: 5000 },
+          5000,
         );
-        if (result.isErr) return actorFail<void>(result.error, errorDetail(result));
+        if (result.isErr) {
+          const err = toFutureError(result);
+          return actorFail<void>(err.category, err.message);
+        }
 
         const reply = result.value.data as { deleted?: boolean };
-        if (!reply?.deleted) return actorFail<void>("data_not_found", `data key not found: ${ref.key}`);
-        return Ok(undefined);
+        if (!reply?.deleted) return actorFail<void>("DATA_NOT_FOUND", `Data key not found: ${ref.key}`);
+        return actorOk();
       },
     });
   }
@@ -414,21 +416,27 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return Object.freeze({
       share: async (ref: Capability | string, to: ActorRef | ActorAddress) => {
         const record = heldCapability(actorId, ref);
-        if (!record) return actorFail<Capability>("auth_failed", "capability not held");
-        if (!record.cap.shareable) return actorFail<Capability>("auth_failed", "capability is not shareable");
+        if (!record) return actorFail<Capability>("AUTH_FAILED", "Capability not held");
+        if (!record.cap.shareable) return actorFail<Capability>("AUTH_FAILED", "Capability is not shareable");
         const target = resolveCapabilityTarget(to);
-        if (target.isErr) return actorFail<Capability>(target.error, errorDetail(target));
+        if (target.isErr) {
+          const err = toFutureError(target);
+          return actorFail<Capability>(err.category, err.message);
+        }
         const held = capabilityHolders.get(target.value) ?? new Set<string>();
         held.add(record.cap.id);
         capabilityHolders.set(target.value, held);
-        return Ok(record.cap);
+        return Ok(record.cap) as FutureResult<Capability>;
       },
       transfer: async (ref: Capability | string, to: ActorRef | ActorAddress) => {
         const record = heldCapability(actorId, ref);
-        if (!record) return actorFail<void>("auth_failed", "capability not held");
-        if (!record.cap.transferable) return actorFail<void>("auth_failed", "capability is not transferable");
+        if (!record) return actorFail<void>("AUTH_FAILED", "Capability not held");
+        if (!record.cap.transferable) return actorFail<void>("AUTH_FAILED", "Capability is not transferable");
         const target = resolveCapabilityTarget(to);
-        if (target.isErr) return actorFail<void>(target.error, errorDetail(target));
+        if (target.isErr) {
+          const err = toFutureError(target);
+          return actorFail<void>(err.category, err.message);
+        }
 
         const senderHeld = capabilityHolders.get(actorId);
         senderHeld?.delete(record.cap.id);
@@ -436,31 +444,29 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         const held = capabilityHolders.get(target.value) ?? new Set<string>();
         held.add(record.cap.id);
         capabilityHolders.set(target.value, held);
-        return Ok(undefined);
+        return actorOk();
       },
       extend: async (ref: Capability | string, constraints: CapabilityConstraints) => {
         const record = heldCapability(actorId, ref);
-        if (!record) return actorFail<Capability>("auth_failed", "capability not held");
+        if (!record) return actorFail<Capability>("AUTH_FAILED", "Capability not held");
 
         if (
           constraints.maxUses !== undefined
           && (!Number.isInteger(constraints.maxUses) || constraints.maxUses < 1)
         ) {
-          return actorFail<Capability>("auth_failed", "maxUses must be a positive integer");
+          return actorFail<Capability>("AUTH_FAILED", "maxUses must be a positive integer");
         }
 
         let derived: Capability;
         try {
           derived = extendCapability(record.cap, constraints);
         } catch (error) {
-          return actorFail<Capability>("auth_failed", error instanceof Error ? error.message : String(error));
+          return actorFail<Capability>("AUTH_FAILED", error instanceof Error ? error.message : String(error));
         }
 
-        // Debit the source budget so source + derived can never exceed what
-        // the source had left.
         if (record.remaining !== undefined) {
           const budget = record.remaining;
-          if (budget <= 0) return actorFail<Capability>("auth_failed", "capability has no uses remaining");
+          if (budget <= 0) return actorFail<Capability>("AUTH_FAILED", "Capability has no uses remaining");
           const maxUses = Math.min(constraints.maxUses ?? budget, budget);
           derived = Object.freeze({ ...derived, maxUses });
           record.remaining = budget - maxUses;
@@ -470,7 +476,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         const held = capabilityHolders.get(actorId) ?? new Set<string>();
         held.add(derived.id);
         capabilityHolders.set(actorId, held);
-        return Ok(derived);
+        return Ok(derived) as FutureResult<Capability>;
       },
     });
   }
@@ -639,22 +645,22 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   // ============================================================================
 
   /** Deliver a Tier 1 message into an actor's worker mailbox. */
-  function deliverToActor(targetId: ActorId, message: Message): ActorSendResult {
+  function deliverToActor(targetId: ActorId, message: Message): FutureResult<void> {
     const target = actors.get(targetId);
     if (!target || target.terminated) {
-      return actorErr("actor_terminated", `Actor terminated: ${message.msg}`);
+      return actorErr("ACTOR_STOPPED", `Actor is stopped: ${message.msg}`);
     }
 
     const channel = getChannelForActor(targetId);
     if (!channel) {
-      return actorErr("delivery_failed", `Actor has no delivery path: ${targetId}`);
+      return actorErr("DELIVERY_FAILED", `Actor has no delivery path: ${targetId}`);
     }
     const sent = safeTry(() => channel.send({ type: "MSG", data: message } as MainToWorkerMessage));
-    return sent.isErr ? actorErr("delivery_failed", sent.error) : actorOk();
+    return sent.isErr ? actorErr("DELIVERY_FAILED", sent.error) : actorOk();
   }
 
   /** Bind (once) and retain a cluster for this supervisor. */
-  function bindCluster(cluster: ClusterGroup | undefined): ClusterRuntime | undefined {
+  function bindCluster(cluster: Cluster | undefined): ClusterRuntime | undefined {
     if (!cluster) return undefined;
     const existing = boundClusters.get(cluster.name);
     if (existing) return existing;
@@ -666,7 +672,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return runtime;
   }
 
-  /** Inbound cluster envelope → node-local actor delivery (fire-and-forget). */
+  /** Inbound cluster envelope -> node-local actor delivery. */
   function handleRemoteEnvelope(envelope: RemoteEnvelope): void {
     if (envelope.to.node !== nodeId) return;
     const targetId = addressToId.get(addressKey(envelope.to));
@@ -674,72 +680,64 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     deliverToActor(targetId, { msg: envelope.msg, data: envelope.data, from: envelope.from });
   }
 
-  /**
-   * Route a directed message from `from` to `to`. Same-node targets stay local;
-   * clustered targets go through their cluster transport. Unclustered actors
-   * remain local-only, and cross-cluster sends are rejected.
-   */
+  /** Route a directed message from `from` to `to`. */
   async function routeSend(
     from: ActorAddress,
     to: ActorAddress,
     msg: string,
     data?: unknown,
-  ): Promise<ActorSendResult> {
+  ): Promise<FutureResult<void>> {
     if ((from.cluster ?? null) !== (to.cluster ?? null)) {
       return actorErr(
-        "cluster_mismatch",
-        `actors belong to different clusters: ${from.cluster ?? "local"} vs ${to.cluster ?? "local"}`,
+        "CLUSTER_MISMATCH",
+        `Actors belong to different clusters: ${from.cluster ?? "local"} vs ${to.cluster ?? "local"}`,
       );
     }
 
     if (to.node === nodeId) {
       const targetId = addressToId.get(addressKey(to));
       if (!targetId) {
-        return actorErr("unknown_address", `Unknown actor address: ${to.node}/${to.actor}`);
+        return actorErr("UNKNOWN_ADDRESS", `Unknown actor address: ${to.node}/${to.actor}`);
       }
       return deliverToActor(targetId, { msg, data, from });
     }
 
     if (!to.cluster) {
-      return actorErr("cluster_mismatch", "unclustered actors are local-only");
+      return actorErr("CLUSTER_MISMATCH", "Unclustered actors are local-only");
     }
     const cluster = boundClusters.get(to.cluster);
     if (!cluster) {
-      return actorErr("unknown_node", `cluster not bound: ${to.cluster}`);
+      return actorErr("UNKNOWN_NODE", `Cluster not bound: ${to.cluster}`);
     }
     return cluster.sendDirected({ from, to, msg, data });
   }
 
-  function errorDetail(result: { readonly raw?: unknown; readonly error: string }): string {
-    return describeActorError(result).message;
-  }
-
-  /** Request/response with the same routing rules as `routeSend`. */
+  /** Internal round-trip used only by cluster data references. */
   async function routeRequest(
     from: ActorAddress,
     to: ActorAddress,
     msg: string,
     data?: unknown,
-    options?: RequestOptions,
-  ): Promise<Result<Message, ActorErrorCode>> {
+    timeoutOverrideMs?: number,
+  ): Promise<FutureResult<Message>> {
     if ((from.cluster ?? null) !== (to.cluster ?? null)) {
       return actorFail<Message>(
-        "cluster_mismatch",
-        `actors belong to different clusters: ${from.cluster ?? "local"} vs ${to.cluster ?? "local"}`,
+        "CLUSTER_MISMATCH",
+        `Actors belong to different clusters: ${from.cluster ?? "local"} vs ${to.cluster ?? "local"}`,
       );
     }
-    const timeoutMs = clampRequestTimeout(options?.timeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
+    const timeoutMs = clampRequestTimeout(timeoutOverrideMs, DEFAULT_REQUEST_TIMEOUT_MS);
 
     if (to.node === nodeId) {
       const targetId = addressToId.get(addressKey(to));
       if (!targetId) {
-        return actorFail<Message>("unknown_address", `Unknown actor address: ${to.node}/${to.actor}`);
+        return actorFail<Message>("UNKNOWN_ADDRESS", `Unknown actor address: ${to.node}/${to.actor}`);
       }
-      return new Promise<Result<Message, ActorErrorCode>>((resolve) => {
+      return new Promise<FutureResult<Message>>((resolve) => {
         const id = randomUUID();
         const timer = setTimeout(() => {
           outboundRequests.delete(id);
-          resolve(actorFail<Message>("request_timeout", `request timed out: ${to.actor}`));
+          resolve(actorFail<Message>("SEND_TIMEOUT", `Timed out waiting for ${to.actor}`));
         }, timeoutMs);
         outboundRequests.set(id, { target: to, resolve, timer });
 
@@ -747,39 +745,40 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         if (delivery.isErr) {
           clearTimeout(timer);
           outboundRequests.delete(id);
-          resolve(actorFail<Message>(delivery.error, errorDetail(delivery)));
+          const err = toFutureError(delivery);
+          resolve(actorFail<Message>(err.category, err.message));
         }
       });
     }
 
     if (!to.cluster) {
-      return actorFail<Message>("cluster_mismatch", "unclustered actors are local-only");
+      return actorFail<Message>("CLUSTER_MISMATCH", "Unclustered actors are local-only");
     }
     const cluster = boundClusters.get(to.cluster);
     if (!cluster) {
-      return actorFail<Message>("unknown_node", `cluster not bound: ${to.cluster}`);
+      return actorFail<Message>("UNKNOWN_NODE", `Cluster not bound: ${to.cluster}`);
     }
 
     const reply = await cluster.requestDirected({ from, to, msg, data, timeoutMs });
     if (reply.isErr) {
-      return actorFail<Message>(reply.error, errorDetail(reply));
+      const err = toFutureError(reply);
+      return actorFail<Message>(err.category, err.message);
     }
-    return Ok({ msg: reply.value.msg, data: reply.value.data, from: reply.value.from });
+    return Ok({ msg: reply.value.msg, data: reply.value.data, from: reply.value.from }) as FutureResult<Message>;
   }
 
-  /** `ctx.reply` — resolves a local outbound request or an inbound transport request. */
+  /** Internal data-actor reply handler. */
   function handleActorReply(actorId: ActorId, id: string | undefined, data?: unknown): boolean {
     if (!id) return false;
 
     const outbound = outboundRequests.get(id);
     if (outbound) {
       const state = actors.get(actorId);
-      // Only the request target may answer.
       if (!state || addressKey(state.address) !== addressKey(outbound.target)) return false;
 
       clearTimeout(outbound.timer);
       outboundRequests.delete(id);
-      outbound.resolve(Ok({ msg: "reply", data, from: state.address }));
+      outbound.resolve(Ok({ msg: "reply", data, from: state.address }) as FutureResult<Message>);
       return true;
     }
 
@@ -791,15 +790,15 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return false;
   }
 
-  /** Inbound cluster request → local actor, awaiting `ctx.reply`. */
+  /** Inbound cluster request -> local hidden data actor. */
   function handleInboundRequest(
     envelope: RemoteEnvelope,
     reply: (data?: unknown) => void,
-    fail: (error: ActorError) => void,
+    fail: (error: FutureError) => void,
   ): (() => void) | void {
     const targetId = addressToId.get(addressKey(envelope.to));
     if (!targetId) {
-      fail({ code: "unknown_address", message: `Unknown actor address: ${envelope.to.node}/${envelope.to.actor}` });
+      fail({ category: "UNKNOWN_ADDRESS", message: `Unknown actor address: ${envelope.to.node}/${envelope.to.actor}` });
       return;
     }
 
@@ -824,7 +823,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     });
     if (delivery.isErr) {
       inboundRequests.delete(id);
-      fail({ code: delivery.error, message: errorDetail(delivery) });
+      fail(toFutureError(delivery));
       return;
     }
 
@@ -1093,17 +1092,23 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     SPAWN_CHILD: (_actorId, msg, channel) => {
       const request = msg as SpawnChildMessage;
       try {
-        const callbackString = request.callback;
-        const dangerousPatterns = [/\brequire\s*\(/, /\bprocess\b/, /\bglobalThis\b/, /\bimport\s*\(/, /\beval\s*\(/, /\bFunction\s*\(/];
-        if (dangerousPatterns.some((p) => p.test(callbackString))) {
-          throw new Error("Callback contains potentially dangerous code patterns");
-        }
-        const callback = new Function("return " + callbackString)() as ActorCallback;
-        if (typeof callback !== "function") throw new Error("Invalid callback: not a function");
-        // Children are workers. They inherit the spawner's cluster.
-        // (CHILD_MESSAGE routing + restricted refs assume a worker child.)
         const cluster = request.cluster ? boundClusters.get(request.cluster) : undefined;
-        const child = spawnActor(callback, { ...request.config, cluster });
+        let childSource: ActorSource;
+        if (request.file) {
+          childSource = { file: request.file };
+        } else if (request.callback) {
+          const callbackString = request.callback;
+          const dangerousPatterns = [/\brequire\s*\(/, /\bprocess\b/, /\bglobalThis\b/, /\bimport\s*\(/, /\beval\s*\(/, /\bFunction\s*\(/];
+          if (dangerousPatterns.some((p) => p.test(callbackString))) {
+            throw new Error("Callback contains potentially dangerous code patterns");
+          }
+          const callback = new Function("return " + callbackString)() as ActorCallback;
+          if (typeof callback !== "function") throw new Error("Invalid callback: not a function");
+          childSource = callback;
+        } else {
+          throw new Error("SPAWN_CHILD requires callback or file");
+        }
+        const child = spawnActor(childSource, { ...request.config, cluster });
         channel.send({
           type: "CHILD_SPAWNED",
           requestId: request.requestId,
@@ -1134,7 +1139,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         channel.send({
           type: "SEND_RESULT",
           requestId: request.requestId,
-          error: { code: "actor_terminated", message: "sender terminated" },
+          error: { category: "ACTOR_STOPPED", message: "Sender actor is stopped" },
         } as MainToWorkerMessage);
         return;
       }
@@ -1143,8 +1148,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       if (result.isOk) {
         channel.send({ type: "SEND_RESULT", requestId: request.requestId } as MainToWorkerMessage);
       } else {
-        const error = result.raw ?? { code: result.error, message: result.error };
-        channel.send({ type: "SEND_RESULT", requestId: request.requestId, error } as MainToWorkerMessage);
+        channel.send({ type: "SEND_RESULT", requestId: request.requestId, error: toFutureError(result) } as MainToWorkerMessage);
       }
     },
     REQUEST: async (actorId, msg, channel) => {
@@ -1154,14 +1158,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         channel.send({
           type: "REQUEST_RESULT",
           requestId: request.requestId,
-          error: { code: "actor_terminated", message: "sender terminated" },
+          error: { category: "ACTOR_STOPPED", message: "Sender actor is stopped" },
         } as MainToWorkerMessage);
         return;
       }
       checkLeases();
-      const result = await routeRequest(sender.address, request.to, request.msg, request.data, {
-        timeoutMs: request.timeoutMs,
-      });
+      const result = await routeRequest(sender.address, request.to, request.msg, request.data, request.timeoutMs);
       if (result.isOk) {
         channel.send({
           type: "REQUEST_RESULT",
@@ -1173,8 +1175,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
           },
         } as MainToWorkerMessage);
       } else {
-        const error = result.raw ?? { code: result.error, message: result.error };
-        channel.send({ type: "REQUEST_RESULT", requestId: request.requestId, error } as MainToWorkerMessage);
+        channel.send({ type: "REQUEST_RESULT", requestId: request.requestId, error: toFutureError(result) } as MainToWorkerMessage);
       }
     },
     REPLY: (actorId, msg) => {
@@ -1187,17 +1188,17 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       const send = (payload: {
         value?: unknown;
         keys?: readonly string[];
-        error?: ActorError;
+        error?: FutureError;
       }): void => {
         channel.send({ type: "STATE_RESULT", requestId: op.requestId, ...payload } as MainToWorkerMessage);
       };
 
       if (!state || state.terminated) {
-        send({ error: { code: "actor_terminated", message: "actor terminated" } });
+        send({ error: { category: "ACTOR_STOPPED", message: "Actor is stopped" } });
         return;
       }
       if (!stateStore) {
-        send({ error: { code: "store_unavailable", message: "persistence is not configured" } });
+        send({ error: { category: "STORE_UNAVAILABLE", message: "Persistence is not configured" } });
         return;
       }
 
@@ -1217,7 +1218,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       } catch (error) {
         send({
           error: {
-            code: "delivery_failed",
+            category: "DELIVERY_FAILED",
             message: error instanceof Error ? error.message : String(error),
           },
         });
@@ -1227,19 +1228,19 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       const op = msg as CapabilityOpMessage;
       const namespace = createCapabilityNamespace(actorId);
       let capability: Capability | undefined;
-      let failure: ActorError | undefined;
+      let failure: FutureError | undefined;
 
       if (op.op === "share") {
         const result = await namespace.share(op.capabilityId, op.to!);
         if (result.isOk) capability = result.value;
-        else failure = { code: result.error, message: errorDetail(result) };
+        else failure = toFutureError(result);
       } else if (op.op === "transfer") {
         const result = await namespace.transfer(op.capabilityId, op.to!);
-        if (result.isErr) failure = { code: result.error, message: errorDetail(result) };
+        if (result.isErr) failure = toFutureError(result);
       } else {
         const result = await namespace.extend(op.capabilityId, op.constraints ?? {});
         if (result.isOk) capability = result.value;
-        else failure = { code: result.error, message: errorDetail(result) };
+        else failure = toFutureError(result);
       }
 
       channel.send({
@@ -1406,12 +1407,18 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return createActorRef({
       id: actorId,
       address,
-      sendToWorker: (msg) => channel.send(msg),
+      deliverMessage: (msg, data) => {
+        checkLeases();
+        const from: ActorAddress = address.cluster
+          ? { cluster: address.cluster, node: nodeId, actor: MAIN_THREAD }
+          : MAIN_THREAD_ADDRESS;
+        return deliverToActor(actorId, { msg, data, from });
+      },
       subscribeToMessages: (fn) => {
         state.subscribers.add(fn);
         return () => state.subscribers.delete(fn);
       },
-      terminate: () => terminateActor(actorId),
+      stopActor: () => terminateActor(actorId),
       readFromBox: (msg: Message): ChainableReader | null => {
         return readReadyBox(msg, state.config.name);
       },
@@ -1492,12 +1499,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       if (addressKey(pending.target) === addressKey(state.address)) {
         clearTimeout(pending.timer);
         outboundRequests.delete(requestId);
-        pending.resolve(actorFail<Message>("actor_terminated", `request target terminated: ${state.address.actor}`));
+        pending.resolve(actorFail<Message>("ACTOR_STOPPED", `Target actor stopped: ${state.address.actor}`));
       }
     }
     for (const [requestId, pending] of [...inboundRequests]) {
       if (pending.targetId === actorId) {
-        pending.fail({ code: "actor_terminated", message: "request target terminated" });
+        pending.fail({ category: "ACTOR_STOPPED", message: "Target actor stopped" });
         inboundRequests.delete(requestId);
       }
     }
@@ -1545,53 +1552,61 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   function createGroup(groupConfig: ActorGroupConfig): ActorGroup {
     const groupState = groupManager.createGroup(groupConfig);
 
+    const read = (msg: Message): ChainableReader | null => {
+      if (!msg.handle) return null;
+      const entry = boxEntries[msg.handle.boxIndex];
+      if (!entry || entry.epoch !== msg.handle.epoch) return null;
+      if (entry.state !== "READY") return null;
+      entry.refCount++;
+      const leaseMs = defaultLeaseMs;
+      entry.expiresAt = Date.now() + leaseMs;
+      const raw = memoryPool.readBox(msg.handle.boxIndex);
+      const decoder = new TextDecoder();
+      const stripNulls = (bytes: Uint8Array): Uint8Array => {
+        let end = bytes.length;
+        while (end > 0 && bytes[end - 1] === 0) end--;
+        return bytes.subarray(0, end);
+      };
+      return {
+        json: () => JSON.parse(decoder.decode(stripNulls(raw))),
+        string: () => decoder.decode(stripNulls(raw)),
+        binary: () => new Uint8Array(raw),
+        cbor: () => { throw new Error("CBOR not implemented"); },
+        raw: () => new Uint8Array(raw),
+      };
+    };
+
+    const release = (handle: Lock): void => {
+      const entry = boxEntries[handle.boxIndex];
+      if (!entry || entry.epoch !== handle.epoch) return;
+      entry.refCount = Math.max(0, entry.refCount - 1);
+      if (entry.refCount <= 0) {
+        resetBoxEntry(handle.boxIndex);
+        serveWriteQueue();
+      }
+    };
+
+    const use = <R>(msg: Message, fn: (reader: ChainableReader) => R): FutureResult<R> =>
+      useSharedBox({ msg, read, release, fn });
+
     return {
       id: groupState.id,
-      spawn: (callback, options) => {
+      spawn: (source, options) => {
         const resolved: ActorConfig = {
           ...options,
           cluster: options?.cluster ?? groupConfig.cluster ?? config.cluster,
         };
-        const actor = spawnActor(callback, resolved);
-        groupManager.registerActor(groupState.id, actor.id, callback, resolved);
+        const actor = spawnActor(source, resolved);
+        groupManager.registerActor(groupState.id, actor.id, source, resolved);
         return actor;
       },
-      terminateAll: () => {
+      stopAll: () => {
         for (const actorId of [...groupState.actorIds]) terminateActor(actorId);
         groupManager.destroyGroup(groupState.id);
       },
-      read: (msg: Message): ChainableReader | null => {
-        if (!msg.handle) return null;
-        const entry = boxEntries[msg.handle.boxIndex];
-        if (!entry || entry.epoch !== msg.handle.epoch) return null;
-        if (entry.state !== "READY") return null;
-        entry.refCount++;
-        const leaseMs = defaultLeaseMs;
-        entry.expiresAt = Date.now() + leaseMs;
-        const raw = memoryPool.readBox(msg.handle.boxIndex);
-        const decoder = new TextDecoder();
-        const stripNulls = (bytes: Uint8Array): Uint8Array => {
-          let end = bytes.length;
-          while (end > 0 && bytes[end - 1] === 0) end--;
-          return bytes.subarray(0, end);
-        };
-        return {
-          json: () => JSON.parse(decoder.decode(stripNulls(raw))),
-          string: () => decoder.decode(stripNulls(raw)),
-          binary: () => new Uint8Array(raw),
-          cbor: () => { throw new Error("CBOR not implemented"); },
-          raw: () => new Uint8Array(raw),
-        };
-      },
-      release: (handle: Lock) => {
-        const entry = boxEntries[handle.boxIndex];
-        if (!entry || entry.epoch !== handle.epoch) return;
-        entry.refCount = Math.max(0, entry.refCount - 1);
-        if (entry.refCount <= 0) {
-          resetBoxEntry(handle.boxIndex);
-          serveWriteQueue();
-        }
-      },
+      read,
+      release,
+      use,
     };
   }
 
@@ -1599,13 +1614,13 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   // Diagnostics
   // ============================================================================
 
-  function getActorDiagnostics(actorId: ActorId): Result<ActorDiagnostics, string> {
+  function getActorDiagnostics(actorId: ActorId): FutureResult<ActorDiagnostics> {
     const state = actors.get(actorId);
-    if (!state) return Err(`Actor not found: ${actorId}`);
-    return Ok(diagCollector.buildActorDiagnostics(actorId, state));
+    if (!state) return actorFail<ActorDiagnostics>("UNKNOWN_ADDRESS", `Actor not found: ${actorId}`);
+    return Ok(diagCollector.buildActorDiagnostics(actorId, state)) as FutureResult<ActorDiagnostics>;
   }
 
-  function getSupervisorDiagnostics(): Result<SupervisorDiagnostics, string> {
+  function getSupervisorDiagnostics(): FutureResult<SupervisorDiagnostics> {
     const actorDiagnostics: ActorDiagnostics[] = [];
     for (const [actorId, state] of actors) {
       actorDiagnostics.push(diagCollector.buildActorDiagnostics(actorId, state));
@@ -1623,7 +1638,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       poolSize: memoryConfig.poolSize,
       boxesInUse,
       actors: actorDiagnostics,
-    }));
+    })) as FutureResult<SupervisorDiagnostics>;
   }
 
   // ============================================================================
@@ -1639,51 +1654,48 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       groupManager.registerActor(rootGroupState.id, actor.id, source, resolved);
       return actor;
     },
-    send: async (to, msg, data) => {
+    send: async (msg: string, data: unknown, options: SendOptions) => {
       checkLeases();
-      const target = toAddress(to);
+      if (!options?.to) {
+        return actorErr("INVALID_INPUT", "send() requires options.to");
+      }
+      const target = toAddress(options.to);
       const from: ActorAddress = target.cluster
         ? { cluster: target.cluster, node: nodeId, actor: MAIN_THREAD }
         : MAIN_THREAD_ADDRESS;
       return routeSend(from, target, msg, data);
     },
-    request: async (to, msg, data, options) => {
-      checkLeases();
-      const target = toAddress(to);
-      const from: ActorAddress = target.cluster
-        ? { cluster: target.cluster, node: nodeId, actor: MAIN_THREAD }
-        : MAIN_THREAD_ADDRESS;
-      return routeRequest(from, target, msg, data, options);
-    },
     data: createDataNamespace(MAIN_DATA_ADDRESS),
-    fanOut: <R>(
-      targets: readonly (ActorRef | ActorAddress)[],
-      msg: string,
-      options?: FanOutOptions<R>,
-    ): Promise<FanOutReport<R>> =>
-      runFanOut<R>({
-        targets,
+    fanOut: (msg: string, data: unknown, options: FanOutOptions): Promise<FanOutReport> =>
+      runFanOut({
+        data,
         options,
-        request: (target, data) => {
+        send: (target, payload) => {
           checkLeases();
           const targetAddress = toAddress(target);
           const from: ActorAddress = targetAddress.cluster
             ? { cluster: targetAddress.cluster, node: nodeId, actor: MAIN_THREAD }
             : MAIN_THREAD_ADDRESS;
-          return routeRequest(from, targetAddress, msg, data, { timeoutMs: options?.timeoutMs });
+          return routeSend(from, targetAddress, msg, payload);
         },
       }),
     createGroup,
-    terminateActor,
+    stop: (target: ActorId | ActorAddress | ActorRef) => {
+      if (typeof target === "object" && "address" in target) {
+        terminateActor(target.address);
+      } else {
+        terminateActor(target);
+      }
+    },
     shutdown: async () => {
       for (const [actorId] of actors) terminateActor(actorId, "shutdown");
       for (const pending of outboundRequests.values()) {
         clearTimeout(pending.timer);
-        pending.resolve(actorFail<Message>("actor_terminated", "supervisor shutdown"));
+        pending.resolve(actorFail<Message>("ACTOR_STOPPED", "Supervisor shut down"));
       }
       outboundRequests.clear();
       for (const pending of inboundRequests.values()) {
-        pending.fail({ code: "actor_terminated", message: "supervisor shutdown" });
+        pending.fail({ category: "ACTOR_STOPPED", message: "Supervisor shut down" });
       }
       inboundRequests.clear();
       await resourceManager.releaseAll();

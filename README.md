@@ -1,18 +1,14 @@
 # Future
 
-High-performance actor and task primitives for Typescript, inspired by Erlang
+Erlang-inspired actors, isolates, and supervision for TypeScript on Bun.
 
 ## Why Future?
 
-Imagine you have a function that processes a file. It works. Then one day it hangs, not crashes, not throws, just sits there consuming memory and holding connections. The event loop is frozen. Your server stops responding. And `AbortController` will not save you; it just stops you from waiting while the code keeps running in the background, you basically just ignore to wait for the results, the execution continues.
+A function hangs in standard JavaScript. It does not crash or throw, it simply sits there holding memory and freezing your event loop. `AbortController` stops your code from waiting, while the work keeps running in the background.
 
-In a standard JavaScript runtime, you have no way to stop it. No way to reclaim the memory. No way to know what went wrong. You restart the process and hope it does not happen again.
+Future gives each actor its own worker thread, mailbox, heap, and lifecycle. When an actor hangs, you call `stop()`. The thread ends immediately, memory is reclaimed, and the rest of your system keeps running.
 
-Future changes this. Every actor runs in its own worker thread with its own mailbox, heap, and lifecycle. If it hangs, you kill it on demand like a trigger, the thread dies, memory is freed, and the rest of your system keeps running. You can do this from anywhere: a timeout, a user action, a monitoring signal. The actor stops, resources clean up, and nothing else is affected. When work needs an OS process boundary, declare it with `createVm` instead.
-
-Future makes sure the actors are light and pretty optimized so the system doesn't become so memory hungry and we lose the benefits of doing all this to begin with. This is achieved via 2 tier communication mechanisms between actors where 1 is lighter and default and 2 is zero copy shared immuatable memory strategy which maximum optimization and control and predictable scaling.
-
-The core promise is: **future brings battle tested erlang fault tolerence, self healing and concurrency to javascript so you can run anything, kill it anytime, clean up automatically and restart on failure without dealing with underlying complexity**.
+For untrusted code or other languages, `createWasm` runs JavaScript, Python, or compiled `.wasm` binaries inside a locked-down WebAssembly sandbox, and `createVm` isolates code in its own OS process. All three share the same message-driven handle: `receive`, `subscribe`, and `stop`.
 
 ## Install
 
@@ -20,7 +16,7 @@ The core promise is: **future brings battle tested erlang fault tolerence, self 
 bun add @nilejs/future
 ```
 
-For WASM isolates (`createWasm`), also install the optional peer package:
+For WebAssembly isolates (`createWasm`), install the optional peer package:
 
 ```bash
 bun add @wasmer/sdk
@@ -28,22 +24,27 @@ bun add @wasmer/sdk
 
 Requires Bun 1.4.5 or newer. TypeScript 7 is the development toolchain; TypeScript 5.9.3 or newer is supported as a peer.
 
-## Execution model
+## Choose by what you want to solve
 
-An actor is a worker thread with its own mailbox, address, state, and lifecycle.
-The function you pass to `spawn` is the actor body. The runtime serializes it
-into the worker, owns the mailbox, and supervises it.
-
-Actor state moves through messages and `self`/`ctx`. The body cannot capture
-outer variables; worker serialization removes them. Keep state in the message or
-context.
-
-One supervisor is one cluster node. `maxActors` is its worker budget, one of
-`2`, `4`, `8`, `16`, or `32`, defaulting to the machine's usable parallelism
-rounded up to that set. Run more clusters by creating more supervisor nodes.
-
-When work needs an OS process boundary, declare it with `createVm`. The isolation
-level is fixed at spawn; moving to a stricter level means a new declaration.
+| If you want to... | Use |
+|---|---|
+| Run work you can stop at any time | `createSupervisor().spawn(handler)` |
+| Send a message into an actor and get an immediate delivery result | `actor.receive("tag", data)` |
+| Listen for messages an actor sends out | `actor.subscribe(fn)` |
+| Deliver to a specific actor by handle or address | `ctx.send("tag", data, { to })` or `supervisor.send("tag", data, { to })` |
+| Dispatch work across many actors with bounded concurrency | `supervisor.fanOut("tag", data, { to, dataFor, concurrency })` |
+| Share large buffers or payloads locally with zero copy | `ctx.write("tag", data, { share })` and `actor.use(msg, fn)` |
+| Match `Message`, `Result`, or `Option` with one function | `match(value, handlers)` |
+| Isolate untrusted JS, Python, or `.wasm` with deny-by-default permissions | `createWasm(source, options)` |
+| Run untrusted JS in a separate OS process | `createVm(source)` |
+| Load an actor, VM, or WASM handler from a file | `{ file: "./handler.ts" }` |
+| Connect actors across machines over Socket.IO or HTTP | `createCluster(config)` |
+| Pass large JSON values across a cluster by reference | `supervisor.data.put(value)` and `ctx.data.get(ref)` |
+| Restart crashed actors automatically with backoff | `supervisor.createGroup({ strategy, retry })` |
+| Restrict which host services an actor may call | `resources` + `createCapability(...)` |
+| Run named async work inside an actor | `ctx.task(name, executor, options)` |
+| Run periodic, delayed, or cron work | `createScheduler()` |
+| Keep actor state across restarts | `createStore({ path })` + `ctx.state` |
 
 ## One actor
 
@@ -53,9 +54,12 @@ import { createSupervisor, match, println } from "@nilejs/future";
 const supervisor = createSupervisor();
 
 const greeter = supervisor.spawn((self, msg) => {
-  match(msg as { msg: string; data?: { name: string } }, {
-    greet: (m) => self.emit("greeted", { text: `hi ${m.data?.name}` }),
-    _: (m) => self.emit("error", { reason: m.msg }),
+  match(msg, {
+    greet: (m) => {
+      const { name } = m.data as { name: string };
+      self.send("greeted", { text: `hi ${name}` });
+    },
+    _: (m) => self.send("error", { reason: m.msg }),
   });
 }, { name: "greeter" });
 
@@ -66,108 +70,133 @@ greeter.subscribe((msg) => {
   });
 });
 
-greeter.receive({ msg: "greet", data: { name: "Ada" } });
+const ack = greeter.receive("greet", { name: "Ada" });
+if (ack.isErr) {
+  println(ack.category, ack.error);
+}
 ```
 
-Actors run in worker threads. The body receives each message with `self` and
-`ctx`. Results leave through `self.emit` or a reply.
+Every call follows one shape: `fn(msg, data?, options?)`.
 
-## At a glance
-
-| Feature | What it gives you |
-|---|---|
-| Worker actors | One worker thread per actor. The default |
-| WASM isolates | Sandboxed JS, Python, or compiled `.wasm` with deny-by-default permissions |
-| OS process VMs | The same body declared in a separate process for code you cannot trust |
-| Actor caps | `2`, `4`, `8`, `16`, or `32` workers per supervisor node |
-| Clusters | Connect runtimes over Socket.IO or HTTP |
-| Tier 1 messages | Small JSON signals and directed messages |
-| Tier 2 shared memory | Zero-copy immutable payloads for large data, local to one runtime |
-| Requests | One reply with a timeout |
-| Fan-out | One request per target, results and reduction at the originator |
-| Supervision | Restart strategies, retries, links, monitors |
-| Resources | Validated calls to databases, APIs, and filesystems |
-| Capabilities | Narrow resource authority, share, transfer, extend |
-| Tasks | Named computations inside an actor, settle as messages |
-| Scheduling | Interval, one-time, and cron work |
-| Persistence | Durable actor state across restarts |
+- `actor.receive(msg, data?)` delivers a message into the actor and returns an immediate `FutureResult<void>` confirming whether it entered a live queue.
+- `self.send(msg, data?)` broadcasts out to subscribers.
+- `ctx.send(msg, data, { to })` delivers directly to another actor (including replying to `msg.from`).
+- `actor.subscribe(fn)` listens to messages sent out by the actor.
+- `actor.stop()` stops the actor immediately and reclaims its resources.
 
 ## Isolation levels
 
-| Level | Runs in | State boundary | Stop behavior |
+| Level | Runs in | Source | Stop behavior |
 |---|---|---|---|
-| Worker | Its own thread | Serialized body or `{ file }`; no outer variables | The thread stops, memory is reclaimed |
-| WASM | Sandboxed WebAssembly isolate | JS, Python, or `.wasm` binary; deny-by-default FS/net/env | Closing the isolate kills the guest and frees its sandbox |
-| VM | Its own OS process | Serialized body or `{ file }`; no outer variables | Closing the VM reclaims the process |
+| Worker (`supervisor.spawn`) | Dedicated worker thread | Callback or `{ file }` | Thread stops, shared boxes and tasks are reclaimed |
+| WASM (`createWasm`) | Sandboxed WebAssembly isolate | JS callback/file, Python string/file, or `.wasm` binary | Guest exits, sandbox and virtual files are freed |
+| VM (`createVm`) | Dedicated OS process | Callback or `{ file }` | Subprocess stops, OS reclaims memory |
 
-Every supervisor actor is a worker. Use `createWasm` for sandboxed JS, Python, or
-compiled WASI/WASIX code, and `createVm` when code needs an OS process boundary.
-All three accept `{ file: "./handler.ts" }` as an alternative to inline callbacks
-or strings.
+All three share the same handle methods (`receive`, `subscribe`, `stop`) and accept `{ file: "./path" }` as an alternative to inline code.
 
 ```typescript
-import { createVm, createWasm } from "@nilejs/future";
+import { createVm, createWasm, println } from "@nilejs/future";
 
-const vm = createVm(async (self, msg) => {
-  self.emit("result", { value: String(msg) });
+const vm = createVm(async (self, msg, ctx) => {
+  ctx.match(msg, {
+    transform: (m) => self.send("result", { value: String(m.data).toUpperCase() }),
+    _: (m) => self.send("error", { reason: m.msg }),
+  });
 });
 
 const py = createWasm({ file: "./workers/stats.py" }); // infers runtime: "python"
 
-vm.send("work");
-py.send({ msg: "stats", data: { values: [10, 20, 30] } });
-await vm.close();
-await py.close();
+vm.subscribe((m) => println("vm:", m.msg, m.data));
+py.subscribe((m) => println("py:", m.msg, m.data));
+
+vm.receive("transform", "hello");
+py.receive("stats", { values: [10, 20, 30] });
+
+await vm.stop();
+await py.stop();
 ```
 
-## Messaging
+## Messaging and shared memory
 
-Future has two message paths. Use Tier 1 for control and Tier 2 for large data.
+Future provides two message paths: lightweight JSON messages for control and cluster traffic, and zero-copy shared memory for large local payloads.
 
-### Tier 1: signals and directed messages
+### Directed messaging and reactive replies
 
-```typescript
-// Broadcast to subscribers
-self.emit("progress", { percent: 0.5 });
-
-// Deliver to one actor
-const sent = await ctx.send(other, "ping", { n: 1 });
-```
-
-Tier 1 messages are JSON, small, and work across a cluster. `self.emit` reaches
-subscribers. `ctx.send` delivers to one actor body.
-
-### Tier 2: shared memory
+Every message carries `msg.from`, the sender's address. To reply, send a message back to `msg.from`:
 
 ```typescript
-// Write once
-const written = await ctx.write({
-  msg: "report",
-  type: "json",
-  data: ctx.fmt.encode({ rows: 10_000 }),
-});
-if (written.isOk) self.emit("ready", { handle: written.value });
+const worker = supervisor.spawn(async (_self, msg, ctx) => {
+  await ctx.match(msg, {
+    double: async (m) => {
+      const { value } = m.data as { value: number };
+      await ctx.send("doubled", { value: value * 2 }, { to: m.from });
+    },
+    _: () => {},
+  });
+}, { name: "worker" });
 
-// Read in a receiving actor or on the main thread
-if (msg.handle) {
-  const report = ctx.read(msg)?.json();
-  ctx.release(msg.handle);
+const sent = await supervisor.send("double", { value: 21 }, { to: worker });
+if (sent.isErr) {
+  println(sent.category, sent.error);
 }
 ```
 
-Tier 2 payloads live in shared memory, are immutable after commit, and are free
-to read. They stay inside one runtime. Use them for buffers, documents, and
-model output read by actors on the same node.
+### Shared memory (Tier 2)
 
-## Remote actors
-
-Remote messaging is declared once with a cluster. After binding, `send` and
-`request` take the same actor handles on any node.
+`ctx.write(msg, data, options?)` auto-detects JSON, string, or binary payloads and writes them once into immutable shared memory. Read safely with `actor.use(msg, fn)` or `ctx.use(msg, fn)`, which always releases the memory box afterward:
 
 ```typescript
-import { createClusterGroup, createSupervisor } from "@nilejs/future";
+const analyzer = supervisor.spawn(async (self, msg, ctx) => {
+  const written = await ctx.write("report", { rows: 10_000 }, { share: "owner" });
+  if (written.isErr) {
+    self.send("error", { reason: written.error });
+  }
+});
 
-const compute = createClusterGroup({
+analyzer.subscribe((msg) => {
+  match(msg, {
+    report: (m) => {
+      const result = analyzer.use(m, (reader) => reader.json() as { rows: number });
+      if (result.isOk) {
+        println("Rows:", result.value.rows);
+      }
+    },
+    _: () => {},
+  });
+});
+
+analyzer.receive("run");
+```
+
+## Unified `match` and errors
+
+`match` works on `Message` objects, `slang-ts` `Result` (`Ok` / `Err`), and `Option` (`Some` / `None`) without import conflicts:
+
+```typescript
+import { match, println } from "@nilejs/future";
+
+const outcome = await supervisor.send("ping", { n: 1 }, { to: worker });
+
+match(outcome, {
+  Ok: () => println("Delivered"),
+  Err: (failed) => println(failed.category, failed.error),
+});
+```
+
+Every `FutureResult` failure carries:
+
+- `result.error` - a plain-language explanation you can log or surface directly
+- `result.category` - a stable `UPPER_SNAKE_CASE` string for branching (for example `UNKNOWN_ADDRESS`, `ACTOR_STOPPED`, `CLUSTER_MISMATCH`, `AUTH_FAILED`, `RATE_LIMITED`, `POOL_EXHAUSTED`, `ISOLATE_CLOSED`)
+- `result.raw` - the underlying cause object
+
+## Clusters and remote actors
+
+Declare a cluster once with `createCluster`. After binding a supervisor, group, or actor to it, `send` and `fanOut` use the same call shape locally and across nodes:
+
+```typescript
+import { createCluster, createSupervisor } from "@nilejs/future";
+
+const compute = createCluster({
   name: "compute",
   transport: {
     type: "socket.io",
@@ -180,14 +209,10 @@ const compute = createClusterGroup({
 const supervisor = createSupervisor({ node: "node-a", cluster: compute });
 const echo = supervisor.spawn(handler, { name: "echo" });
 
-await supervisor.send(echo, "ping", { n: 1 });
-const reply = await supervisor.request(echo, "work", { n: 2 }, { timeoutMs: 2000 });
+await supervisor.send("ping", { n: 1 }, { to: echo });
 ```
 
-You address actors already running in the other runtime. The same `send`,
-`request`, and `reply` calls work from the main thread or inside another actor.
-Use a secret of at least 16 bytes and terminate TLS in front of the transport.
-Tier 2 shared memory stays local. Remote payloads are JSON.
+Use a secret of at least 16 bytes and terminate TLS in front of the transport. Shared memory stays local to one runtime; remote payloads are JSON.
 
 ## Supervision
 
@@ -202,18 +227,17 @@ worker.link(dependency);
 watcher.monitor(worker);
 ```
 
-- `one-for-one` restarts the actor which failed.
+- `one-for-one` restarts only the actor which failed.
 - `one-for-all` restarts every actor in the group.
-- `rest-for-one` restarts the failed actor and the actors spawned after it.
-- A link ties two actors together. If either stops, the other stops.
+- `rest-for-one` restarts the failed actor and every actor spawned after it.
+- A link ties two actors together: when either stops, the other stops.
 - A monitor receives a `DOWN` message when the watched actor stops.
 
 A named actor keeps its address across a supervised restart.
 
 ## Resources and capabilities
 
-Resources let actors call services through a validated boundary. Capabilities
-limit which resource methods an actor may use.
+Resources expose validated main-thread services to actors. Capabilities restrict which resource methods an actor may call:
 
 ```typescript
 import { createCapability, createSupervisor } from "@nilejs/future";
@@ -234,13 +258,13 @@ const supervisor = createSupervisor({
 
 const readDb = createCapability({ resource: "db", methods: ["query"], maxUses: 100 });
 
-const reader = supervisor.spawn(async (self, msg, ctx) => {
+const reader = supervisor.spawn(async (self, _msg, ctx) => {
   const rows = await ctx.resources.db.query({ sql: "select 1" });
-  self.emit("rows", { rows });
+  self.send("rows", { rows });
 }, { name: "reader", capabilities: [readDb] });
 ```
 
-Enforcement is opt-in. Inside an actor you can pass authority on:
+Inside an actor, pass authority on explicitly:
 
 ```typescript
 await ctx.capabilities.share(readDb.id, other);     // both keep it
@@ -248,132 +272,95 @@ await ctx.capabilities.transfer(readDb.id, other);  // sender loses it
 const narrower = await ctx.capabilities.extend(readDb.id, { maxUses: 10 });
 ```
 
-Extension only narrows resource, methods, expiry, and uses. Capabilities apply to
-resources on one supervisor.
-
-## More building blocks
-
-- Requests: `supervisor.request(actor, "work", data, { timeoutMs })`, reply with `ctx.reply(m, data)`. See [Request and Response](https://github.com/nile-js/future/blob/main/docs/request-response.md).
-- Fan-out: `supervisor.fanOut(targets, "work", { dataFor, concurrency, reduce })`. See [Fan-out and Reduction](https://github.com/nile-js/future/blob/main/docs/fan-out.md).
-- Tasks: `ctx.task("name", executor)` starts a named computation and sends `task-settled` when it finishes. See [Tasks](https://github.com/nile-js/future/blob/main/docs/tasks.md).
-- Scheduling: `createScheduler().every(...)`, `at(...)`, and `cron(...)`. See [Scheduling](https://github.com/nile-js/future/blob/main/docs/scheduling.md).
-- Persistence: `createStore({ path })` enables `ctx.state`. See [Persistence](https://github.com/nile-js/future/blob/main/docs/persistence.md).
-- Data references: `supervisor.data.put(value)` returns a serializable `ref` for `ctx.data.get`. See [Data References](https://github.com/nile-js/future/blob/main/docs/data.md).
-
 ## API at a glance
 
 ```typescript
 // Supervisor
+const supervisor = createSupervisor(config);
 const actor = supervisor.spawn(callbackOrFile, { name, cluster, capabilities });
-await supervisor.send(actor, "msg", data);
-await supervisor.request(actor, "msg", data, { timeoutMs });
-await supervisor.fanOut(actors, "msg", options);
-await supervisor.data.put(value);
-supervisor.terminateActor(actor);
+const group = supervisor.createGroup({ strategy, retry, cluster });
+await supervisor.send(msg, data, { to });
+await supervisor.fanOut(msg, data, { to, dataFor, concurrency });
+await supervisor.data.put(value, { ttlMs });
+supervisor.stop(actorOrAddress);
 await supervisor.shutdown();
-
-// Isolates (VM & WASM)
-const vm = createVm(callbackOrFile);
-const wasm = createWasm(source, { runtime, permissions, files, timeoutMs });
-wasm.receive(fn);
-wasm.send(message);
-await wasm.close();
 
 // ActorRef
 actor.address;
-actor.receive(message);
-actor.subscribe(fn);
-actor.terminate();
+actor.receive(msg, data?);       // immediate FutureResult<void>
+actor.subscribe(fn);             // returns unsubscribe()
+actor.use(msg, fn);              // scoped Tier 2 read + release
+actor.read(msg);
+actor.release(handle);
 actor.link(other);
 actor.monitor(other);
-actor.read(message);
-actor.release(handle);
+actor.getDiagnostics();
+actor.stop();
 
-// Context
-self.emit(msg, data);
-await ctx.send(actor, msg, data);
-await ctx.request(actor, msg, data, options);
-ctx.reply(message, data);
-await ctx.write({ msg, type, data, share });
-ctx.read(message);
+// Inside an actor (self, msg, ctx)
+self.send(msg, data?);           // broadcast to subscribers
+await ctx.send(msg, data, { to });
+await ctx.fanOut(msg, data, { to, dataFor, concurrency });
+await ctx.write(msg, data, { type, share });
+ctx.use(msg, fn);
+ctx.read(msg);
 ctx.release(handle);
 ctx.resources.db.query(args);
 ctx.capabilities.share(capability, actor);
 ctx.task(name, executor, options);
-ctx.abortTask(name);
-ctx.spawn(callback);
-ctx.terminate();
+ctx.stopTask(name);
+ctx.state.get(key);
+ctx.data.get(ref);
+await ctx.spawn(callbackOrFile);
+ctx.match(value, handlers);
+ctx.stop();
+
+// Isolates (VM & WASM)
+const vm = createVm(callbackOrFile);
+const wasm = createWasm(source, { runtime, permissions, files, timeoutMs });
+wasm.receive(msg, data?);        // immediate FutureResult<void>
+wasm.subscribe(fn);              // returns unsubscribe()
+await wasm.stop();
 ```
 
-## Message shape
+## Constraints
 
-```typescript
-type Lock = { readonly boxIndex: number; readonly epoch: number };
-type ActorAddress = { readonly cluster?: string; readonly node: string; readonly actor: string };
+- Actor bodies cannot capture outer variables; state arrives through messages, `self`, or `ctx`.
+- Tier 2 shared memory stays inside one runtime; remote payloads are JSON.
+- Message data must be cloneable.
+- Bun 1.4 does not enforce a worker heap limit; use `createWasm` for sandboxed isolation or `createVm` for an OS memory boundary.
+- WASM isolates relay messages as JSON and anchor sandbox files inside `/workspace`.
+- Supervision events stay inside one supervisor.
 
-type Message = {
-  readonly msg: string;
-  readonly type?: "json" | "string" | "binary" | "cbor";
-  readonly data?: unknown;
-  readonly handle?: Lock;
-  readonly from: ActorAddress;
-  readonly id?: string;
-};
-```
+## Documentation
 
-`from` is filled in by the runtime. `handle` is present for Tier 2 payloads.
-`id` is present for request messages.
+Browse the full index in [docs/README.md](./docs/README.md), or jump directly to a guide:
 
-## Good fit
+- [Messaging](./docs/messaging.md): Universal `fn(msg, data?, options?)`, immediate results, reactive replies, error categories
+- [Architecture](./docs/architecture.md): Execution model, actor caps, memory pool, `slang-ts` integration
+- [Shared Memory](./docs/shared-memory.md): Zero-copy Tier 2 writes, `use()` scoped reads, sharing, leases
+- [Addressing](./docs/addressing.md): Stable actor addresses, directed sends, supervision by address
+- [Fan-out](./docs/fan-out.md): Dispatching across many actors with bounded concurrency
+- [Supervision](./docs/supervision.md): Restart strategies, groups, linking, monitoring, stopping
+- [WASM Isolates](./docs/wasm.md): Sandboxed JS, Python, and `.wasm` binaries with deny-by-default permissions
+- [Clusters and Transport](./docs/transport.md): Connecting runtimes over Socket.IO or HTTP
+- [Resources](./docs/resources.md): Validated main-thread service calls and cleanup hooks
+- [Capabilities](./docs/capabilities.md): Narrowing, sharing, transferring, and extending resource authority
+- [Tasks](./docs/tasks.md): Named async computations inside an actor
+- [Data References](./docs/data.md): Passing cached JSON values across a cluster by reference
+- [Scheduling](./docs/scheduling.md): Intervals, one-shot timers, and cron schedules
+- [Persistence](./docs/persistence.md): Durable actor state across restarts
+- [Diagnostics](./docs/diagnostics.md): Configuration, sampling, and runtime metrics
 
-- Agents and tool loops which may hang, with a stop action for any actor
-- Data pipelines where one stage must not block or break the others
-- Background work with retries, timeouts, and cleanup
-- Plugin or multi-tenant code which needs a separate process
+## Agent skill
+
+This package ships an agent guide at `skill/SKILL.md` (`node_modules/@nilejs/future/skill/SKILL.md`) covering APIs, error categories, and conventions for AI coding assistants.
 
 ## Benchmarks
 
 ```bash
 bun run bench
 ```
-
-The suite covers one message round trip, Tier 1 signal throughput, Tier 2
-write and read at several sizes, actor start time, and pool concurrency.
-Results depend on the machine. Close other heavy programs before running.
-
-## Constraints
-
-- Actor bodies cannot capture outer variables. State arrives through messages,
-  `self`, or `ctx`.
-- Tier 2 shared memory stays inside one runtime. Remote payloads are JSON.
-- Message data must be cloneable.
-- Resource methods declare input and output validation.
-- Requests are at most once. There are no automatic retries or offline queues.
-- Bun 1.4 does not enforce a worker heap limit. Use `createWasm` for sandboxed isolation or `createVm` for a hard OS memory boundary.
-- WASM isolates relay messages as JSON and anchor sandbox files inside `/workspace`.
-- Supervision events stay inside one supervisor.
-
-## Deep Dives
-
-- [Architecture](https://github.com/nile-js/future/blob/main/docs/architecture.md): Execution model, memory pool, state machine, performance
-- [Shared Memory](https://github.com/nile-js/future/blob/main/docs/shared-memory.md): Tier 2, write, read, release, leases
-- [Supervision](https://github.com/nile-js/future/blob/main/docs/supervision.md): Strategies, groups, linking, monitoring, termination
-- [Diagnostics](https://github.com/nile-js/future/blob/main/docs/diagnostics.md): Configuration, sampling, metrics
-- [Resources](https://github.com/nile-js/future/blob/main/docs/resources.md): Validated service calls and cleanup hooks
-- [Addressing](https://github.com/nile-js/future/blob/main/docs/addressing.md): Addresses, directed sends, supervision by address
-- [Request and Response](https://github.com/nile-js/future/blob/main/docs/request-response.md): Ask one actor for a result with a timeout
-- [Fan-out and Reduction](https://github.com/nile-js/future/blob/main/docs/fan-out.md): One request across many actors, reduce at the originator
-- [Tasks](https://github.com/nile-js/future/blob/main/docs/tasks.md): Named computations inside an actor
-- [Clusters and Transport](https://github.com/nile-js/future/blob/main/docs/transport.md): Connect runtimes over Socket.IO or HTTP
-- [Capabilities](https://github.com/nile-js/future/blob/main/docs/capabilities.md): Narrow resource authority, share, transfer, extend
-- [Data References](https://github.com/nile-js/future/blob/main/docs/data.md): Pass references to cached JSON values
-- [Scheduling](https://github.com/nile-js/future/blob/main/docs/scheduling.md): Timers and cron expressions
-- [Persistence](https://github.com/nile-js/future/blob/main/docs/persistence.md): Durable actor state across restarts
-- [WASM Isolates](https://github.com/nile-js/future/blob/main/docs/wasm.md): Sandboxed JS, Python, and `.wasm` binaries with opt-in permissions
-
-## Status
-
-Future is under active development. APIs may change as the library evolves.
 
 ## Contributing
 

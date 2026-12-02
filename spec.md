@@ -88,6 +88,12 @@ The design follows Erlang's message-passing model: immutable data, per-actor inb
   - Explicit list: Only specified actor IDs can read.
 * **Enforcement:** Supervisor checks `readers` set in `BoxEntry` on every `INBOX` delivery. Unauthorized read attempts are silently dropped.
 
+### ADR 009: Unified Reactive DX (`fn(msg, data?, options?)`, Symmetric Handles, Slang-Aligned Errors)
+
+* **Decision:** Standardize every messaging call on `fn(msg, data?, options?)`, make `ActorRef`, `Vm`, and `Wasm` share identical handle verbs (`receive`, `subscribe`, `stop`), remove the separate public `request`/`ctx.reply` API in favor of one reactive messaging model (`ctx.send(tag, data, { to: msg.from })` or `self.send(...)`), unify `match` across `Result`/`Option`/`Message`, add scoped Tier 2 `use(msg, fn)` with auto-release, auto-encode `ctx.write(msg, data, opts?)`, rename `createClusterGroup` to `createCluster`, and align `FutureResult` errors to `slang-ts` (human `.error` + `UPPER_SNAKE_CASE` `.category` + non-enumerable `.raw`).
+* **Why:** One consistent mental model eliminates API split-brain (`send` vs `emit` vs `ask`/`request` vs `receive`, `close` vs `terminate` vs `abortTask`, lowercase error codes on `.error` vs human messages). Every operation immediately returns a `FutureResult` acknowledging delivery or queuing; actor responses always flow back through the reactive messaging layer.
+* **Trade-off:** Internal cluster data references (`supervisor.data` / `ctx.data`) retain a private transport round-trip hidden inside the runtime so distributed cache fetches stay ergonomic without exposing a second public RPC primitive.
+
 ---
 
 ## 3. Technical Architecture
@@ -1603,18 +1609,18 @@ notifier.subscribe((msg) => {
 | Feature | Description |
 | --- | --- |
 | **Actor Isolation** | Worker threads, `createWasm` isolates (JS/Python/binary with deny-by-default permissions), and `createVm` OS processes. Inline bodies are serialized (no outer scope); `{ file }` sources load handler modules. |
-| **On-Demand Termination** | Any actor can be terminated from userland via `actor.terminate()` or `supervisor.terminateActor(idOrAddress)`. |
-| **Two-Tier Communication** | Tier 1: PubSub (signals, heartbeats, resource intents). Tier 2: Immutable SAB boxes (zero-copy data). |
+| **On-Demand Stop** | Any actor, VM, or WASM isolate stops immediately via `actor.stop()`, `vm.stop()`, `wasm.stop()`, `supervisor.stop(idOrAddress)`, `group.stopAll()`, or `ctx.stop()`. |
+| **Two-Tier Communication** | Tier 1: PubSub (`self.send`) and directed delivery (`ctx.send(msg, data, { to })`) with immediate `FutureResult` delivery acks. Tier 2: Immutable SAB boxes via `ctx.write(msg, data, opts?)` + scoped `use(msg, fn)`. |
 | **Memory Pool** | Fixed-size boxes (configurable `poolSize` and `boxSize`). Queue-based assignment. No CAS. |
 | **Immutable Data** | Boxes are READY (immutable) after commit. No READING state. Safe concurrent reads without synchronization. |
 | **Per-Actor Inbox** | Supervisor routes messages to actor inboxes. Inbox entries hold Lock references, not data copies. |
 | **Authorization** | `ShareConfig`: owner (default), group, linked, or explicit ActorId list. Enforced at inbox delivery. |
 | **Opportunistic Cleanup** | Calculate `expiresAt` on commit. Check and cleanup on any interaction. No setTimeout overhead. |
-| **Heartbeats** | Implicit on `self.emit()`, `ctx.write()`, `ctx.release()`. Explicit via `ctx.heartbeat()`. |
+| **Heartbeats** | Implicit on `self.send()`, `ctx.write()`, `ctx.release()`. Explicit via `ctx.heartbeat()`. |
 | **Resource Manager** | Proxy-based intent relay. Each resource has `release()` for cleanup. Zod schemas for input/output validation. |
 | **Supervision** | one-for-one, one-for-all, rest-for-one strategies with retry configuration. |
 | **Linking** | Bi-directional (`ctx.link`) or uni-directional (`ctx.monitor`). |
-| **Error Handling** | slang-ts Result types. Errors serialized across Tier 1. |
+| **Error Handling** | `FutureResult<T>` over `slang-ts` `Result`: human `.error`, stable `UPPER_SNAKE_CASE` `.category`, non-enumerable `.raw`. |
 | **Buffer & Serialization** | `ctx.fmt.alloc()`, `ctx.fmt.from()`, `ctx.fmt.encode/decode()` for zero-abstract buffer and serialization DX. |
 | **Testing** | Constraint, happy path, non-happy path, and edge case tests per feature. Key invariants enforced. |
 | **Diagnostics** | Configurable embedded metrics: actor lifetimes, write queue depth, buffer utilization, inbox depth, authorization events. |

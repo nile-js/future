@@ -33,9 +33,8 @@ export async function poolContention(): Promise<BenchResult> {
     timeouts: { defaultLeaseMs: 5000 },
   });
 
-  const actor = sup.spawn(async (self, _msg: unknown, ctx) => {
-    const data = ctx.fmt.encode({ ok: true });
-    await ctx.write({ msg: "data", type: "json", data, share: "owner" });
+  const actor = sup.spawn(async (_self, _msg, ctx) => {
+    await ctx.write("data", { ok: true });
   });
 
   // Warm up: confirm actor is responsive

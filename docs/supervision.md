@@ -1,158 +1,134 @@
 # Supervision
 
-**Category:** Guide
+Restart crashed actors with backoff, group related workers, link lifecycles, and watch for failures
 
-## Intent
+## Supervision strategies
 
-Document the supervision system in future: strategies, groups, linking, monitoring, child actor operations, termination guarantees, and auto-restart with backoff.
+When an actor crashes unexpectedly, its supervision group applies one of three strategies:
 
-## Responsibilities
-
-- Supervision strategies (one-for-one, one-for-all, rest-for-one)
-- Actor groups for scoped supervision policies
-- Bi-directional linking for dependent actors
-- Uni-directional monitoring for death notification
-- Child actor creation via `ctx.spawn()`
-- Termination guarantees and cleanup ordering
-- Auto-restart with configurable retry and backoff
-
-## Non-Goals
-
-- Does not cover shared memory or Tier 2 (see [Shared Memory](https://github.com/nile-js/future/blob/main/docs/shared-memory.md))
-- Does not cover the execution model (see [Architecture](https://github.com/nile-js/future/blob/main/docs/architecture.md))
-
-## Supervision Strategies
-
-When an actor crashes (not a clean shutdown), the supervisor applies the group's strategy:
-
-- **one-for-one:** Restart only the failed actor. Other actors in the group continue running. This is the default strategy.
-- **one-for-all:** Restart all actors in the group. The entire group is recreated from stored callbacks.
-- **rest-for-one:** Restart the failed actor and all actors that were spawned after it within the same group. Actors spawned before the failed actor continue running.
+- **`one-for-one` (default):** restart only the failed actor; other actors in the group keep running.
+- **`one-for-all`:** restart every actor in the group.
+- **`rest-for-one`:** restart the failed actor and every actor spawned after it in the same group.
 
 ```typescript
 const group = supervisor.createGroup({
   strategy: "rest-for-one",
-  retry: { max: 3, backoff: "exponential" },
+  retry: { max: 3, backoff: "exponential", delayMs: 100 },
 });
 ```
 
 ## Groups
 
-Every supervisor has an implicit root supervision group. Actors spawned directly with `supervisor.spawn()` register in this group.
-
-Additional groups are created with `supervisor.createGroup()`:
+Every supervisor has an implicit root group for actors spawned with `supervisor.spawn()`. Create dedicated groups with `supervisor.createGroup()` to isolate supervision policies or share a cluster binding:
 
 ```typescript
 const pipeline = supervisor.createGroup({
   strategy: "one-for-one",
   retry: { max: 5, backoff: "exponential", delayMs: 1000 },
 });
+
+const stage = pipeline.spawn(handler, { name: "stage-1" });
+pipeline.stopAll();
 ```
 
-Groups store original callbacks and configs for respawn. They provide scoped spawn and terminate operations:
+A named actor keeps its address across a supervised restart.
 
-```typescript
-const actor = pipeline.spawn(callback, { name: "stage-1" });
-pipeline.terminateAll();
-```
+## Auto-restart and backoff
 
-## Auto-Restart and Backoff
+Configure restart budgets with `retry`:
 
-When retry is configured, the group manager tracks restart attempts per actor:
+- `retry.max`: maximum restart attempts before stopping the whole group.
+- `retry.backoff`: `"exponential"`, `"linear"`, or `"fixed"`.
+- `retry.delayMs`: base delay in milliseconds (defaults to `100`).
 
-- `retry.max`: Maximum retry attempts before cascade failure
-- `retry.backoff`: Type of backoff, "exponential", "linear", or "fixed"
-- `retry.delayMs`: Base delay in milliseconds (default is implementation-specific)
-
-If the retry budget is exhausted, the entire group is terminated (cascade failure). If retry is not configured, actors are always restarted with no budget limit.
-
-```typescript
-const group = supervisor.createGroup({
-  strategy: "one-for-all",
-  retry: { max: 3, backoff: "exponential" },
-});
-```
+When the retry budget runs out, every actor in the group stops. Without `retry`, actors restart without a budget cap.
 
 ## Linking
 
-Linking creates a bi-directional suicide pact. When either linked actor dies, the other is terminated immediately. Termination cascades through the link graph.
+Linking ties two actors together symmetrically. When either actor stops, the other stops immediately, cascading through the link graph:
 
 ```typescript
 // Inside an actor body
 ctx.link(child);
 
-// On main thread
+// On the main thread
 actorA.link(actorB);
 ```
 
-Under the hood, `ctx.link()` adds each actor ID to the other's `linkedActors` set. On termination, all linked actors are recursively terminated with reason `linked_actor_died`.
-
 ## Monitoring
 
-Monitoring is uni-directional. The monitor receives a `DOWN` message when the monitored actor terminates, but the monitored actor is unaffected.
+Monitoring is one-way. The monitor receives a `DOWN` message when the watched actor stops, while the monitor stays alive:
 
 ```typescript
 // Inside an actor body
-ctx.monitor(child);              // ActorRef
-ctx.monitor(childAddress);       // or ActorAddress
+ctx.monitor(child);
+ctx.monitor(childAddress);
 
-// On main thread
-actorA.monitor(actorB);          // ActorRef
-actorA.monitor(actorB.address);  // or ActorAddress
+// On the main thread
+watcher.monitor(worker);
+watcher.monitor(worker.address);
 ```
 
-`link`, `monitor`, and `terminateActor` accept either a ref or an address, so an
-actor discovered by address can be supervised without its ActorRef.
+`link`, `monitor`, and `supervisor.stop` accept either an `ActorRef` or an `ActorAddress`.
 
-Subscribers receive a `DOWN` message:
+Handle `DOWN` on subscribers:
 
 ```typescript
-actor.subscribe((msg) => {
+watcher.subscribe((msg) => {
   match(msg, {
     DOWN: (m) => {
       const { address, reason } = m.data as { address: { node: string; actor: string }; reason: string };
-      console.log(`Actor ${address.node}/${address.actor} died: ${reason}`);
+      println(`Actor ${address.node}/${address.actor} stopped: ${reason}`);
     },
-    _: (m) => console.log("unknown message:", m.msg),
+    _: (m) => println("unknown message:", m.msg),
   });
 });
 ```
 
-## Child Actors
+## Child actors
 
-Inside an actor body, `ctx.spawn()` creates a child actor. The child receives a parent-child relationship with the spawning actor.
-
-Children are workers and inherit the spawner's cluster. A child ref is restricted: it can receive messages but cannot subscribe or read.
+An actor can spawn child actors with `ctx.spawn(source)` (inline callback or `{ file }`). Children inherit the parent's cluster binding:
 
 ```typescript
 const child = await ctx.spawn(async (selfChild, msgChild, ctxChild) => {
-  ctxChild.match(msgChild as { msg: string; data?: number }, {
-    task: (m) => selfChild.send("done", { value: (m.data as number) * 2 }),
+  ctxChild.match(msgChild, {
+    task: (m) => {
+      const { value } = m.data as { value: number };
+      selfChild.send("done", { value: value * 2 });
+    },
     _: (m) => selfChild.send("error", { reason: `unknown message: ${m.msg}` }),
   });
 });
 
-child.receive({ msg: "task", data: 21 });  // Send message to child
+child.receive("task", { value: 21 });
 ```
 
-The child `ActorRef` from `ctx.spawn()` has a limited API in the worker context: `receive()`, `terminate()`, `link()`, and `monitor()` work. `subscribe()`, `read()`, and `release()` throw `Not available in worker context`.
+Inside a worker, the returned child handle supports `receive()`, `stop()`, `link()`, and `monitor()`. Calling main-thread-only methods (`subscribe()`, `read()`, `release()`, `use()`) on a worker-held child handle throws.
 
-## Termination Guarantees
+## Stopping actors
 
-When an actor terminates, the following happens in order:
-
-1. **Worker thread killed:** `worker.terminate()` stops the thread immediately. No cleanup hooks run inside the worker. Pending async operations are abandoned.
-2. **Boxes force-released:** All shared memory boxes where the terminated actor is writer or reader are reset to FREE. Writer boxes are reclaimed immediately. Reader refs are decremented; boxes reaching zero refs are freed.
-3. **Inboxes cleared:** The actor's inbox queue is removed. Undelivered messages are discarded.
-4. **Linked actors terminated:** All actors linked via `ctx.link()` are recursively terminated with reason `linked_actor_died`. Termination cascades through the link graph.
-5. **Monitors notified:** All actors monitoring the terminated actor receive a `DOWN` message with the terminated actor's address and reason.
-6. **Write queue entries removed:** Pending write queue requests from the terminated actor are filtered out. Remaining queued writes are served.
-7. **Group manager notified:** If termination was not a clean shutdown, the group manager applies the supervision strategy (restart or cascade failure).
+Stop an actor from any side:
 
 ```typescript
-actor.terminate();                    // Main thread
-ctx.terminate();                      // Self-terminate inside actor
-supervisor.terminateActor(actor.id);  // Supervisor-level
+actor.stop();                  // Main thread via handle
+ctx.stop();                    // Inside the actor itself
+supervisor.stop(actor.id);     // Supervisor by ID or address
+group.stopAll();               // Every actor in a group
+await supervisor.shutdown();   // Whole supervisor and all resource release hooks
 ```
 
-This is true thread termination, not AbortController-style cancellation. AbortController ignores results while the execution continues in the background. Actor termination kills the thread immediately and cleans up resources.
+When an actor stops, we perform cleanup in order:
+
+1. End the worker thread immediately (pending async work is abandoned).
+2. Reclaim shared memory boxes owned or read by the actor.
+3. Discard pending inbox messages and queued writes from the actor.
+4. Stop any linked actors.
+5. Deliver a `DOWN` message to all monitors.
+6. Apply the group's restart strategy if the stop was caused by a crash.
+
+## See Also
+
+- [Architecture](./architecture.md)
+- [Addressing](./addressing.md)
+- [Tasks](./tasks.md)
+- [Shared Memory](./shared-memory.md)

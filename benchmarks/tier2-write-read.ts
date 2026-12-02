@@ -38,21 +38,16 @@ export async function tier2WriteRead(payloadSize: number): Promise<BenchResult> 
   });
 
   const data = "x".repeat(payloadSize);
-  const actor = sup.spawn(async (self, msg: unknown, ctx) => {
-    const encoded = ctx.fmt.encode({ text: (msg as { input: string }).input });
-    await ctx.write({ msg: "result", type: "json", data: encoded, share: "owner" });
+  const actor = sup.spawn(async (_self, msg, ctx) => {
+    await ctx.write("result", { text: (msg.data as { input: string }).input });
   });
 
   const result = await bench(`tier2: write+read ${payloadSize}B`, async () => {
     const promise = waitForHandleMessage(actor, "result");
-    actor.receive({ input: data });
+    actor.receive("work", { input: data });
     const msg = await promise;
 
-    const reader = actor.read(msg);
-    if (reader) {
-      reader.json();
-      actor.release(msg.handle!);
-    }
+    actor.use(msg, (reader) => reader.json());
   }, { warmup: 5, iterations: 20, rounds: 3 });
 
   await sup.shutdown();

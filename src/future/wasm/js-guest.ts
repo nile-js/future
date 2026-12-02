@@ -64,9 +64,10 @@ function shutdown(exitCode) {
 function createSelf() {
   return {
     id: wasmId,
-    emit: (msg, data) => {
-      if (isCancelled) return;
+    send: (msg, data) => {
+      if (isCancelled) return { type: "Err", error: "WASM isolate is stopped", category: "ISOLATE_CLOSED", isOk: false, isErr: true };
       writeFrame({ type: "SEND", msg: String(msg), ...(data !== undefined ? { data } : {}) });
+      return { type: "Ok", value: undefined, isOk: true, isErr: false };
     },
   };
 }
@@ -74,7 +75,7 @@ function createSelf() {
 function createCtx() {
   return {
     get isCancelled() { return isCancelled; },
-    terminate: () => {
+    stop: () => {
       if (isCancelled) return;
       writeFrame({ type: "CLOSED" });
       shutdown(0);

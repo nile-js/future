@@ -5,131 +5,122 @@ import type { VmMessage } from "../../src/future/types";
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-// ============================================================================
-// createVm — isolated subprocess for untrusted code
-// ============================================================================
-
 describe("createVm", () => {
   it("runs the callback in a subprocess and delivers messages both ways", async () => {
-    const vm = createVm(async (self, msg, ctx) => {
-      const input = msg as { input: string };
-      self.emit("echo", { text: input.input });
+    const vm = createVm(async (self, msg) => {
+      const input = msg.data as { input: string };
+      self.send("echo", { text: input.input });
     });
 
     const received = await new Promise<VmMessage>((resolve) => {
-      vm.receive((m) => {
+      vm.subscribe((m) => {
         if (m.msg === "echo") resolve(m);
       });
-      vm.send({ input: "hello vm" });
+      const ack = vm.receive("say", { input: "hello vm" });
+      expect(ack.isOk).toBe(true);
     });
 
     expect(received.msg).toBe("echo");
     expect((received.data as { text: string }).text).toBe("hello vm");
     expect(received.from).toBe(vm.id);
 
-    await vm.close();
+    await vm.stop();
   });
 
-  it("supports pattern matching inside the callback (runtime ergonomics)", async () => {
-    const vm = createVm(async (self, msg) => {
-      const m = msg as { msg: string; data?: { value: number } };
-      if (m.msg === "double") {
-        self.emit("result", { value: m.data!.value * 2 });
-      } else {
-        self.emit("unknown", { received: m.msg });
-      }
+  it("supports pattern matching inside the callback", async () => {
+    const vm = createVm(async (self, msg, ctx) => {
+      ctx.match(msg, {
+        double: (m) => self.send("result", { value: (m.data as { value: number }).value * 2 }),
+        _: (m) => self.send("unknown", { received: m.msg }),
+      });
     });
 
     const results: string[] = [];
-    const unsub = vm.receive((m) => {
+    const unsub = vm.subscribe((m) => {
       results.push(`${m.msg}:${JSON.stringify(m.data)}`);
     });
 
-    vm.send({ msg: "double", data: { value: 21 } });
-    vm.send({ msg: "whatever" });
+    vm.receive("double", { value: 21 });
+    vm.receive("whatever");
     await wait(200);
     unsub();
 
     expect(results).toContain('result:{"value":42}');
     expect(results).toContain('unknown:{"received":"whatever"}');
 
-    await vm.close();
+    await vm.stop();
   });
 
-  it("vm.send delivers to the callback; async callbacks are awaited", async () => {
-    const vm = createVm(async (self, msg, ctx) => {
-      const m = msg as { msg: string };
-      if (m.msg === "slow") {
+  it("vm.receive delivers to the callback; async callbacks are awaited", async () => {
+    const vm = createVm(async (self, msg) => {
+      if (msg.msg === "slow") {
         await new Promise((r) => setTimeout(r, 50));
-        self.emit("slow-done", { ok: true });
+        self.send("slow-done", { ok: true });
       }
     });
 
     const done = await new Promise<VmMessage>((resolve) => {
-      vm.receive((m) => {
+      vm.subscribe((m) => {
         if (m.msg === "slow-done") resolve(m);
       });
-      vm.send({ msg: "slow" });
+      vm.receive("slow");
     });
 
     expect((done.data as { ok: boolean }).ok).toBe(true);
-    await vm.close();
+    await vm.stop();
   });
 
-  it("close kills the subprocess; further sends are no-ops", async () => {
-    const vm = createVm(async (self, msg) => {
-      self.emit("pong");
+  it("stop kills the subprocess; further receive calls return Err(ISOLATE_CLOSED)", async () => {
+    const vm = createVm(async (self) => {
+      self.send("pong");
     });
 
     let received = false;
     await new Promise<void>((resolve, reject) => {
-      vm.receive(() => { received = true; resolve(); });
-      vm.send({ ping: true });
+      vm.subscribe(() => { received = true; resolve(); });
+      vm.receive("ping");
       setTimeout(() => reject(new Error("pong did not arrive")), 5000);
     });
     expect(received).toBe(true);
 
-    await vm.close();
-    vm.send({ ping: true }); // no-op after close
-    await wait(100);
-    expect(received).toBe(true); // nothing new arrived
+    await vm.stop();
+    const after = vm.receive("ping");
+    expect(after.isErr).toBe(true);
+    expect(after.category).toBe("ISOLATE_CLOSED");
   });
 
   it("rejects callbacks with dangerous patterns", async () => {
-    const vm = createVm(async (self, msg) => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const vm = createVm(async (self) => {
       const evil = require("child_process");
-      self.emit("should-not-reach");
+      void evil;
+      self.send("should-not-reach");
     });
 
-    // The subprocess rejects the callback at INIT and exits with an error
-    // message on stderr — the VM simply never becomes responsive.
     let received = false;
-    vm.receive(() => { received = true; });
-    vm.send({ go: true });
+    vm.subscribe(() => { received = true; });
+    vm.receive("go");
     await wait(300);
 
     expect(received).toBe(false);
-    await vm.close();
+    await vm.stop();
+    errSpy.mockRestore();
   });
 
   it("multiple VMs are independent subprocesses", async () => {
-    const vmA = createVm(async (self, msg) => {
-      self.emit("result", { from: "A" });
-    });
-    const vmB = createVm(async (self, msg) => {
-      self.emit("result", { from: "B" });
-    });
+    const vmA = createVm(async (self) => { self.send("result", { from: "A" }); });
+    const vmB = createVm(async (self) => { self.send("result", { from: "B" }); });
 
     const results: string[] = [];
-    const unsubA = vmA.receive((m) => {
+    const unsubA = vmA.subscribe((m) => {
       if (m.msg === "result") results.push((m.data as { from: string }).from);
     });
-    const unsubB = vmB.receive((m) => {
+    const unsubB = vmB.subscribe((m) => {
       if (m.msg === "result") results.push((m.data as { from: string }).from);
     });
 
-    vmA.send({ go: true });
-    vmB.send({ go: true });
+    vmA.receive("go");
+    vmB.receive("go");
     await wait(200);
     unsubA();
     unsubB();
@@ -137,116 +128,109 @@ describe("createVm", () => {
     expect(results).toContain("A");
     expect(results).toContain("B");
 
-    await vmA.close();
-    await vmB.close();
+    await vmA.stop();
+    await vmB.stop();
   });
 
   it("a hung vm subprocess cannot block the main process or other vms", async () => {
-    const hung = createVm(async (self, msg) => {
-      while (true) { /* spin forever — subprocess never yields */ }
+    const hung = createVm(async () => {
+      while (true) { /* spin forever */ }
     });
-    const healthy = createVm(async (self, msg) => {
-      self.emit("alive");
-    });
+    const healthy = createVm(async (self) => { self.send("alive"); });
 
     let mainTick = false;
     setTimeout(() => { mainTick = true; }, 50);
 
     const pong = new Promise<VmMessage>((resolve) => {
-      healthy.receive((m) => {
+      healthy.subscribe((m) => {
         if (m.msg === "alive") resolve(m);
       });
-      hung.send({ go: true }); // hangs the vm subprocess
-      healthy.send({ ping: true });
+      hung.receive("go");
+      healthy.receive("ping");
     });
 
     const msg = await pong;
-    await wait(150); // give the main-loop timer room to fire
+    await wait(150);
 
     expect(msg.msg).toBe("alive");
     expect(mainTick).toBe(true);
 
-    await hung.close();
-    await healthy.close();
+    await hung.stop();
+    await healthy.stop();
   });
 
-  it("an unexpected subprocess death (crash) is detected and marks the vm closed", async () => {
+  it("an unexpected subprocess death (crash) is detected and marks the vm stopped", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const vm = createVm(async (self, msg) => {
+    const vm = createVm(async () => {
       void Promise.reject(new Error("crash"));
     });
 
-    vm.send({ go: true });
+    vm.receive("go");
     await wait(500);
 
     expect(errSpy).toHaveBeenCalledWith(expect.stringContaining(`[vm ${vm.id}]`));
     expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("unexpectedly"));
 
-    expect(() => vm.send({ go: true })).not.toThrow();
-    await expect(vm.close()).resolves.toBeUndefined();
+    const after = vm.receive("go");
+    expect(after.isErr).toBe(true);
+    expect(after.category).toBe("ISOLATE_CLOSED");
+    await expect(vm.stop()).resolves.toBeUndefined();
     await wait(100);
     expect(errSpy).toHaveBeenCalledTimes(1);
 
     errSpy.mockRestore();
   });
 
-  it("ctx.terminate() closes the vm cleanly from inside", async () => {
+  it("ctx.stop() stops the vm cleanly from inside", async () => {
     const vm = createVm(async (self, msg, ctx) => {
-      const m = msg as { cmd: string };
-      if (m.cmd === "first") {
-        self.emit("before-terminate");
+      if (msg.msg === "first") {
+        self.send("before-stop");
       } else {
-        ctx.terminate();
+        ctx.stop();
       }
     });
 
     const received: string[] = [];
-    vm.receive((m) => received.push(m.msg as string));
+    vm.subscribe((m) => received.push(m.msg));
 
     const gotFirst = new Promise<void>((resolve) => {
-      vm.receive((m) => {
-        if (m.msg === "before-terminate") resolve();
-      });
+      vm.subscribe((m) => { if (m.msg === "before-stop") resolve(); });
     });
-    vm.send({ cmd: "first" });
+    vm.receive("first");
     await gotFirst;
 
-    vm.send({ cmd: "terminate" });
+    vm.receive("stop-now");
     await wait(300);
-    vm.send({ cmd: "first" });
+    vm.receive("first");
     await wait(200);
 
-    expect(received).toEqual(["before-terminate"]);
-    await expect(vm.close()).resolves.toBeUndefined();
+    expect(received).toEqual(["before-stop"]);
+    await expect(vm.stop()).resolves.toBeUndefined();
   });
 
-  it("a callback runtime error is surfaced and closes the vm", async () => {
+  it("a callback runtime error is surfaced and stops the vm", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const vm = createVm(async (self, msg) => {
+    const vm = createVm(async () => {
       throw new Error("boom in vm");
     });
 
     const received: string[] = [];
-    vm.receive((m) => received.push(m.msg as string));
+    vm.subscribe((m) => received.push(m.msg));
 
-    vm.send({ go: true });
+    vm.receive("go");
     await wait(400);
 
     expect(errSpy).toHaveBeenCalledWith(expect.stringContaining(`[vm ${vm.id}]`));
     expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("boom in vm"));
 
-    vm.send({ go: true });
+    expect(vm.receive("go").isErr).toBe(true);
     await wait(100);
     expect(received).toHaveLength(0);
 
-    await expect(vm.close()).resolves.toBeUndefined();
+    await expect(vm.stop()).resolves.toBeUndefined();
     errSpy.mockRestore();
   });
 });
-
-// ============================================================================
-// resourceLimits — per-worker heap caps
-// ============================================================================
 
 describe("resourceLimits", () => {
   it("accepts default resourceLimits config without breaking actors", async () => {
@@ -257,7 +241,7 @@ describe("resourceLimits", () => {
     });
 
     const actor = sup.spawn(async (self) => {
-      self.emit("ok", { data: "hello" });
+      self.send("ok", { data: "hello" });
     });
 
     const msg = await new Promise<VmMessage>((resolve) => {
@@ -280,7 +264,7 @@ describe("resourceLimits", () => {
     });
 
     const actor = sup.spawn(async (self) => {
-      self.emit("ok", { data: "custom" });
+      self.send("ok", { data: "custom" });
     });
 
     const msg = await new Promise<VmMessage>((resolve) => {

@@ -1,7 +1,6 @@
 /**
- * Cluster groups — transport, auth, and policies for remote actors.
- * Declare one on a supervisor, supervision group, or actor. Both transports
- * (Socket.IO, HTTP POST) carry the same zod-validated, HMAC-signed envelope.
+ * Clusters — transport, authentication, and policies for remote actors.
+ * Declare once with `createCluster` and bind to a supervisor, group, or actor.
  * @module cluster
  */
 
@@ -11,18 +10,18 @@ import { Server as SocketServer } from "socket.io";
 import type { Socket as ServerSocket } from "socket.io";
 import { io as ioClient } from "socket.io-client";
 import type { Socket as ClientSocket } from "socket.io-client";
+import { Ok } from "slang-ts";
 import type {
   ActorAddress,
-  ActorErrorCode,
-  ActorSendResult,
   ClusterConfig,
   ClusterRuntime,
+  FutureError,
+  FutureErrorCategory,
+  FutureResult,
   RemoteActorAddress,
   RemoteEnvelope,
 } from "./types";
-import { Ok } from "slang-ts";
-import type { Result } from "slang-ts";
-import { actorErr, actorFail, actorOk } from "./errors";
+import { actorErr, actorFail, actorOk, toFutureError } from "./errors";
 import {
   DEFAULT_MAX_MESSAGE_BYTES,
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -49,12 +48,12 @@ const REPLAY_WINDOW_MS = 60_000;
 type InboundRequestHandler = (
   envelope: RemoteEnvelope,
   reply: (data?: unknown) => void,
-  fail: (error: { readonly code: ActorErrorCode; readonly message: string }) => void,
+  fail: (error: FutureError) => void,
 ) => (() => void) | void;
 
 type Transport = {
-  readonly send: (envelope: RemoteEnvelope) => Promise<ActorSendResult>;
-  readonly request: (envelope: RemoteEnvelope) => Promise<Result<unknown, ActorErrorCode>>;
+  readonly send: (envelope: RemoteEnvelope) => Promise<FutureResult<void>>;
+  readonly request: (envelope: RemoteEnvelope) => Promise<FutureResult<unknown>>;
   readonly close: () => Promise<void>;
   readonly ready: () => Promise<{ readonly port?: number }>;
 };
@@ -69,37 +68,33 @@ type TransportParams = {
   readonly getLocalNode: () => string | null;
 };
 
-// ============================================================================
-// Config validation
-// ============================================================================
-
 function validateConfig(config: ClusterConfig): void {
   if (typeof config.name !== "string" || config.name.length === 0) {
-    throw new Error("ClusterGroup: name is required");
+    throw new Error("Cluster: name is required");
   }
   if (typeof config.auth?.secret !== "string" || config.auth.secret.length === 0) {
-    throw new Error("ClusterGroup: auth.secret is required");
+    throw new Error("Cluster: auth.secret is required");
   }
   if (Buffer.byteLength(config.auth.secret) < 16) {
-    throw new Error("ClusterGroup: auth.secret must be at least 16 bytes (32+ recommended)");
+    throw new Error("Cluster: auth.secret must be at least 16 bytes (32+ recommended)");
   }
   const transport = config.transport;
   if (transport.type !== "socket.io" && transport.type !== "http") {
-    throw new Error(`ClusterGroup: unknown transport type: ${String((transport as { type?: string }).type)}`);
+    throw new Error(`Cluster: unknown transport type: ${String((transport as { type?: string }).type)}`);
   }
   if (transport.listen) {
     const { port } = transport.listen;
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
-      throw new Error(`ClusterGroup: invalid listen port: ${String(port)}`);
+      throw new Error(`Cluster: invalid listen port: ${String(port)}`);
     }
   }
   const maxMessageBytes = config.policies?.maxMessageBytes;
   if (maxMessageBytes !== undefined && (!Number.isFinite(maxMessageBytes) || maxMessageBytes <= 0)) {
-    throw new Error(`ClusterGroup: invalid maxMessageBytes: ${String(maxMessageBytes)}`);
+    throw new Error(`Cluster: invalid maxMessageBytes: ${String(maxMessageBytes)}`);
   }
   const rate = config.policies?.rateLimit;
   if (rate && (!Number.isFinite(rate.perSecond) || rate.perSecond <= 0 || !Number.isFinite(rate.burst) || rate.burst <= 0)) {
-    throw new Error("ClusterGroup: invalid rateLimit policy");
+    throw new Error("Cluster: invalid rateLimit policy");
   }
 }
 
@@ -114,18 +109,14 @@ function safeEqualHex(expected: string, received: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function statusForCode(code: ActorErrorCode): number {
-  if (code === "auth_failed" || code === "cluster_mismatch") return 403;
-  if (code === "unknown_address" || code === "actor_terminated") return 404;
-  if (code === "rate_limited") return 429;
-  if (code === "delivery_failed") return 413;
-  if (code === "request_timeout") return 504;
+function statusForCategory(category: FutureErrorCategory): number {
+  if (category === "AUTH_FAILED" || category === "CLUSTER_MISMATCH") return 403;
+  if (category === "UNKNOWN_ADDRESS" || category === "ACTOR_STOPPED") return 404;
+  if (category === "RATE_LIMITED") return 429;
+  if (category === "DELIVERY_FAILED") return 413;
+  if (category === "SEND_TIMEOUT") return 504;
   return 500;
 }
-
-// ============================================================================
-// Socket.IO transport
-// ============================================================================
 
 function createSocketIOTransport(params: TransportParams): Transport {
   const { config, clusterName, secret, maxMessageBytes, onRaw, onRequest, getLocalNode } = params;
@@ -140,7 +131,7 @@ function createSocketIOTransport(params: TransportParams): Transport {
   });
 
   const connections = new Map<string, ServerSocket | ClientSocket>();
-  const pendingDials = new Map<string, Promise<ActorSendResult>>();
+  const pendingDials = new Map<string, Promise<FutureResult<void>>>();
   let listeningPort: number | undefined;
   const readyDeferred: {
     resolve: (() => void) | null;
@@ -175,7 +166,7 @@ function createSocketIOTransport(params: TransportParams): Transport {
     socket.on("send", (raw: unknown) => onRaw(raw));
     socket.on("request", async (raw: unknown, ack: (response: unknown) => void) => {
       const outcome = await onRequest(raw);
-      ack(outcome.ok ? outcome.reply : { error: { code: outcome.code, message: outcome.message } });
+      ack(outcome.ok ? outcome.reply : { error: { category: outcome.category, message: outcome.message } });
     });
     socket.on("disconnect", () => {
       if (connections.get(peer) === socket) connections.delete(peer);
@@ -208,21 +199,21 @@ function createSocketIOTransport(params: TransportParams): Transport {
 
   function handshakeAuth(): { cluster: string; node: string; token: string } {
     const node = getLocalNode();
-    if (!node) throw new Error(`ClusterGroup: cluster ${clusterName} has no bound node`);
+    if (!node) throw new Error(`Cluster ${clusterName} has no bound node`);
     const token = createHmac("sha256", secret).update(`${clusterName}:${node}`).digest("hex");
     return { cluster: clusterName, node, token };
   }
 
-  function dial(node: string): Promise<ActorSendResult> {
+  function dial(node: string): Promise<FutureResult<void>> {
     const existing = pendingDials.get(node);
     if (existing) return existing;
 
     const url = peers[node];
     if (!url) {
-      return Promise.resolve(actorErr("unknown_node", `no peer configured for node ${node}`));
+      return Promise.resolve(actorErr("UNKNOWN_NODE", `No peer configured for node ${node}`));
     }
 
-    const dialPromise = new Promise<ActorSendResult>((resolve) => {
+    const dialPromise = new Promise<FutureResult<void>>((resolve) => {
       let settled = false;
       const socket = ioClient(url, {
         path: CLUSTER_PATH,
@@ -231,7 +222,7 @@ function createSocketIOTransport(params: TransportParams): Transport {
         auth: handshakeAuth(),
       });
 
-      const finish = (result: ActorSendResult): void => {
+      const finish = (result: FutureResult<void>): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -240,7 +231,7 @@ function createSocketIOTransport(params: TransportParams): Transport {
       };
 
       const timer = setTimeout(() => {
-        finish(actorErr("transport_failed", `connect timeout: ${node}`));
+        finish(actorErr("TRANSPORT_FAILED", `Timed out connecting to node ${node}`));
         socket.close();
       }, DEFAULT_CONNECT_TIMEOUT_MS);
 
@@ -249,14 +240,16 @@ function createSocketIOTransport(params: TransportParams): Transport {
         finish(actorOk());
       });
       socket.on("connect_error", (error: Error) => {
-        const code = error.message.includes("cluster_auth_failed") ? "auth_failed" : "transport_failed";
-        finish(actorErr(code, `connect failed: ${node}: ${error.message}`));
+        const category: FutureErrorCategory = error.message.includes("cluster_auth_failed")
+          ? "AUTH_FAILED"
+          : "TRANSPORT_FAILED";
+        finish(actorErr(category, `Could not connect to node ${node}: ${error.message}`));
         socket.close();
       });
       socket.on("send", (raw: unknown) => onRaw(raw));
       socket.on("request", async (raw: unknown, ack: (response: unknown) => void) => {
         const outcome = await onRequest(raw);
-        ack(outcome.ok ? outcome.reply : { error: { code: outcome.code, message: outcome.message } });
+        ack(outcome.ok ? outcome.reply : { error: { category: outcome.category, message: outcome.message } });
       });
       socket.on("disconnect", () => {
         if (connections.get(node) === socket) connections.delete(node);
@@ -269,7 +262,7 @@ function createSocketIOTransport(params: TransportParams): Transport {
 
   type Connection =
     | { readonly socket: ServerSocket | ClientSocket }
-    | { readonly error: { readonly code: ActorErrorCode; readonly message: string } };
+    | { readonly error: FutureError };
 
   async function connect(node: string): Promise<Connection> {
     const existing = connections.get(node);
@@ -277,43 +270,42 @@ function createSocketIOTransport(params: TransportParams): Transport {
 
     const dialed = await dial(node);
     if (dialed.isErr) {
-      const detail = dialed.raw as { readonly message?: string } | undefined;
-      return { error: { code: dialed.error, message: detail?.message ?? dialed.error } };
+      return { error: toFutureError(dialed) };
     }
 
     const socket = connections.get(node);
     if (!socket || !socket.connected) {
-      return { error: { code: "transport_failed", message: `not connected to ${node}` } };
+      return { error: { category: "TRANSPORT_FAILED", message: `Not connected to node ${node}` } };
     }
     return { socket };
   }
 
-  async function send(envelope: RemoteEnvelope): Promise<ActorSendResult> {
+  async function send(envelope: RemoteEnvelope): Promise<FutureResult<void>> {
     const linked = await connect(envelope.to.node);
-    if ("error" in linked) return actorErr(linked.error.code, linked.error.message);
+    if ("error" in linked) return actorErr(linked.error.category, linked.error.message);
     linked.socket.emit("send", envelope);
     return actorOk();
   }
 
-  async function request(envelope: RemoteEnvelope): Promise<Result<unknown, ActorErrorCode>> {
+  async function request(envelope: RemoteEnvelope): Promise<FutureResult<unknown>> {
     const node = envelope.to.node;
     const linked = await connect(node);
-    if ("error" in linked) return actorFail<unknown>(linked.error.code, linked.error.message);
+    if ("error" in linked) return actorFail<unknown>(linked.error.category, linked.error.message);
     const socket = linked.socket;
 
     const timeoutMs = clampRequestTimeout(envelope.timeoutMs, DEFAULT_REQUEST_TIMEOUT_MS) + 1000;
-    return new Promise<Result<unknown, ActorErrorCode>>((resolve) => {
+    return new Promise<FutureResult<unknown>>((resolve) => {
       socket.timeout(timeoutMs).emit("request", envelope, (error: Error | null, response: unknown) => {
         if (error) {
-          resolve(actorFail<unknown>("request_timeout", `request timed out: ${node}`));
+          resolve(actorFail<unknown>("SEND_TIMEOUT", `Timed out waiting for node ${node}`));
           return;
         }
         if (response && typeof response === "object" && "error" in response) {
-          const failure = (response as { error: { code: ActorErrorCode; message: string } }).error;
-          resolve(actorFail<unknown>(failure.code, failure.message));
+          const failure = (response as { error: FutureError }).error;
+          resolve(actorFail<unknown>(failure.category, failure.message));
           return;
         }
-        resolve(Ok(response));
+        resolve(Ok(response) as FutureResult<unknown>);
       });
     });
   }
@@ -342,10 +334,6 @@ function createSocketIOTransport(params: TransportParams): Transport {
     },
   };
 }
-
-// ============================================================================
-// HTTP transport
-// ============================================================================
 
 function createHttpTransport(params: TransportParams): Transport {
   const { config, maxMessageBytes, onRaw, onRequest } = params;
@@ -388,24 +376,24 @@ function createHttpTransport(params: TransportParams): Transport {
             return new Response(JSON.stringify(requestOutcome.reply), { status: 200, headers });
           }
           return new Response(
-            JSON.stringify({ error: { code: requestOutcome.code, message: requestOutcome.message } }),
-            { status: statusForCode(requestOutcome.code), headers },
+            JSON.stringify({ error: { category: requestOutcome.category, message: requestOutcome.message } }),
+            { status: statusForCategory(requestOutcome.category), headers },
           );
         }
 
         const outcome = onRaw(raw);
         if (outcome.ok) return new Response(null, { status: 202 });
-        return new Response(outcome.message, { status: statusForCode(outcome.code) });
+        return new Response(outcome.message, { status: statusForCategory(outcome.category) });
       },
     });
   }
 
   const boundPort = server?.port;
 
-  async function send(envelope: RemoteEnvelope): Promise<ActorSendResult> {
+  async function send(envelope: RemoteEnvelope): Promise<FutureResult<void>> {
     const node = envelope.to.node;
     const base = peers[node];
-    if (!base) return actorErr("unknown_node", `no peer configured for node ${node}`);
+    if (!base) return actorErr("UNKNOWN_NODE", `No peer configured for node ${node}`);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), DEFAULT_SEND_TIMEOUT_MS);
@@ -418,28 +406,28 @@ function createHttpTransport(params: TransportParams): Transport {
       });
       if (response.ok) return actorOk();
       if (response.status === 401 || response.status === 403) {
-        return actorErr("auth_failed", `peer rejected envelope: ${response.status}`);
+        return actorErr("AUTH_FAILED", `Peer rejected message (${response.status})`);
       }
       if (response.status === 413) {
-        return actorErr("delivery_failed", "peer rejected oversized envelope");
+        return actorErr("DELIVERY_FAILED", "Peer rejected oversized message");
       }
       if (response.status === 429) {
-        return actorErr("rate_limited", "peer rate-limited the envelope");
+        return actorErr("RATE_LIMITED", "Peer rate-limited the message");
       }
-      return actorErr("transport_failed", `peer responded ${response.status}`);
+      return actorErr("TRANSPORT_FAILED", `Peer responded with status ${response.status}`);
     } catch (error) {
-      if (controller.signal.aborted) return actorErr("send_timeout", `send timed out: ${node}`);
+      if (controller.signal.aborted) return actorErr("SEND_TIMEOUT", `Timed out sending to node ${node}`);
       const message = error instanceof Error ? error.message : String(error);
-      return actorErr("transport_failed", `send failed: ${node}: ${message}`);
+      return actorErr("TRANSPORT_FAILED", `Could not reach node ${node}: ${message}`);
     } finally {
       clearTimeout(timer);
     }
   }
 
-  async function request(envelope: RemoteEnvelope): Promise<Result<unknown, ActorErrorCode>> {
+  async function request(envelope: RemoteEnvelope): Promise<FutureResult<unknown>> {
     const node = envelope.to.node;
     const base = peers[node];
-    if (!base) return actorFail<unknown>("unknown_node", `no peer configured for node ${node}`);
+    if (!base) return actorFail<unknown>("UNKNOWN_NODE", `No peer configured for node ${node}`);
 
     const timeoutMs = clampRequestTimeout(envelope.timeoutMs, DEFAULT_REQUEST_TIMEOUT_MS) + 1000;
     const controller = new AbortController();
@@ -452,31 +440,31 @@ function createHttpTransport(params: TransportParams): Transport {
         signal: controller.signal,
       });
       if (response.status === 504) {
-        return actorFail<unknown>("request_timeout", `request timed out: ${node}`);
+        return actorFail<unknown>("SEND_TIMEOUT", `Timed out waiting for node ${node}`);
       }
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          return actorFail<unknown>("auth_failed", `peer rejected request: ${response.status}`);
+          return actorFail<unknown>("AUTH_FAILED", `Peer rejected message (${response.status})`);
         }
         if (response.status === 429) {
-          return actorFail<unknown>("rate_limited", "peer rate-limited the request");
+          return actorFail<unknown>("RATE_LIMITED", "Peer rate-limited the message");
         }
         if (response.status === 413) {
-          return actorFail<unknown>("delivery_failed", "peer rejected oversized request");
+          return actorFail<unknown>("DELIVERY_FAILED", "Peer rejected oversized message");
         }
-        return actorFail<unknown>("transport_failed", `peer responded ${response.status}`);
+        return actorFail<unknown>("TRANSPORT_FAILED", `Peer responded with status ${response.status}`);
       }
       const raw = await response.json().catch(() => null);
-      if (raw === null) return actorFail<unknown>("delivery_failed", "peer returned an invalid reply");
+      if (raw === null) return actorFail<unknown>("DELIVERY_FAILED", "Peer returned an invalid response");
       if (typeof raw === "object" && raw !== null && "error" in raw) {
-        const failure = (raw as { error: { code: ActorErrorCode; message: string } }).error;
-        return actorFail<unknown>(failure.code, failure.message);
+        const failure = (raw as { error: FutureError }).error;
+        return actorFail<unknown>(failure.category, failure.message);
       }
-      return Ok(raw);
+      return Ok(raw) as FutureResult<unknown>;
     } catch (error) {
-      if (controller.signal.aborted) return actorFail<unknown>("request_timeout", `request timed out: ${node}`);
+      if (controller.signal.aborted) return actorFail<unknown>("SEND_TIMEOUT", `Timed out waiting for node ${node}`);
       const message = error instanceof Error ? error.message : String(error);
-      return actorFail<unknown>("transport_failed", `request failed: ${node}: ${message}`);
+      return actorFail<unknown>("TRANSPORT_FAILED", `Could not reach node ${node}: ${message}`);
     } finally {
       clearTimeout(timer);
     }
@@ -497,23 +485,19 @@ function createHttpTransport(params: TransportParams): Transport {
   };
 }
 
-// ============================================================================
-// Cluster group
-// ============================================================================
-
 /**
- * Declare transport, auth, and policies once; bind the result to a supervisor,
- * a supervision group, or an individual actor. A handle is node-scoped.
+ * Declare transport, authentication, and policies once; bind the result to a
+ * supervisor, a supervision group, or an individual actor. Node-scoped.
  *
  * @example
- * const compute = createClusterGroup({
+ * const compute = createCluster({
  *   name: "compute",
  *   transport: { type: "socket.io", listen: { port: 4700 } },
  *   auth: { secret: clusterSecret },
  * });
  * const supervisor = createSupervisor({ node: "node-a", cluster: compute });
  */
-export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
+export function createCluster(config: ClusterConfig): ClusterRuntime {
   validateConfig(config);
 
   const clusterName = config.name;
@@ -531,8 +515,8 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
   let closed = false;
 
   function processRaw(raw: unknown): InboundOutcome {
-    if (closed) return { ok: false, code: "transport_failed", message: "cluster is closed" };
-    if (!localNode) return { ok: false, code: "unknown_address", message: "cluster has no bound node" };
+    if (closed) return { ok: false, category: "TRANSPORT_FAILED", message: "Cluster is closed" };
+    if (!localNode) return { ok: false, category: "UNKNOWN_ADDRESS", message: "Cluster has no bound node" };
 
     const result = validateInboundEnvelope({
       raw,
@@ -548,17 +532,16 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
 
     const envelope = result.value;
     if (limiter && !limiter(envelope.from.node)) {
-      return { ok: false, code: "rate_limited", message: `rate limit exceeded for ${envelope.from.node}` };
+      return { ok: false, category: "RATE_LIMITED", message: `Rate limit exceeded for node ${envelope.from.node}` };
     }
 
     for (const fn of listeners) fn(envelope);
     return { ok: true };
   }
 
-  /** Validate, deliver, and await `ctx.reply` for an inbound request. */
   async function processRequest(raw: unknown): Promise<RequestOutcome> {
-    if (closed) return { ok: false, code: "transport_failed", message: "cluster is closed" };
-    if (!localNode) return { ok: false, code: "unknown_address", message: "cluster has no bound node" };
+    if (closed) return { ok: false, category: "TRANSPORT_FAILED", message: "Cluster is closed" };
+    if (!localNode) return { ok: false, category: "UNKNOWN_ADDRESS", message: "Cluster has no bound node" };
 
     const result = validateInboundEnvelope({
       raw,
@@ -574,12 +557,12 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
 
     const envelope = result.value;
     if (limiter && !limiter(envelope.from.node)) {
-      return { ok: false, code: "rate_limited", message: `rate limit exceeded for ${envelope.from.node}` };
+      return { ok: false, category: "RATE_LIMITED", message: `Rate limit exceeded for node ${envelope.from.node}` };
     }
 
     const handler = requestHandlers.values().next().value as InboundRequestHandler | undefined;
     if (!handler) {
-      return { ok: false, code: "unknown_address", message: "cluster has no request handler" };
+      return { ok: false, category: "UNKNOWN_ADDRESS", message: "Cluster has no internal handler" };
     }
 
     const timeoutMs = clampRequestTimeout(envelope.timeoutMs, RECEIVER_REQUEST_TIMEOUT_MS);
@@ -597,7 +580,7 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
       };
 
       timer = setTimeout(() => {
-        finish({ ok: false, code: "request_timeout", message: `request timed out: ${envelope.id}` });
+        finish({ ok: false, category: "SEND_TIMEOUT", message: `Timed out waiting for response: ${envelope.id}` });
       }, timeoutMs);
 
       try {
@@ -607,11 +590,11 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
             ok: true,
             reply: createReplyEnvelope({ secret, request: envelope, from: envelope.to, data }),
           }),
-          (error) => finish({ ok: false, code: error.code, message: error.message }),
+          (error) => finish({ ok: false, category: error.category, message: error.message }),
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        finish({ ok: false, code: "delivery_failed", message });
+        finish({ ok: false, category: "DELIVERY_FAILED", message });
       }
     });
   }
@@ -639,13 +622,13 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
     readonly to: ActorAddress;
     readonly msg: string;
     readonly data?: unknown;
-  }): Promise<ActorSendResult> {
-    if (closed) return actorErr("transport_failed", "cluster is closed");
-    if (!localNode) return actorErr("unknown_address", "cluster has no bound node");
+  }): Promise<FutureResult<void>> {
+    if (closed) return actorErr("TRANSPORT_FAILED", "Cluster is closed");
+    if (!localNode) return actorErr("UNKNOWN_ADDRESS", "Cluster has no bound node");
 
     const { from, to, msg, data } = params;
     if (from.cluster !== clusterName || to.cluster !== clusterName) {
-      return actorErr("cluster_mismatch", `both endpoints must belong to cluster ${clusterName}`);
+      return actorErr("CLUSTER_MISMATCH", `Both endpoints must belong to cluster ${clusterName}`);
     }
 
     const remoteFrom: RemoteActorAddress = { cluster: from.cluster, node: from.node, actor: from.actor };
@@ -655,13 +638,13 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
     try {
       envelope = createRemoteEnvelope({ secret, from: remoteFrom, to: remoteTo, msg, data });
     } catch {
-      return actorErr("delivery_failed", "envelope is not JSON-serializable");
+      return actorErr("DELIVERY_FAILED", "Message data is not JSON-serializable");
     }
 
     const size = envelopeByteSize(envelope);
-    if (size === null) return actorErr("delivery_failed", "envelope is not JSON-serializable");
+    if (size === null) return actorErr("DELIVERY_FAILED", "Message data is not JSON-serializable");
     if (size > maxMessageBytes) {
-      return actorErr("delivery_failed", `envelope exceeds ${maxMessageBytes} bytes`);
+      return actorErr("DELIVERY_FAILED", `Message exceeds ${maxMessageBytes} bytes`);
     }
 
     return ensureTransport().send(envelope);
@@ -673,13 +656,13 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
     readonly msg: string;
     readonly data?: unknown;
     readonly timeoutMs: number;
-  }): Promise<Result<RemoteEnvelope, ActorErrorCode>> {
-    if (closed) return actorFail<RemoteEnvelope>("transport_failed", "cluster is closed");
-    if (!localNode) return actorFail<RemoteEnvelope>("unknown_address", "cluster has no bound node");
+  }): Promise<FutureResult<RemoteEnvelope>> {
+    if (closed) return actorFail<RemoteEnvelope>("TRANSPORT_FAILED", "Cluster is closed");
+    if (!localNode) return actorFail<RemoteEnvelope>("UNKNOWN_ADDRESS", "Cluster has no bound node");
 
     const { from, to, msg, data, timeoutMs } = params;
     if (from.cluster !== clusterName || to.cluster !== clusterName) {
-      return actorFail<RemoteEnvelope>("cluster_mismatch", `both endpoints must belong to cluster ${clusterName}`);
+      return actorFail<RemoteEnvelope>("CLUSTER_MISMATCH", `Both endpoints must belong to cluster ${clusterName}`);
     }
 
     const remoteFrom: RemoteActorAddress = { cluster: from.cluster, node: from.node, actor: from.actor };
@@ -698,19 +681,19 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
         timeoutMs: clamped,
       });
     } catch {
-      return actorFail<RemoteEnvelope>("delivery_failed", "request is not JSON-serializable");
+      return actorFail<RemoteEnvelope>("DELIVERY_FAILED", "Payload is not JSON-serializable");
     }
 
     const size = envelopeByteSize(envelope);
-    if (size === null) return actorFail<RemoteEnvelope>("delivery_failed", "request is not JSON-serializable");
+    if (size === null) return actorFail<RemoteEnvelope>("DELIVERY_FAILED", "Payload is not JSON-serializable");
     if (size > maxMessageBytes) {
-      return actorFail<RemoteEnvelope>("delivery_failed", `request exceeds ${maxMessageBytes} bytes`);
+      return actorFail<RemoteEnvelope>("DELIVERY_FAILED", `Payload exceeds ${maxMessageBytes} bytes`);
     }
 
     const response = await ensureTransport().request(envelope);
     if (response.isErr) {
-      const detail = response.raw as { readonly message?: string } | undefined;
-      return actorFail<RemoteEnvelope>(response.error, detail?.message ?? response.error);
+      const err = toFutureError(response);
+      return actorFail<RemoteEnvelope>(err.category, err.message);
     }
     return validateReplyEnvelope({
       raw: response.value,
@@ -723,10 +706,10 @@ export function createClusterGroup(config: ClusterConfig): ClusterRuntime {
   }
 
   function retain(node: string): void {
-    if (closed) throw new Error(`ClusterGroup ${clusterName} is closed`);
+    if (closed) throw new Error(`Cluster ${clusterName} is closed`);
     if (!localNode) localNode = node;
     else if (localNode !== node) {
-      throw new Error(`ClusterGroup ${clusterName} is already bound to node ${localNode}`);
+      throw new Error(`Cluster ${clusterName} is already bound to node ${localNode}`);
     }
     refs++;
     ensureTransport();

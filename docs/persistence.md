@@ -1,16 +1,10 @@
 # Persistence
 
-**Category:** Guide
-
-Keep actor state in a local database so a named actor can resume after a restart
-
-## Intent
-
-Most actors keep state in memory and lose it when they stop. Some actors need to
-remember a counter, a cursor, or workflow progress. Actor state attaches to the
-actor's address and survives a restart when a store is configured.
+Keep durable actor state in a local database so named actors resume where they left off after a restart
 
 ## Setup
+
+Create a store and pass it to `createSupervisor`:
 
 ```typescript
 import { createStore, createSupervisor } from "@nilejs/future";
@@ -19,67 +13,59 @@ const store = createStore({ path: "./future.db" });
 const supervisor = createSupervisor({ node: "a", store });
 ```
 
-The store belongs to you. The supervisor never closes it. Close it yourself when
-the process ends.
+You own the store lifecycle. The supervisor never closes it; call `store.close()` when your process exits.
 
 ## Reading and writing state
 
+Every `ctx.state` call returns a `FutureResult`. Check `isOk` before reading the stored value:
+
 ```typescript
-const counter = supervisor.spawn(async (self, msg, ctx) => {
-  const current = (await ctx.state.get("count")) as number | undefined ?? 0;
-  const next = current + 1;
+const counter = supervisor.spawn(async (self, _msg, ctx) => {
+  const current = await ctx.state.get("count");
+  const value = current.isOk && typeof current.value === "number" ? current.value : 0;
+  const next = value + 1;
   await ctx.state.set("count", next);
-  self.emit("count", { count: next });
+  self.send("count", { count: next });
 }, { name: "counter" });
 ```
 
-| Method | Result |
+| Method | Returns |
 |---|---|
-| `ctx.state.get(key)` | `Promise<Result<unknown, ActorErrorCode>>`; value is `undefined` when absent |
-| `ctx.state.set(key, value)` | `Promise<Result<void, ActorErrorCode>>` |
-| `ctx.state.delete(key)` | `Promise<Result<void, ActorErrorCode>>`; succeeds when the key is absent |
-| `ctx.state.keys()` | `Promise<Result<readonly string[], ActorErrorCode>>` |
+| `ctx.state.get(key)` | `Promise<FutureResult<unknown>>`; `Ok(undefined)` when the key is absent |
+| `ctx.state.set(key, value)` | `Promise<FutureResult<void>>` |
+| `ctx.state.delete(key)` | `Promise<FutureResult<void>>`; succeeds even when the key is absent |
+| `ctx.state.keys()` | `Promise<FutureResult<readonly string[]>>` |
 
 ## Scoping and recovery
 
-State is scoped by the actor's address: cluster, node, and actor name. A named
-actor reads the same values after a supervised restart or after a new supervisor
-with the same store, node, and name starts.
+State is scoped by the actor's address: cluster, node, and actor name.
 
-- Named actors recover their state.
-- Unnamed actors use their instance identifier, which changes on restart, so they start with no state.
-- Two named actors on different nodes have separate state.
+- Named actors recover their stored values after a supervised restart or when a new supervisor starts with the same store, node, and name.
+- Unnamed actors receive a new generated ID on restart, so they start fresh.
+- Two named actors on different nodes keep separate state.
 
 ## Value rules
 
-- Values must be JSON.
-- A value which cannot be serialized returns `delivery_failed`.
-- Missing values return `Ok(undefined)`, not an error.
+- Stored values must be JSON-serializable.
+- Non-JSON values fail with category `DELIVERY_FAILED`.
+- Missing keys return `Ok(undefined)`.
 
-## Failure modes
+## Error categories
 
-| Code | Meaning |
+| Category | Meaning |
 |---|---|
-| `store_unavailable` | The supervisor has no store |
-| `delivery_failed` | The value is not JSON, or the database write failed |
-| `actor_terminated` | The actor stopped before the state operation ran |
+| `STORE_UNAVAILABLE` | No store is configured on the supervisor |
+| `DELIVERY_FAILED` | The value is not valid JSON, or the database write failed |
+| `ACTOR_STOPPED` | The actor stopped before the state operation ran |
 
 ## Constraints
 
-- Persistence is opt-in. Without `store`, state calls return `store_unavailable`.
-- The store is local to one runtime. It does not replicate across nodes.
-- The store keeps key and value pairs. Actor memory is not captured automatically.
-- Recovery restores state, not running tasks or in-flight messages.
-
-## Non-goals
-
-- Event sourcing
-- Replaying arbitrary closures
-- Automatic persistence of every actor
-- A shared database across nodes
+- Persistence is opt-in; without `store`, `ctx.state` calls return `STORE_UNAVAILABLE`.
+- The store is local to one runtime and does not replicate across nodes.
+- Recovery restores saved key-value pairs only; running tasks and queued messages start fresh.
 
 ## See Also
 
+- [Supervision](./supervision.md)
 - [Tasks](./tasks.md)
 - [Scheduling](./scheduling.md)
-- [Supervision](./supervision.md)

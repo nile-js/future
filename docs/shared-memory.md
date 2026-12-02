@@ -1,156 +1,131 @@
 # Shared Memory
 
-**Category:** Guide
+Share large local payloads across actors without copying bytes
 
-## Intent
+## Two message tiers
 
-Explain how two-tier communication works in future, with focus on Tier 2 shared memory: write flow, read flow, authorization, lease system, buffer serialization, and locking.
+Future provides two local communication paths:
 
-## Responsibilities
+- **Tier 1 (control):** lightweight JSON messages for signals, directed messages, tasks, and cluster traffic.
+- **Tier 2 (shared memory):** zero-copy immutable payloads stored in a fixed-size memory pool inside one runtime.
 
-- Two-tier communication model (Tier 1 vs Tier 2)
-- Write flow: requesting a box, writing data, committing
-- Read flow: receiving a handle, reading data, releasing
-- Authorization (ShareConfig) for access control
-- Lease system for automatic cleanup
-- Buffer allocation and serialization via ctx.fmt
-- Lock and epoch for use-after-free prevention
+Use Tier 1 for control flow and small values. Use Tier 2 for large objects, documents, binary buffers, and model outputs read by actors on the same node.
 
-## Non-Goals
+## Writing data
 
-- Does not cover worker model or state machine (see [Architecture](https://github.com/nile-js/future/blob/main/docs/architecture.md))
-- Does not cover supervision or linking (see [Supervision](https://github.com/nile-js/future/blob/main/docs/supervision.md))
+Call `ctx.write(msg, data, options?)` inside an actor. We infer the format from `data` automatically (`Uint8Array` writes as `"binary"`, `string` writes as `"string"`, and other values write as `"json"`):
 
-## Two-Tier Communication
+```typescript
+const written = await ctx.write("report", { rows: 10_000 }, { share: "owner" });
 
-**Tier 1 (Control):** Uses postMessage for lightweight signals, status updates, heartbeats, resource intents, pubsub, child spawn, and inbox delivery. Messages carry a string key and optional JSON data.
+if (written.isErr) {
+  self.send("error", { reason: written.error });
+}
+```
 
-**Tier 2 (Data):** Uses SharedArrayBuffer for zero-copy large data transfer. Workers write to assigned boxes. Data is immutable after commit. No CAS operations, no atomic contention.
+You can pass an explicit format when needed:
 
-## Write Flow
+```typescript
+const bytes = new Uint8Array([1, 2, 3, 4]);
+const written = await ctx.write("frame", bytes, { type: "binary", share: "group" });
+```
 
-1. Worker calls `ctx.write({ msg, type, data, share })`. This sends a `WRITE_REQUEST` to the main thread.
-2. Main thread finds a FREE box (or queues the request in a FIFO write queue if none available). It sets `BoxEntry.state = WRITING`, assigns the writer, and increments the epoch.
-3. Main thread sends `WRITE_GRANTED { lock: { boxIndex, epoch } }` back to the worker.
-4. Worker copies data into the SAB segment at `lock.boxIndex`, stripping trailing null bytes.
-5. Worker sends `COMMIT { lock }`. Main thread marks `BoxEntry.state = READY`, computes `expiresAt`, and routes the box handle to authorized inboxes.
-6. Main thread delivers `INBOX { handle, from, msg, type }` to authorized readers.
+When every box in the pool is busy, new writes wait in order until a box becomes free.
 
-## Read Flow
+## Reading safely with `use()`
 
-1. Reader receives an `INBOX` message with `handle`, `from`, `msg`, and `type`.
-2. Reader calls `ctx.read(msg)` which returns a `ChainableReader` or `null` if no handle is present.
-3. Data is read directly from the SAB. Zero-copy. No async round-trip. No state transition.
-4. Reader calls `ctx.release(handle)`. This sends a `RELEASE { lock }` message to the main thread.
-5. Main thread decrements `refCount`. If 0, the box returns to FREE and the write queue is served if pending.
+Prefer `actor.use(msg, fn)`, `ctx.use(msg, fn)`, or `group.use(msg, fn)`. The callback receives a `ChainableReader`, and the handle is released automatically when your callback returns or throws:
+
+```typescript
+// On the main thread
+actor.subscribe((msg) => {
+  match(msg, {
+    report: (m) => {
+      const read = actor.use(m, (reader) => reader.json() as { rows: number });
+      if (read.isOk) {
+        println("Rows:", read.value.rows);
+      }
+    },
+    _: () => {},
+  });
+});
+
+// Inside an authorized receiving actor
+const read = ctx.use(msg, (reader) => reader.binary());
+```
+
+`use()` returns a `FutureResult<R>`. If the message carries no handle or the handle has expired, it returns an `Err` with category `INVALID_INPUT` or `DELIVERY_FAILED`.
+
+## Manual read and release
+
+When you need manual control, call `read(msg)` followed by `release(handle)`:
 
 ```typescript
 const reader = ctx.read(msg);
 if (reader) {
   const json = reader.json();
-  const str = reader.string();
-  const bin = reader.binary();
-  const cbor = reader.cbor();
-  const raw = reader.raw(); // Raw Uint8Array, main thread only
-  ctx.release(msg.handle);
+  const text = reader.string();
+  const bytes = reader.binary();
+  ctx.release(msg.handle!);
 }
 ```
 
-On the main thread, `actor.read(msg)` works the same way:
+On the main thread, `actor.read(msg)` and `actor.release(handle)` follow the same shape. `read(msg)` returns `null` when the message carries no shared memory handle or when the handle has already been recycled.
 
-```typescript
-const reader = actor.read(msg);
-if (reader) {
-  const value = reader.json();
-  actor.release(msg.handle);
-}
-```
+## Access control (`share`)
 
-If `msg.handle` is absent (Tier 1 message), the read call returns `null`.
-
-## Authorization (ShareConfig)
-
-Access to shared memory boxes is controlled by `ShareConfig`:
+Control which actors receive and read a shared memory payload with `options.share`:
 
 ```typescript
 type ShareConfig = "owner" | "group" | "linked" | readonly ActorId[];
 ```
 
-- **"owner" (default):** Only the writing actor can read. Main-thread subscribers can always read.
-- **"group":** All actors in the same supervision group can read.
-- **"linked":** Actors linked to the writer can read (bi-directional and uni-directional links).
-- **ActorId[]:** Explicit allowlist of actor IDs.
+- `"owner"` (default): only the writing actor and main-thread subscribers on its ref can read.
+- `"group"`: every actor in the same supervision group can read.
+- `"linked"`: every actor linked to the writer can read.
+- `ActorId[]`: explicit list of actor IDs allowed to read.
 
 ```typescript
-const result = await ctx.write({
-  msg: "private",
-  type: "json",
-  data: ctx.fmt.encode(sensitiveData),
-  share: "owner",
-});
-
-const result = await ctx.write({
-  msg: "shared",
-  type: "binary",
-  data: teamData,
-  share: "group",
-});
-
-const result = await ctx.write({
-  msg: "targeted",
-  type: "cbor",
-  data: targetedData,
-  share: [actorA.id, actorB.id],
-});
+await ctx.write("private", sensitiveData, { share: "owner" });
+await ctx.write("shared", teamData, { share: "group" });
+await ctx.write("targeted", batchData, { share: [actorA.id, actorB.id] });
 ```
 
-The supervisor enforces authorization at the inbox routing layer. Unauthorized read attempts are silently dropped.
+Unauthorized actors never receive the handle.
 
-## Lease System
+## Leases and automatic cleanup
 
-Each committed box has an `expiresAt` timestamp computed at COMMIT time. The lease is reset when a new reader acquires a handle to a READY box.
+Each shared memory box has a lease controlled by `timeouts.defaultLeaseMs` (and optional per-actor overrides in `timeouts.actorTimeouts`).
 
-Cleanup is opportunistic: on any actor-supervisor interaction (self.emit, ctx.write, ctx.release, ctx.heartbeat, resource call), the supervisor checks all BoxEntry entries for expired leases. If a lease has expired:
+- Releasing a handle frees the box once every reader has released it.
+- Sending messages (`self.send`) or calling `ctx.heartbeat()` extends an active actor's lease.
+- If a box lease expires, we reclaim the box and stop any writer stalled mid-write.
+- Each handle carries a generation epoch (`Lock = { boxIndex, epoch }`), so stale handles can never read a recycled box.
 
-- The box is force-released (all reader refs cleared)
-- The box is set to FREE
-- If the writer is in WRITING state, the writer is terminated
-- The write queue is served if pending
+## Buffer helpers (`ctx.fmt`)
 
-There is no setTimeout overhead. Cleanup is deterministic and interaction-driven.
-
-## Buffer and Serialization (ctx.fmt)
+When you want explicit buffer allocation or encoding before writing:
 
 ```typescript
-// Allocate heap buffers (copied into SAB on ctx.write)
 const buf = ctx.fmt.alloc(1024);
 const u8 = ctx.fmt.alloc.u8(256);
 const i32 = ctx.fmt.alloc.i32(64);
 const f64 = ctx.fmt.alloc.f64(32);
 
-// Auto-detect encoding
-const encoded = ctx.fmt.encode({ key: "value" });  // object to JSON bytes
-const decoded = ctx.fmt.decode(encoded);             // bytes to object
-
-// Create buffer from data
-const buf = ctx.fmt.from("hello");                  // string to UTF-8 bytes
-const buf = ctx.fmt.from({ name: "kizz" });         // object to JSON bytes
-
-// Explicit codecs
-const json = ctx.fmt.json.encode({ a: 1 });
-const obj = ctx.fmt.json.decode(json);
-const str = ctx.fmt.string.encode("hello");
-const text = ctx.fmt.string.decode(str);
+const encoded = ctx.fmt.encode({ key: "value" });
+const decoded = ctx.fmt.decode(encoded);
+const fromText = ctx.fmt.from("hello");
 ```
 
-Note: `ctx.fmt.alloc()` creates heap buffers, not SAB-backed buffers. Data is copied into the SAB on `ctx.write()`. The CBOR codec is not implemented by default. `ctx.fmt.cbor.*` and `reader.cbor()` throw on use. The main-thread reader throws `CBOR not implemented`; inside a worker it throws `CBOR codec not configured`.
+## Constraints
 
-## Lock and Epoch
+- Tier 2 shared memory stays inside one runtime. Use [Data References](./data.md) for large JSON values across a cluster.
+- Payloads are immutable once written.
+- `ctx.write` fails with category `POOL_EXHAUSTED` or `DELIVERY_FAILED` if the payload exceeds `memory.boxSize` or the pool cannot grant a box.
 
-The `Lock` type is a lightweight reference to a shared memory box:
+## See Also
 
-```typescript
-type Lock = { readonly boxIndex: number; readonly epoch: number };
-```
-
-The epoch increments each time a box is freed and reallocated. Any read or release attempt with a stale epoch is rejected. This prevents use-after-free bugs when a box is recycled while another actor holds an old handle.
+- [Messaging](./messaging.md)
+- [Architecture](./architecture.md)
+- [Data References](./data.md)
+- [Supervision](./supervision.md)

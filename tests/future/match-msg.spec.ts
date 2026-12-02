@@ -1,16 +1,39 @@
 /**
- * Unit + worker-scope tests for future's `match(msg, handlers)` helper.
- * `match` reads the `msg` tag and delegates primitive-key dispatch to
- * slang-ts `matchAll`, passing the FULL message to the matched handler.
- * The `_` fallback is mandatory AND must explicitly handle unknown mail.
+ * Unit + worker-scope tests for unified `match()` (Result, Option, and Message).
  */
 
 import { describe, expect, it } from "bun:test";
-import { createSupervisor, match } from "../../index";
+import { Err, Ok, createSupervisor, match, option } from "../../index";
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 describe("match()", () => {
+  it("dispatches on Result (Ok / Err) without colliding with slang-ts", () => {
+    const ok = match(Ok(21), {
+      Ok: (v) => v.value * 2,
+      Err: () => -1,
+    });
+    const err = match(Err("nope"), {
+      Ok: () => "ok",
+      Err: (e) => `failed: ${e.error}`,
+    });
+    expect(ok).toBe(42);
+    expect(err).toBe("failed: nope");
+  });
+
+  it("dispatches on Option (Some / None)", () => {
+    const some = match(option("Ada"), {
+      Some: (v) => `hi ${v.value}`,
+      None: () => "guest",
+    });
+    const none = match(option<string>(null), {
+      Some: (v) => `hi ${v.value}`,
+      None: () => "guest",
+    });
+    expect(some).toBe("hi Ada");
+    expect(none).toBe("guest");
+  });
+
   it("dispatches on msg tag and passes the full message", () => {
     const out = match({ msg: "task", data: 21 } as { msg: string; data?: number }, {
       task: (m) => (m.data as number) * 2,
@@ -48,7 +71,7 @@ describe("match()", () => {
 
   it("throws without a _ fallback (exhaustiveness enforced)", () => {
     expect(() => match({ msg: "task" }, { task: () => 1, _: undefined as never })).toThrow(
-      "Non-exhaustive match"
+      "Non-exhaustive match",
     );
   });
 
@@ -58,16 +81,14 @@ describe("match()", () => {
       memory: { poolSize: 2, boxSize: 1024 },
       timeouts: { defaultLeaseMs: 5000 },
     });
-    // Worker thread on purpose: proves the injected bare-global + ctx.match
-    // (an in-process run would resolve `match` via test-file closure instead).
     const a = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string; data?: number }, {
-        task: (m) => self.emit("result", { value: (m.data as number) * 2 }),
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+      match(msg, {
+        task: (m) => self.send("result", { value: (m.data as number) * 2 }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
       ctx.match({ msg: "ping" }, {
-        ping: () => self.emit("result", { value: "ctx-ok" }),
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        ping: () => self.send("result", { value: "ctx-ok" }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -81,8 +102,8 @@ describe("match()", () => {
         _: (u) => skipped.push(u.msg),
       });
     });
-    a.receive({ msg: "task", data: 21 });
-    a.receive({ msg: "bogus" });
+    a.receive("task", 21);
+    a.receive("bogus");
     await wait(800);
 
     expect(seen).toContain(42);

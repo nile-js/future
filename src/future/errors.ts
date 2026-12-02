@@ -1,44 +1,49 @@
 /**
- * Typed send failures over slang-ts `Result`, whose `Err` carries a string.
- * The code is the `error` value so callers can branch; the message is the
- * `raw` payload (slang keeps it non-enumerable).
+ * Slang-aligned Result helpers for @nilejs/future.
+ *
+ * Every failure carries:
+ * - `.error`: plain-English human message (never a raw code or stack dump)
+ * - `.category`: stable UPPER_SNAKE_CASE string category for branching
+ * - `.raw`: non-enumerable diagnostic payload for logs
  * @module errors
  */
 
 import { Err, Ok } from "slang-ts";
-import type { Result } from "slang-ts";
-import type { ActorError, ActorErrorCode, ActorSendResult } from "./types";
+import type { FutureError, FutureErrorCategory, FutureResult } from "./types";
 
-/** Typed failure for any Result shape (send, envelope validation, …). */
-export function actorFail<T>(
-  code: ActorErrorCode,
-  message: string,
-): Result<T, ActorErrorCode> & { readonly raw?: ActorError } {
-  return Err(code, { code, message }) as unknown as Result<T, ActorErrorCode> & { readonly raw?: ActorError };
+/** Create a typed failure Result with human `.error`, branchable `.category`, and `.raw`. */
+export function actorFail<T>(category: FutureErrorCategory, message: string): FutureResult<T> {
+  const detail: FutureError = { category, message };
+  const err = Err(message, detail) as unknown as FutureResult<T> & { category?: FutureErrorCategory };
+  Object.defineProperty(err, "category", {
+    value: category,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+  });
+  return err;
 }
 
-/** Build a directed-send failure with a branchable code and a readable message. */
-export function actorErr(code: ActorErrorCode, message: string): ActorSendResult {
-  return actorFail<void>(code, message);
+/** Create a failed void Result (delivery/control acknowledgment). */
+export function actorErr(category: FutureErrorCategory, message: string): FutureResult<void> {
+  return actorFail<void>(category, message);
 }
 
-/**
- * Read the typed detail from any failed result. Slang's `Err` carries the code
- * string, so the readable message and code live on `raw`; use this instead of
- * reaching into `raw` by hand.
- */
-export function describeActorError(result: {
+/** Create a successful void Result (delivery/control acknowledgment). */
+export function actorOk(): FutureResult<void> {
+  return Ok(undefined) as FutureResult<void>;
+}
+
+/** Extract a structured `FutureError` from any failed `FutureResult`. */
+export function toFutureError(result: {
   readonly error: string;
+  readonly category?: FutureErrorCategory;
   readonly raw?: unknown;
-}): ActorError {
-  const detail = result.raw as ActorError | undefined;
-  if (detail && typeof detail.code === "string" && typeof detail.message === "string") {
-    return detail;
-  }
-  return { code: result.error as ActorErrorCode, message: result.error };
-}
-
-/** Successful send result (message routed to a live queue). */
-export function actorOk(): ActorSendResult {
-  return Ok(undefined) as ActorSendResult;
+}): FutureError {
+  const detail = result.raw as Partial<FutureError> | undefined;
+  const category = result.category ?? detail?.category ?? "DELIVERY_FAILED";
+  const message = typeof result.error === "string" && result.error.length > 0
+    ? result.error
+    : detail?.message ?? "Operation failed";
+  return { category, message };
 }

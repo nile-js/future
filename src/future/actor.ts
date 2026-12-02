@@ -1,37 +1,66 @@
-import type { Result } from "slang-ts";
+import { Ok, safeTry } from "slang-ts";
+import { actorFail } from "./errors";
 import type {
   ActorAddress,
-  ActorId,
   ActorDiagnostics,
+  ActorId,
   ActorRef,
-  Lock,
-  MainToWorkerMessage,
-  Message,
   ChainableReader,
+  FutureResult,
+  Lock,
+  Message,
 } from "./types";
 
 /**
- * Factory for ActorRef — user-facing handle to a spawned actor.
- * Delegates all operations to supervisor internals via injected callbacks.
+ * Scoped Tier 2 read helper shared by `ActorRef.use`, `ActorGroup.use`, and `ctx.use`.
+ * Always releases `msg.handle` after reading, even if `fn` throws.
+ */
+export function useSharedBox<R>(params: {
+  readonly msg: Message;
+  readonly read: (msg: Message) => ChainableReader | null;
+  readonly release: (handle: Lock) => void;
+  readonly fn: (reader: ChainableReader) => R;
+}): FutureResult<R> {
+  const { msg, read, release, fn } = params;
+  const reader = read(msg);
+  if (!reader || !msg.handle) {
+    return actorFail<R>("INVALID_INPUT", "Message does not carry an active shared-memory handle");
+  }
+  const handle = msg.handle;
+  const outcome = safeTry((): { readonly value: R } => ({ value: fn(reader) }));
+  if (outcome instanceof Promise) {
+    release(handle);
+    return actorFail<R>("INVALID_INPUT", "use() expects a synchronous reader callback; read the data inside use() and run async work after");
+  }
+  release(handle);
+  if (outcome.isErr) {
+    return actorFail<R>("INVALID_INPUT", outcome.error);
+  }
+  return Ok(outcome.value.value as unknown) as FutureResult<R>;
+}
+
+/**
+ * Factory for `ActorRef` — main-thread handle to a running actor.
+ * Mirrors `Vm` and `Wasm` handle verbs (`receive`, `subscribe`, `stop`).
  */
 export function createActorRef(options: {
   readonly id: ActorId;
   readonly address: ActorAddress;
-  readonly sendToWorker: (msg: MainToWorkerMessage) => void;
+  readonly deliverMessage: (msg: string, data?: unknown) => FutureResult<void>;
   readonly subscribeToMessages: (fn: (msg: Message) => void) => () => void;
-  readonly terminate: () => void;
+  readonly stopActor: () => void;
   readonly readFromBox: (msg: Message) => ChainableReader | null;
   readonly releaseBox: (handle: Lock) => void;
-  readonly getDiagnostics: () => Result<ActorDiagnostics, string>;
+  readonly getDiagnostics: () => FutureResult<ActorDiagnostics>;
   readonly linkTo: (other: ActorRef | ActorAddress) => void;
   readonly monitor: (other: ActorRef | ActorAddress) => void;
 }): ActorRef {
   const {
     id,
     address,
-    sendToWorker,
+    deliverMessage,
     subscribeToMessages,
-    terminate,
+    stopActor,
     readFromBox,
     releaseBox,
     getDiagnostics,
@@ -39,8 +68,8 @@ export function createActorRef(options: {
     monitor,
   } = options;
 
-  const receive = (msg: unknown): void => {
-    sendToWorker({ type: "SPAWN", data: msg });
+  const receive = (msg: string, data?: unknown): FutureResult<void> => {
+    return deliverMessage(msg, data);
   };
 
   const subscribe = (fn: (msg: Message) => void): (() => void) => {
@@ -55,6 +84,9 @@ export function createActorRef(options: {
     releaseBox(handle);
   };
 
+  const use = <R>(msg: Message, fn: (reader: ChainableReader) => R): FutureResult<R> =>
+    useSharedBox({ msg, read: readFromBox, release: releaseBox, fn });
+
   const link = (other: ActorRef | ActorAddress): void => {
     linkTo(other);
   };
@@ -68,9 +100,10 @@ export function createActorRef(options: {
     address,
     receive,
     subscribe,
-    terminate,
+    stop: stopActor,
     read,
     release,
+    use,
     getDiagnostics,
     link,
     monitor: monitorActor,

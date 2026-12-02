@@ -63,13 +63,13 @@ describe("actor addresses", () => {
     await sup.shutdown();
   });
 
-  it("link/monitor/terminate accept addresses", async () => {
+  it("link/monitor/stop accept addresses", async () => {
     const sup = createSup();
     const a = sup.spawn(() => {}, { name: "a" });
     const b = sup.spawn(() => {}, { name: "b" });
 
     a.link(b.address);
-    a.terminate();
+    a.stop();
     await wait(20);
 
     expect(b.getDiagnostics().isOk).toBe(false);
@@ -79,7 +79,7 @@ describe("actor addresses", () => {
 
   it("self.address matches the ref address", async () => {
     const sup = createSup();
-    const actor = sup.spawn((self) => self.emit("addr", { address: self.address }), { name: "selfish" });
+    const actor = sup.spawn((self) => { self.send("addr", { address: self.address }); }, { name: "selfish" });
 
     const got = await new Promise<Message>((resolve) => {
       actor.subscribe((m) => { if (m.msg === "addr") resolve(m); });
@@ -96,19 +96,20 @@ describe("directed sends", () => {
   it("local actor sends to another local actor with an address from", async () => {
     const sup = createSup();
     const receiver = sup.spawn((self, msg) => {
-      match(msg as Message, {
-        ping: (m) => self.emit("received", { data: m.data, from: m.from }),
-        _: (m) => self.emit("error", { reason: m.msg }),
+      match(msg, {
+        ping: (m) => self.send("received", { data: m.data, from: m.from }),
+        _: (m) => self.send("error", { reason: m.msg }),
       });
     }, { name: "receiver" });
 
     const sender = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string; data: { to: ActorAddress } }, {
+      match(msg, {
         go: async (m) => {
-          const result = await ctx.send(m.data.to, "ping", { n: 1 });
-          self.emit("sent", { ok: result.isOk });
+          const { to } = m.data as { to: ActorAddress };
+          const result = await ctx.send("ping", { n: 1 }, { to });
+          self.send("sent", { ok: result.isOk });
         },
-        _: (m) => self.emit("error", { reason: m.msg }),
+        _: (m) => self.send("error", { reason: m.msg }),
       });
     }, { name: "sender" });
 
@@ -116,7 +117,7 @@ describe("directed sends", () => {
       receiver.subscribe((m) => { if (m.msg === "received") resolve(m); });
     });
 
-    sender.receive({ msg: "go", data: { to: receiver.address } });
+    sender.receive("go", { to: receiver.address });
     const m = await received;
     const payload = m.data as { data: unknown; from: ActorAddress };
 
@@ -129,9 +130,9 @@ describe("directed sends", () => {
   it("supervisor.send delivers from the main-thread address", async () => {
     const sup = createSup();
     const receiver = sup.spawn((self, msg) => {
-      match(msg as Message, {
-        hello: (m) => self.emit("got", { from: m.from, data: m.data }),
-        _: (m) => self.emit("error", { reason: m.msg }),
+      match(msg, {
+        hello: (m) => self.send("got", { from: m.from, data: m.data }),
+        _: (m) => self.send("error", { reason: m.msg }),
       });
     }, { name: "inbox" });
 
@@ -139,7 +140,7 @@ describe("directed sends", () => {
       receiver.subscribe((m) => { if (m.msg === "got") resolve(m); });
     });
 
-    const sent = await sup.send(receiver.address, "hello", { x: 1 });
+    const sent = await sup.send("hello", { x: 1 }, { to: receiver.address });
     expect(sent.isOk).toBe(true);
 
     const m = await received;
@@ -150,22 +151,23 @@ describe("directed sends", () => {
     await sup.shutdown();
   });
 
-  it("local actor sends to a worker actor", async () => {
+  it("actor sends to another worker actor", async () => {
     const sup = createSup();
     const receiver = sup.spawn((self, msg) => {
-      match(msg as Message, {
-        ping: (m) => self.emit("pong", { from: m.from, data: m.data }),
-        _: (m) => self.emit("error", { reason: m.msg }),
+      match(msg, {
+        ping: (m) => self.send("pong", { from: m.from, data: m.data }),
+        _: (m) => self.send("error", { reason: m.msg }),
       });
     }, { name: "worker-receiver" });
 
     const sender = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string; data: { to: ActorAddress } }, {
+      match(msg, {
         go: async (m) => {
-          const result = await ctx.send(m.data.to, "ping", { n: 2 });
-          self.emit("sent", { ok: result.isOk });
+          const { to } = m.data as { to: ActorAddress };
+          const result = await ctx.send("ping", { n: 2 }, { to });
+          self.send("sent", { ok: result.isOk });
         },
-        _: (m) => self.emit("error", { reason: m.msg }),
+        _: (m) => self.send("error", { reason: m.msg }),
       });
     }, { name: "local-sender" });
 
@@ -176,7 +178,7 @@ describe("directed sends", () => {
       receiver.subscribe((m) => { if (m.msg === "pong") resolve(m); });
     });
 
-    sender.receive({ msg: "go", data: { to: receiver.address } });
+    sender.receive("go", { to: receiver.address });
 
     expect(await sent).toBe(true);
     const m = await received;
@@ -187,38 +189,39 @@ describe("directed sends", () => {
     await sup.shutdown();
   });
 
-  it("worker actor sends to a local actor", async () => {
+  it("worker actor sends to another actor and reports category on failure", async () => {
     const sup = createSup();
     const receiver = sup.spawn((self, msg) => {
-      match(msg as Message, {
-        ping: (m) => self.emit("pong", { from: m.from, data: m.data }),
-        _: (m) => self.emit("error", { reason: m.msg }),
+      match(msg, {
+        ping: (m) => self.send("pong", { from: m.from, data: m.data }),
+        _: (m) => self.send("error", { reason: m.msg }),
       });
     }, { name: "local-receiver" });
 
     const sender = sup.spawn((self, msg, ctx) => {
-      match(msg as { msg: string; data: { to: ActorAddress } }, {
+      match(msg, {
         go: async (m) => {
-          const result = await ctx.send(m.data.to, "ping", { n: 3 });
-          self.emit("sent", { ok: result.isOk, error: result.isErr ? result.error : undefined });
+          const { to } = m.data as { to: ActorAddress };
+          const result = await ctx.send("ping", { n: 3 }, { to });
+          self.send("sent", { ok: result.isOk, category: result.isErr ? result.category : undefined });
         },
-        _: (m) => self.emit("error", { reason: m.msg }),
+        _: (m) => self.send("error", { reason: m.msg }),
       });
     }, { name: "worker-sender" });
 
-    const sent = new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    const sent = new Promise<{ ok: boolean; category?: string }>((resolve) => {
       sender.subscribe((m) => {
-        if (m.msg === "sent") resolve(m.data as { ok: boolean; error?: string });
+        if (m.msg === "sent") resolve(m.data as { ok: boolean; category?: string });
       });
     });
     const received = new Promise<Message>((resolve) => {
       receiver.subscribe((m) => { if (m.msg === "pong") resolve(m); });
     });
 
-    sender.receive({ msg: "go", data: { to: receiver.address } });
+    sender.receive("go", { to: receiver.address });
 
     const result = await sent;
-    expect(result).toEqual({ ok: true, error: undefined });
+    expect(result).toEqual({ ok: true, category: undefined });
     const m = await received;
     const payload = m.data as { data: unknown; from: ActorAddress };
     expect(payload.data).toEqual({ n: 3 });
@@ -227,18 +230,18 @@ describe("directed sends", () => {
     await sup.shutdown();
   });
 
-  it("returns Err for unknown and terminated addresses", async () => {
+  it("returns Err for unknown and stopped addresses", async () => {
     const sup = createSup();
     const actor = sup.spawn(() => {}, { name: "short-lived" });
 
-    const unknown = await sup.send({ node: sup.node, actor: "nope" }, "x");
+    const unknown = await sup.send("x", undefined, { to: { node: sup.node, actor: "nope" } });
     expect(unknown.isErr).toBe(true);
-    if (unknown.isErr) expect(unknown.error).toBe("unknown_address");
+    if (unknown.isErr) expect(unknown.category).toBe("UNKNOWN_ADDRESS");
 
-    sup.terminateActor(actor.address);
-    const terminated = await sup.send(actor.address, "x");
-    expect(terminated.isErr).toBe(true);
-    if (terminated.isErr) expect(terminated.error).toBe("unknown_address");
+    sup.stop(actor.address);
+    const stopped = await sup.send("x", undefined, { to: actor.address });
+    expect(stopped.isErr).toBe(true);
+    if (stopped.isErr) expect(stopped.category).toBe("UNKNOWN_ADDRESS");
 
     await sup.shutdown();
   });
@@ -247,11 +250,11 @@ describe("directed sends", () => {
     const sup = createSup("node-a");
     const actor = sup.spawn(() => {}, { name: "local-only" });
 
-    const result = await sup.send({ node: "node-b", actor: actor.address.actor }, "x");
+    const result = await sup.send("x", undefined, { to: { node: "node-b", actor: actor.address.actor } });
     expect(result.isErr).toBe(true);
     if (result.isErr) {
-      expect(result.error).toBe("cluster_mismatch");
-      expect(result.raw?.message).toContain("local-only");
+      expect(result.category).toBe("CLUSTER_MISMATCH");
+      expect(result.error).toContain("local-only");
     }
 
     await sup.shutdown();
@@ -267,9 +270,9 @@ describe("address lifecycle", () => {
     });
 
     const actor = group.spawn((self, msg) => {
-      match(msg as Message, {
+      match(msg, {
         boom: () => { throw new Error("boom"); },
-        who: () => self.emit("alive", { id: self.id }),
+        who: () => self.send("alive", { id: self.id }),
         _: () => {},
       });
     }, { name: "restartable" });
@@ -284,11 +287,11 @@ describe("address lifecycle", () => {
       }
     });
 
-    actor.receive({ msg: "boom" });
+    actor.receive("boom");
 
     const deadline = Date.now() + 3000;
     while (Date.now() < deadline && !alive.some((a) => a.id !== oldId)) {
-      await sup.send(address, "who");
+      await sup.send("who", undefined, { to: address });
       await wait(20);
     }
 
@@ -302,24 +305,20 @@ describe("address lifecycle", () => {
   it("Tier 2 inbox messages carry an address from", async () => {
     const sup = createSup();
     const reader = sup.spawn((self, msg) => {
-      match(msg as Message, {
-        payload: (m) => self.emit("read", { from: m.from, hasHandle: !!m.handle }),
-        _: (m) => self.emit("error", { reason: m.msg }),
+      match(msg, {
+        payload: (m) => self.send("read", { from: m.from, hasHandle: !!m.handle }),
+        _: (m) => self.send("error", { reason: m.msg }),
       });
     }, { name: "reader" });
 
     const writer = sup.spawn(async (self, msg, ctx) => {
-      match(msg as { msg: string; data: { readerId: string } }, {
+      match(msg, {
         write: async (m) => {
-          const result = await ctx.write({
-            msg: "payload",
-            type: "json",
-            data: ctx.fmt.encode({ x: 1 }),
-            share: [m.data.readerId],
-          });
-          self.emit("wrote", { ok: result.isOk });
+          const { readerId } = m.data as { readerId: string };
+          const result = await ctx.write("payload", { x: 1 }, { share: [readerId] });
+          self.send("wrote", { ok: result.isOk });
         },
-        _: (m) => self.emit("error", { reason: m.msg }),
+        _: (m) => self.send("error", { reason: m.msg }),
       });
     }, { name: "writer" });
 
@@ -327,7 +326,7 @@ describe("address lifecycle", () => {
       reader.subscribe((m) => { if (m.msg === "read") resolve(m); });
     });
 
-    writer.receive({ msg: "write", data: { readerId: reader.id } });
+    writer.receive("write", { readerId: reader.id });
     const m = await received;
     const payload = m.data as { hasHandle: boolean; from: ActorAddress };
 
@@ -347,7 +346,7 @@ describe("address lifecycle", () => {
     });
 
     watcher.monitor(target.address);
-    sup.terminateActor(target.id);
+    sup.stop(target.id);
 
     const m = await down;
     expect((m.data as { address: ActorAddress }).address).toEqual(target.address);

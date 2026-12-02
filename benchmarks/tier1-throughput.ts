@@ -37,9 +37,9 @@ export async function tier1Throughput(): Promise<BenchResult> {
 
   const actor = sup.spawn(async (self) => {
     for (let i = 0; i < 100; i++) {
-      self.emit("tick", { i });
+      self.send("tick", { i });
     }
-    self.emit("done");
+    self.send("done");
   });
 
   const result = await bench("tier1: 100 signals dispatched", async () => {

@@ -1,105 +1,86 @@
 # Addressing
 
-**Category:** Concept
-
-Send a message to a specific actor without holding its reference
-
-## Intent
-
-Actors need a way to reach each other by identity. An address names an actor
-without exposing a process handle. You pass the handle you already have, and the
-runtime resolves the address for you.
+Send messages to a specific actor by handle or serializable address
 
 ## Addresses
 
+Every actor has a serializable address:
+
 ```typescript
 type ActorAddress = {
-  cluster?: string;
-  node: string;
-  actor: string;
+  readonly cluster?: string;
+  readonly node: string;
+  readonly actor: string;
 };
 ```
 
-- `actor` is the stable name from `spawn(callback, { name: "greeter" })`. Names are unique per supervisor and survive a supervised restart.
-- `node` identifies the runtime. Both sides use the same value when you configure `createSupervisor({ node: "node-a" })`.
-- `cluster` appears for actors bound to a cluster. It stays internal to routing.
+- `actor` is the stable name passed to `spawn(source, { name: "greeter" })`. Names are unique per supervisor and survive a supervised restart.
+- `node` identifies the supervisor runtime (`createSupervisor({ node: "node-a" })`).
+- `cluster` appears on actors bound to a cluster.
 - Unnamed actors use their instance identifier, which changes after a restart.
 
-You do not build addresses. Routing and supervision APIs accept an actor handle
-or an address and read the address from it. `ActorRef.address` and `self.address` expose the
-actor's own address when you need to store one.
+Routing and supervision calls accept either an `ActorRef` handle or an `ActorAddress`. Read an actor's address from `actor.address` or `self.address` whenever you need to store or forward it.
 
-## Sending
+## Directed sending
+
+Use `fn(msg, data, { to })` from the supervisor or inside an actor:
 
 ```typescript
 const greeter = supervisor.spawn(handler, { name: "greeter" });
 
-const sent = await supervisor.send(greeter, "greet", { text: "hi" });
+const sent = await supervisor.send("greet", { text: "hi" }, { to: greeter });
 if (sent.isErr) {
-  println(sent.error, sent.raw?.message);
+  println(sent.category, sent.error);
 }
 ```
 
 Inside an actor body, use `ctx.send`:
 
 ```typescript
-const sent = await ctx.send(other, "ping", { n: 1 });
+const sent = await ctx.send("ping", { n: 1 }, { to: other });
 ```
 
-`send` delivers a directed message to one actor. It returns
-`Promise<Result<void, ActorErrorCode>>`:
+`send` returns `Promise<FutureResult<void>>`:
 
-- `Ok` means the message is in a live actor's delivery queue. It does not prove the actor handled it.
-- `Err` carries a code such as `unknown_address`, `actor_terminated`, `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`, `send_timeout`, or `delivery_failed`.
+- `Ok` confirms the message entered a live actor queue.
+- `Err` carries a human-readable `.error` and a stable `.category`.
 
-The receiving message includes `from`, the sender's address. Reply to it with
-`ctx.send(msg.from, ...)` or use `request` when you need a response. See
-[Request and Response](./request-response.md).
+Every delivered message carries `msg.from`, the sender's address. Reply by sending back to `{ to: msg.from }`. See [Messaging](./messaging.md).
 
-## Broadcast and directed delivery
+## Broadcast versus directed delivery
 
-- `self.emit(msg, data)` publishes a signal to the actor's subscribers.
-- `ctx.send(actor, msg, data)` delivers to another actor body.
-
-Use `emit` for progress and status. Use `send` for work addressed to a specific
-actor.
+- `self.send(msg, data?)` publishes to the actor's subscribers (progress, status, events).
+- `ctx.send(msg, data, { to })` delivers to one specific actor body.
 
 ## Supervision by address
 
-`link`, `monitor`, and `supervisor.terminateActor` accept an actor handle or an
-address:
+`link`, `monitor`, and `supervisor.stop` accept either an actor handle or an address:
 
 ```typescript
 watcher.monitor(target.address);
-supervisor.terminateActor(target.address);
+supervisor.stop(target.address);
 ```
+
+## Error categories
+
+| Category | Meaning |
+|---|---|
+| `UNKNOWN_ADDRESS` | No live actor matches the address |
+| `ACTOR_STOPPED` | The target stopped before delivery |
+| `CLUSTER_MISMATCH` | Sender and target are in different clusters, or one is local-only |
+| `UNKNOWN_NODE` | No peer is configured for the target node |
+| `TRANSPORT_FAILED` | Network delivery failed |
+| `AUTH_FAILED` | The peer rejected the connection or message |
 
 ## Constraints
 
-- An actor without a cluster can address actors on the same supervisor only.
+- An actor without a cluster addresses actors on the same supervisor only.
 - Actors in different clusters cannot message each other.
 - Names are unique per supervisor while the actor is alive.
-- Addresses are not authority. Reachability does not grant resource access. See [Capabilities](./capabilities.md).
-
-## Failure modes
-
-| Code | Meaning |
-|---|---|
-| `unknown_address` | No live actor matches the address |
-| `actor_terminated` | The target stopped before delivery |
-| `cluster_mismatch` | Sender and target are not in the same cluster, or both are local-only |
-| `unknown_node` | No peer is configured for the target node |
-| `transport_failed` | The network delivery failed |
-| `auth_failed` | The peer rejected the connection or signature |
-
-## Non-goals
-
-- Direct object calls on a remote actor
-- Global name discovery across nodes
-- Stable addresses for unnamed actors
+- Reachability does not grant resource access. See [Capabilities](./capabilities.md).
 
 ## See Also
 
+- [Messaging](./messaging.md)
 - [Clusters and Transport](./transport.md)
-- [Request and Response](./request-response.md)
-- [Fan-out and Reduction](./fan-out.md)
+- [Fan-out](./fan-out.md)

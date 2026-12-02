@@ -1,42 +1,17 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { actorErr, actorOk } from "./errors";
 import { isFileSource } from "./wasm";
-import type { MainToVmMessage, Vm, VmMessage, VmSource, VmToMainMessage } from "./types";
+import type { FutureResult, MainToVmMessage, Vm, VmMessage, VmSource, VmToMainMessage } from "./types";
 
 /**
- * createVm — isolated OS subprocess for UNTRUSTED code.
+ * createVm — isolated OS subprocess for untrusted code.
  *
- * ⚠️ HEAVY. Do not use by default. This spawns a real subprocess:
- *   • ~50-100ms one-time spawn cost
- *   • its own process memory footprint (separate heap, own RSS)
- *   • data serialized over IPC both ways (NO zero-copy across the boundary)
- *   • a whole separate process to manage, monitor, and clean up
+ * Uses the same handle verbs as `ActorRef` and `createWasm`:
+ * `receive(msg, data?)` delivers into the VM, `subscribe(fn)` listens to
+ * messages sent out by the VM, and `stop()` kills the subprocess.
  *
- * Use ONLY when you need hard isolation that threads cannot give:
- *   • untrusted/plugin code — a native crash must not kill your process
- *   • multi-tenant bounding — per-tenant OS-level memory limits
- *   • risky native addons (sharp, canvas, node-gyp) with segfault potential
- *
- * For everything else, prefer createSupervisor — it gives logical
- * per-actor isolation at thread cost.
- *
- * The VM is deliberately simple: NO actors, NO spawn, NO groups, NO links,
- * NO supervision, NO Tier 2, NO memory pool. One actor body, one subprocess,
- * send + receive. Limited by design to prevent overuse.
- *
- * Accepts an inline callback (default) or `{ file: "./handler.ts" }` exporting
- * a default handler function.
- *
- * @example
- * const vm = createVm(async (self, msg, ctx) => {
- *   ctx.match(msg, {
- *     transform: (m) => self.emit("result", { data: untrustedTransform(m.data) }),
- *     _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
- *   });
- * });
- * vm.send({ msg: "transform", data: "..." });
- * vm.receive((m) => match(m, { result: (m) => println(m.data) }));
- * await vm.close();
+ * Accepts an inline callback (default) or `{ file: "./handler.ts" }`.
  */
 export function createVm(source: VmSource): Vm {
   const resolvedFile = isFileSource(source) ? resolve(source.file) : undefined;
@@ -58,7 +33,7 @@ export function createVm(source: VmSource): Vm {
     onExit: (code, signal) => {
       if (!closed) {
         console.error(
-          `[vm ${vmId}] subprocess exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}); vm closed`
+          `[vm ${vmId}] subprocess exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}); vm stopped`,
         );
         closed = true;
         subscribers.clear();
@@ -78,7 +53,7 @@ export function createVm(source: VmSource): Vm {
       case "ERROR": {
         if (!closed) {
           console.error(`[vm ${vmId}] error: ${msg.error}`);
-          void close();
+          void stop();
         }
         break;
       }
@@ -92,17 +67,22 @@ export function createVm(source: VmSource): Vm {
     }
   }
 
-  function send(msg: unknown): void {
-    if (closed) return;
-    child.send({ type: "MSG", msg } satisfies MainToVmMessage);
+  function receive(msg: string, data?: unknown): FutureResult<void> {
+    if (closed) {
+      return actorErr("ISOLATE_CLOSED", `VM ${vmId} is stopped`);
+    }
+    const envelope: VmMessage = { msg, ...(data !== undefined ? { data } : {}), from: "host" };
+    child.send({ type: "MSG", msg: envelope } satisfies MainToVmMessage);
+    return actorOk();
   }
 
-  function receive(fn: (msg: VmMessage) => void): () => void {
+  function subscribe(fn: (msg: VmMessage) => void): () => void {
+    if (closed) return () => {};
     subscribers.add(fn);
     return () => subscribers.delete(fn);
   }
 
-  async function close(): Promise<void> {
+  async function stop(): Promise<void> {
     if (closed) return;
     closed = true;
     subscribers.clear();
@@ -110,16 +90,13 @@ export function createVm(source: VmSource): Vm {
     child.kill();
   }
 
-  // Send INIT once the IPC channel is open
   const initMsg: MainToVmMessage = resolvedFile
     ? { type: "INIT", vmId, file: resolvedFile }
     : { type: "INIT", vmId, callback: (source as Exclude<VmSource, { file: string }>).toString() };
   child.send(initMsg);
 
-  return Object.freeze({ id: vmId, send, receive, close });
+  return Object.freeze({ id: vmId, receive, subscribe, stop });
 }
-
-// --- ID generation (mirrors supervisor) ---
 
 let idCounter = 0;
 function generateId(prefix: string): string {

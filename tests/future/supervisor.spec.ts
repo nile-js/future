@@ -28,10 +28,10 @@ describe("tier 1 messaging", () => {
   beforeEach(() => { sup = makeSupervisor(); });
   afterEach(async () => { await sup.shutdown(); });
 
-  it("self.emit(msg, data) delivers to subscribers with correct shape", async () => {
+  it("self.send(msg, data) delivers to subscribers with correct shape", async () => {
     const messages: Message[] = [];
     const actor = sup.spawn(async (self) => {
-      self.emit("progress", { percent: 0.5 });
+      self.send("progress", { percent: 0.5 });
     });
 
     actor.subscribe((msg) => messages.push(msg));
@@ -49,7 +49,7 @@ describe("tier 1 messaging", () => {
   it("from field is auto-injected by supervisor, not settable by sender", async () => {
     const messages: Message[] = [];
     const actor = sup.spawn(async (self) => {
-      self.emit("test", { from: "fake" });
+      self.send("test", { from: "fake" });
     });
 
     actor.subscribe((msg) => messages.push(msg));
@@ -66,7 +66,7 @@ describe("tier 1 messaging", () => {
     const msgs1: Message[] = [];
     const msgs2: Message[] = [];
     const actor = sup.spawn(async (self) => {
-      self.emit("hello");
+      self.send("hello");
     });
 
     actor.subscribe((msg) => msgs1.push(msg));
@@ -83,7 +83,7 @@ describe("tier 1 messaging", () => {
   it("unsubscribe stops delivery", async () => {
     const messages: Message[] = [];
     const actor = sup.spawn(async (self) => {
-      self.emit("msg1");
+      self.send("msg1");
     });
 
     const unsub = actor.subscribe((msg) => messages.push(msg));
@@ -103,7 +103,7 @@ describe("tier 1 messaging", () => {
     sup.subscribe((msg) => messages.push(msg as Message));
 
     const actor = sup.spawn(async (self) => {
-      self.emit("broadcast");
+      self.send("broadcast");
     });
     actor.receive("start");
     await wait(600);
@@ -124,12 +124,7 @@ describe("tier 2 shared memory", () => {
 
   it("owner share: Tier 2 auto-delivers handle to main-thread subscriber (no self.emit)", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      await ctx.write({
-        msg: "auto-data",
-        type: "json",
-        data: ctx.fmt.json.encode({ auto: true, value: 42 }),
-        share: "owner",
-      });
+      await ctx.write("auto-data", { auto: true, value: 42 }, { share: "owner" });
     });
 
     const data = await new Promise<unknown>((resolve) => {
@@ -151,16 +146,11 @@ describe("tier 2 shared memory", () => {
 
   it("ctx.write returns Lock with epoch via Result", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "data",
-        type: "json",
-        data: ctx.fmt.json.encode({ value: 42 }),
-        share: "owner",
-      });
+      const result = await ctx.write("data", { value: 42 }, { share: "owner" });
       if (result.isOk) {
-        self.emit("write_ok", { boxIndex: result.value.boxIndex, epoch: result.value.epoch });
+        self.send("write_ok", { boxIndex: result.value.boxIndex, epoch: result.value.epoch });
       } else {
-        self.emit("write_err", { error: result.error });
+        self.send("write_err", { error: result.error });
       }
     });
 
@@ -179,14 +169,9 @@ describe("tier 2 shared memory", () => {
 
   it("actor.read(msg) returns ChainableReader for Tier 2 messages", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "result",
-        type: "json",
-        data: ctx.fmt.json.encode({ hello: "world" }),
-        share: "owner",
-      });
+      const result = await ctx.write("result", { hello: "world" }, { share: "owner" });
       if (result.isOk) {
-        self.emit("result", { handle: result.value });
+        self.send("result", { handle: result.value });
       }
     });
 
@@ -209,7 +194,7 @@ describe("tier 2 shared memory", () => {
 
   it("actor.read(msg) returns null for Tier 1 messages (no handle)", async () => {
     const actor = sup.spawn(async (self) => {
-      self.emit("tier1", { value: 1 });
+      self.send("tier1", { value: 1 });
     });
 
     const result = await new Promise<unknown>((resolve) => {
@@ -227,14 +212,9 @@ describe("tier 2 shared memory", () => {
 
   it("actor.release(handle) frees the box for reuse", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "data",
-        type: "binary",
-        data: new Uint8Array([1, 2, 3]),
-        share: "owner",
-      });
+      const result = await ctx.write("data", new Uint8Array([1, 2, 3]), { type: "binary", share: "owner" });
       if (result.isOk) {
-        self.emit("written", { handle: result.value });
+        self.send("written", { handle: result.value });
       }
     });
 
@@ -261,13 +241,8 @@ describe("tier 2 shared memory", () => {
 
   it("ChainableReader.json() decodes JSON data", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "json",
-        type: "json",
-        data: ctx.fmt.json.encode({ key: "value" }),
-        share: "owner",
-      });
-      if (result.isOk) self.emit("json", { handle: result.value });
+      const result = await ctx.write("json", { key: "value" }, { type: "json", share: "owner" });
+      if (result.isOk) self.send("json", { handle: result.value });
     });
 
     const data = await new Promise<unknown>((resolve) => {
@@ -286,13 +261,8 @@ describe("tier 2 shared memory", () => {
 
   it("ChainableReader.string() decodes string data", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "str",
-        type: "string",
-        data: ctx.fmt.string.encode("hello world"),
-        share: "owner",
-      });
-      if (result.isOk) self.emit("str", { handle: result.value });
+      const result = await ctx.write("str", "hello world", { type: "string", share: "owner" });
+      if (result.isOk) self.send("str", { handle: result.value });
     });
 
     const data = await new Promise<string>((resolve) => {
@@ -322,13 +292,8 @@ describe("authorization", () => {
 
   it("owner share: only writer can read (via main-thread subscriber)", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "private",
-        type: "json",
-        data: ctx.fmt.json.encode({ secret: true }),
-        share: "owner",
-      });
-      if (result.isOk) self.emit("private", { handle: result.value });
+      const result = await ctx.write("private", { secret: true }, { share: "owner" });
+      if (result.isOk) self.send("private", { handle: result.value });
     });
 
     const data = await new Promise<unknown>((resolve) => {
@@ -349,14 +314,9 @@ describe("authorization", () => {
     const group = sup.createGroup({ strategy: "one-for-one" });
 
     const writer = group.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "shared",
-        type: "json",
-        data: ctx.fmt.json.encode({ team: true }),
-        share: "group",
-      });
+      const result = await ctx.write("shared", { team: true }, { share: "group" });
       if (result.isOk) {
-        self.emit("shared", { handle: result.value });
+        self.send("shared", { handle: result.value });
       }
     });
 
@@ -388,22 +348,22 @@ describe("lifecycle", () => {
   it("spawn creates actor with unique id", async () => {
     const actors: ActorRef[] = [];
     for (let i = 0; i < 3; i++) {
-      actors.push(sup.spawn(async (self) => { self.emit("init"); }));
+      actors.push(sup.spawn(async (self) => { self.send("init"); }));
     }
 
     const ids = actors.map((a) => a.id);
     expect(new Set(ids).size).toBe(3);
 
-    for (const a of actors) a.terminate();
+    for (const a of actors) a.stop();
     await wait(100);
   });
 
   it("terminate kills worker thread", async () => {
-    const actor = sup.spawn(async (self) => { self.emit("alive"); });
+    const actor = sup.spawn(async (self) => { self.send("alive"); });
     actor.receive("start");
     await wait(100);
 
-    actor.terminate();
+    actor.stop();
     await wait(200);
 
     const diag = actor.getDiagnostics();
@@ -413,7 +373,7 @@ describe("lifecycle", () => {
   it("shutdown terminates all actors", async () => {
     const actors: ActorRef[] = [];
     for (let i = 0; i < 3; i++) {
-      actors.push(sup.spawn(async (self) => { self.emit("i"); }));
+      actors.push(sup.spawn(async (self) => { self.send("i"); }));
     }
 
     await wait(100);
@@ -428,10 +388,10 @@ describe("lifecycle", () => {
 
   it("enforces maxActors limit", async () => {
     const limited = makeSupervisor({ maxActors: 2 });
-    limited.spawn(async (self) => { self.emit("a"); });
-    limited.spawn(async (self) => { self.emit("b"); });
+    limited.spawn(async (self) => { self.send("a"); });
+    limited.spawn(async (self) => { self.send("b"); });
 
-    expect(() => limited.spawn(async (self) => { self.emit("c"); })).toThrow("Max actors limit reached");
+    expect(() => limited.spawn(async (self) => { self.send("c"); })).toThrow("Max actors limit reached");
 
     await limited.shutdown();
   });
@@ -465,7 +425,7 @@ describe("supervision", () => {
 
     const group = sup.createGroup({ strategy: "one-for-one", retry: { max: 2, backoff: "fixed" } });
 
-    group.spawn(async (self) => { self.emit("stable"); });
+    group.spawn(async (self) => { self.send("stable"); });
     group.spawn(async () => { throw new Error("fail"); });
 
     await wait(500);
@@ -489,8 +449,8 @@ describe("diagnostics", () => {
   afterEach(async () => { await sup.shutdown(); });
 
   it("getDiagnostics returns supervisor metrics", async () => {
-    sup.spawn(async (self) => { self.emit("a"); });
-    sup.spawn(async (self) => { self.emit("b"); });
+    sup.spawn(async (self) => { self.send("a"); });
+    sup.spawn(async (self) => { self.send("b"); });
 
     await wait(100);
     const diag = sup.getDiagnostics();
@@ -503,7 +463,7 @@ describe("diagnostics", () => {
   });
 
   it("actor.getDiagnostics returns per-actor metrics", async () => {
-    const actor = sup.spawn(async (self) => { self.emit("x"); });
+    const actor = sup.spawn(async (self) => { self.send("x"); });
     actor.receive("start");
     await wait(100);
 
@@ -529,9 +489,9 @@ describe("edge cases", () => {
   it("rapid spawn/terminate cycles", async () => {
     const actors: ActorRef[] = [];
     for (let i = 0; i < 10; i++) {
-      const a = sup.spawn(async (self) => { self.emit("i"); });
+      const a = sup.spawn(async (self) => { self.send("i"); });
       actors.push(a);
-      if (i % 2 === 0) a.terminate();
+      if (i % 2 === 0) a.stop();
     }
     await wait(300);
 
@@ -541,17 +501,17 @@ describe("edge cases", () => {
     }
 
     for (const a of actors) {
-      try { a.terminate(); } catch { /* already terminated */ }
+      try { a.stop(); } catch { /* already terminated */ }
     }
     await wait(100);
   });
 
   it("linked actors: terminate one kills both", async () => {
-    const a = sup.spawn(async (self) => { self.emit("a"); });
-    const b = sup.spawn(async (self) => { self.emit("b"); });
+    const a = sup.spawn(async (self) => { self.send("a"); });
+    const b = sup.spawn(async (self) => { self.send("b"); });
 
     a.link(b);
-    a.terminate();
+    a.stop();
     await wait(200);
 
     const diagA = a.getDiagnostics();
@@ -564,7 +524,7 @@ describe("edge cases", () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
       const encoded = ctx.fmt.encode({ test: 123 });
       const decoded = ctx.fmt.decode(encoded);
-      self.emit("roundtrip", decoded);
+      self.send("roundtrip", decoded);
     });
 
     const result = await new Promise<unknown>((resolve) => {
@@ -593,16 +553,11 @@ describe("epoch stale-handle rejection", () => {
 
   it("stale epoch cannot read recycled box", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "data",
-        type: "json",
-        data: ctx.fmt.json.encode({ value: 42 }),
-        share: "owner",
-      });
+      const result = await ctx.write("data", { value: 42 }, { share: "owner" });
       if (result.isOk) {
-        self.emit("written", { handle: result.value });
+        self.send("written", { handle: result.value });
         ctx.release(result.value);
-        self.emit("released");
+        self.send("released");
       }
     });
 
@@ -648,7 +603,7 @@ describe("per-actor INBOX delivery", () => {
         if (m.handle) {
           const data = ctx.read(m);
           if (data) {
-            self.emit("inbox-received", { json: data.json(), from: m.from });
+            self.send("inbox-received", { json: data.json(), from: m.from });
           }
         }
       });
@@ -668,13 +623,8 @@ describe("per-actor INBOX delivery", () => {
     await wait(100);
 
     const writer = group.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "shared-data",
-        type: "json",
-        data: ctx.fmt.json.encode({ team: true, value: 99 }),
-        share: "group",
-      });
-      if (result.isOk) self.emit("written");
+      const result = await ctx.write("shared-data", { team: true, value: 99 }, { share: "group" });
+      if (result.isOk) self.send("written");
     });
 
     writer.receive("write");
@@ -703,7 +653,7 @@ describe("authorization enforcement", () => {
       if (m.handle) {
         const data = ctx.read(m);
         if (data) {
-          self.emit("inbox-leak", { json: data.json() });
+          self.send("inbox-leak", { json: data.json() });
         }
       }
     });
@@ -716,13 +666,8 @@ describe("authorization enforcement", () => {
     await wait(100);
 
     const writer = group.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "private-data",
-        type: "json",
-        data: ctx.fmt.json.encode({ secret: true }),
-        share: "owner",
-      });
-      if (result.isOk) self.emit("written");
+      const result = await ctx.write("private-data", { secret: true }, { share: "owner" });
+      if (result.isOk) self.send("written");
     });
 
     await new Promise<void>((resolve) => {
@@ -738,13 +683,8 @@ describe("authorization enforcement", () => {
 
   it("main-thread subscriber CAN read owner-share data", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "owner-data",
-        type: "json",
-        data: ctx.fmt.json.encode({ secret: true }),
-        share: "owner",
-      });
-      if (result.isOk) self.emit("owner-data", { handle: result.value });
+      const result = await ctx.write("owner-data", { secret: true }, { share: "owner" });
+      if (result.isOk) self.send("owner-data", { handle: result.value });
     });
 
     const data = await new Promise<unknown>((resolve) => {
@@ -775,45 +715,30 @@ describe("one writer per WRITING box", () => {
   it("concurrent writes queue when pool full, FIFO order", async () => {
     // Actor A: writes, holds box, releases after signal
     const actorA = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "fill-a",
-        type: "json",
-        data: ctx.fmt.json.encode({ actor: "A" }),
-        share: "owner",
-      });
+      const result = await ctx.write("fill-a", { actor: "A" }, { share: "owner" });
       if (result.isOk) {
-        self.emit("a-written");
+        self.send("a-written");
         // Hold box for 1s then release
         await new Promise((r) => setTimeout(r, 1000));
         ctx.release(result.value);
-        self.emit("a-released");
+        self.send("a-released");
       }
     });
 
     // Actor B: writes and holds box long time
     const actorB = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "fill-b",
-        type: "json",
-        data: ctx.fmt.json.encode({ actor: "B" }),
-        share: "owner",
-      });
+      const result = await ctx.write("fill-b", { actor: "B" }, { share: "owner" });
       if (result.isOk) {
-        self.emit("b-written");
+        self.send("b-written");
         await new Promise((r) => setTimeout(r, 10000));
       }
     });
 
     // Actor C: will queue
     const actorC = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "queued-c",
-        type: "json",
-        data: ctx.fmt.json.encode({ actor: "C" }),
-        share: "owner",
-      });
+      const result = await ctx.write("queued-c", { actor: "C" }, { share: "owner" });
       if (result.isOk) {
-        self.emit("c-written", { handle: result.value });
+        self.send("c-written", { handle: result.value });
       }
     });
 
@@ -874,13 +799,8 @@ describe("lease expiry kills WRITING actor", () => {
     // Must run in a worker: Atomics.wait blocks the thread for 10s, which
     // would freeze the main thread (and the whole suite) in-process.
     const writer = sup.spawn((self, _msg, ctx) => {
-      ctx.write({
-        msg: "long-write",
-        type: "json",
-        data: ctx.fmt.json.encode({ slow: true }),
-        share: "owner",
-      });
-      self.emit("write-requested");
+      ctx.write("long-write", { slow: true }, { share: "owner" });
+      self.send("write-requested");
       // Block worker — prevents processing WRITE_GRANTED → no COMMIT
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
     });
@@ -902,7 +822,7 @@ describe("lease expiry kills WRITING actor", () => {
 
     // Trigger checkLeases via another actor's send (handleSend calls checkLeases)
     const trigger = sup.spawn(async (self) => {
-      self.emit("trigger-check");
+      self.send("trigger-check");
     });
 
     await new Promise<void>((resolve) => {
@@ -933,7 +853,7 @@ describe("monitoring", () => {
     const monitor = sup.spawn(async () => {});
 
     const target = sup.spawn(async (self) => {
-      self.emit("alive");
+      self.send("alive");
     });
 
     monitor.monitor(target);
@@ -947,7 +867,7 @@ describe("monitoring", () => {
           resolve(m);
         }
       });
-      target.terminate();
+      target.stop();
     });
 
     expect(downMsg.msg).toBe("DOWN");
@@ -970,7 +890,7 @@ describe("supervisor.terminateActor", () => {
 
   it("terminates actor by ID", async () => {
     const actor = sup.spawn(async (self) => {
-      self.emit("alive");
+      self.send("alive");
     });
 
     actor.receive("start");
@@ -979,7 +899,7 @@ describe("supervisor.terminateActor", () => {
     const diagBefore = actor.getDiagnostics();
     expect(diagBefore.isOk).toBe(true);
 
-    sup.terminateActor(actor.id);
+    sup.stop(actor.id);
     await wait(200);
 
     const diagAfter = actor.getDiagnostics();
@@ -999,7 +919,7 @@ describe("ctx.isCancelled", () => {
 
   it("isCancelled is false during normal execution", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      self.emit("cancelled", { value: ctx.isCancelled });
+      self.send("cancelled", { value: ctx.isCancelled });
     });
 
     const result = await new Promise<boolean>((resolve) => {
@@ -1017,7 +937,7 @@ describe("ctx.isCancelled", () => {
 
   it("isCancelled becomes true after termination signal", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      self.emit("before", { value: ctx.isCancelled });
+      self.send("before", { value: ctx.isCancelled });
       await new Promise((r) => setTimeout(r, 10000));
     });
 
@@ -1033,7 +953,7 @@ describe("ctx.isCancelled", () => {
 
     expect(beforeVal).toBe(false);
 
-    actor.terminate();
+    actor.stop();
     await wait(200);
 
     const diag = actor.getDiagnostics();
@@ -1055,13 +975,8 @@ describe("ChainableReader.binary and raw", () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
       // Create bytes INSIDE callback (not in closure — callback is serialized)
       const bytes = new Uint8Array([0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
-      const result = await ctx.write({
-        msg: "binary-data",
-        type: "binary",
-        data: bytes,
-        share: "owner",
-      });
-      if (result.isOk) self.emit("binary-data", { handle: result.value });
+      const result = await ctx.write("binary-data", bytes, { type: "binary", share: "owner" });
+      if (result.isOk) self.send("binary-data", { handle: result.value });
     });
 
     const data = await new Promise<Uint8Array>((resolve, reject) => {
@@ -1088,13 +1003,8 @@ describe("ChainableReader.binary and raw", () => {
   it("raw() returns Uint8Array with correct bytes", async () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
       const bytes = new Uint8Array([0xCA, 0xFE, 0xBA, 0xBE]);
-      const result = await ctx.write({
-        msg: "raw-data",
-        type: "binary",
-        data: bytes,
-        share: "owner",
-      });
-      if (result.isOk) self.emit("raw-data", { handle: result.value });
+      const result = await ctx.write("raw-data", bytes, { type: "binary", share: "owner" });
+      if (result.isOk) self.send("raw-data", { handle: result.value });
     });
 
     const data = await new Promise<Uint8Array>((resolve, reject) => {
@@ -1131,19 +1041,14 @@ describe("explicit heartbeat", () => {
   it("ctx.heartbeat() resets lease timer for WRITING boxes", async () => {
     // Actor writes, then heartbeats repeatedly to stay alive past lease expiry
     const actor = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "data",
-        type: "json",
-        data: ctx.fmt.json.encode({ v: 1 }),
-        share: "owner",
-      });
+      const result = await ctx.write("data", { v: 1 }, { share: "owner" });
       if (result.isOk) {
         // Heartbeat 3 times with 100ms gaps — total 300ms, past the 300ms lease
         for (let i = 0; i < 3; i++) {
           await new Promise((r) => setTimeout(r, 100));
           ctx.heartbeat();
         }
-        self.emit("survived");
+        self.send("survived");
         ctx.release(result.value);
       }
     });
@@ -1164,7 +1069,7 @@ describe("explicit heartbeat", () => {
       ctx.heartbeat();
       ctx.heartbeat();
       ctx.heartbeat();
-      self.emit("done");
+      self.send("done");
     });
 
     await new Promise<void>((resolve) => {
@@ -1189,14 +1094,14 @@ describe("implicit heartbeat", () => {
   beforeEach(() => { sup = makeSupervisor({ leaseMs: 300 }); });
   afterEach(async () => { await sup.shutdown(); });
 
-  it("self.emit() resets lastHeartbeatAt", async () => {
+  it("self.send() resets lastHeartbeatAt", async () => {
     const actor = sup.spawn(async (self) => {
       // Send messages with gaps — each send is an implicit heartbeat
       for (let i = 0; i < 4; i++) {
         await new Promise((r) => setTimeout(r, 80));
-        self.emit("tick", { i });
+        self.send("tick", { i });
       }
-      self.emit("done");
+      self.send("done");
     });
 
     await new Promise<void>((resolve) => {
@@ -1246,7 +1151,7 @@ describe("resource manager integration", () => {
     const actor = sup.spawn(async (self, _msg, ctx) => {
       const db = ctx.resources.db!;
       const result = await db.query!({ sql: "SELECT 1" });
-      self.emit("query-result", result);
+      self.send("query-result", result);
     });
 
     const data = await new Promise<unknown>((resolve, reject) => {
@@ -1266,9 +1171,9 @@ describe("resource manager integration", () => {
       try {
         const ns = ctx.resources.nonexistent!;
         await ns.foo!({});
-        self.emit("no-error");
+        self.send("no-error");
       } catch (e) {
-        self.emit("caught-error", { error: String(e) });
+        self.send("caught-error", { error: String(e) });
       }
     });
 
@@ -1304,9 +1209,9 @@ describe("ctx.spawn from worker", () => {
     // parent would spawn a local child instead — different path).
     const parent = sup.spawn(async (self, _msg, ctx) => {
       const child = await ctx.spawn(async (childSelf) => {
-        childSelf.emit("child-ready");
+        childSelf.send("child-ready");
       });
-      self.emit("child-id", { childId: child.id });
+      self.send("child-id", { childId: child.id });
     });
 
     const childId = await new Promise<string>((resolve, reject) => {
@@ -1378,7 +1283,7 @@ describe("callback validation", () => {
   it("accepts safe callback", async () => {
     const messages: Message[] = [];
     const actor = sup.spawn(async (self) => {
-      self.emit("safe", { ok: true });
+      self.send("safe", { ok: true });
     });
     actor.subscribe((msg) => messages.push(msg as Message));
     actor.receive("start");
@@ -1402,20 +1307,15 @@ describe("linked authorization", () => {
 
   it("linked actors can read each other's data with share: linked", async () => {
     const writer = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "linked-data",
-        type: "json",
-        data: ctx.fmt.json.encode({ shared: true }),
-        share: "linked",
-      });
-      if (result.isOk) self.emit("written", { handle: result.value });
+      const result = await ctx.write("linked-data", { shared: true }, { share: "linked" });
+      if (result.isOk) self.send("written", { handle: result.value });
     });
 
     const reader = sup.spawn(async (self, msg, ctx) => {
       const m = msg as Message;
       if (m.handle) {
         const data = ctx.read(m);
-        if (data) self.emit("reader-got", { json: data.json() });
+        if (data) self.send("reader-got", { json: data.json() });
       }
     });
 
@@ -1446,13 +1346,8 @@ describe("linked authorization", () => {
 
   it("unlinked actor does NOT receive INBOX for linked share", async () => {
     const writer = sup.spawn(async (self, _msg, ctx) => {
-      const result = await ctx.write({
-        msg: "linked-private",
-        type: "json",
-        data: ctx.fmt.json.encode({ secret: true }),
-        share: "linked",
-      });
-      if (result.isOk) self.emit("written");
+      const result = await ctx.write("linked-private", { secret: true }, { share: "linked" });
+      if (result.isOk) self.send("written");
     });
 
     let leaked = false;
@@ -1460,7 +1355,7 @@ describe("linked authorization", () => {
       const m = msg as Message;
       if (m.handle) {
         const data = ctx.read(m);
-        if (data) { self.emit("leak"); }
+        if (data) { self.send("leak"); }
       }
     });
 
@@ -1493,13 +1388,8 @@ describe("per-actor timeout overrides", () => {
     // would freeze the main thread and the whole suite.
     const slowWriter = sup.spawn(
       (self, _msg, ctx) => {
-        ctx.write({
-          msg: "slow",
-          type: "json",
-          data: ctx.fmt.json.encode({ slow: true }),
-          share: "owner",
-        });
-        self.emit("write-requested");
+        ctx.write("slow", { slow: true }, { share: "owner" });
+        self.send("write-requested");
         // Block worker — prevents COMMIT
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
       },
@@ -1523,7 +1413,7 @@ describe("per-actor timeout overrides", () => {
     await wait(400);
 
     // Trigger lease check via another actor
-    const trigger = sup.spawn(async (self) => { self.emit("trigger"); });
+    const trigger = sup.spawn(async (self) => { self.send("trigger"); });
     await new Promise<void>((resolve) => {
       trigger.subscribe((msg) => { if (msg.msg === "trigger") resolve(); });
       trigger.receive("start");
@@ -1565,7 +1455,7 @@ describe("resource cleanup on shutdown", () => {
       },
     });
 
-    const actor = sup.spawn(async (self) => { self.emit("alive"); });
+    const actor = sup.spawn(async (self) => { self.send("alive"); });
     actor.receive("start");
     await wait(100);
 

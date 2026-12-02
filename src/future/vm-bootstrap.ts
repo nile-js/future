@@ -1,47 +1,41 @@
 /**
- * VM subprocess entry point. Receives INIT (callback string) → reconstructs
- * the callback → runs it for each incoming MSG → forwards self.emit() to main.
- * Deliberately minimal: no actors, no Tier 2, no supervision.
+ * VM subprocess entry point. Receives INIT (callback string or file) ->
+ * runs handler for each incoming MSG -> forwards self.send() to main.
  * @module vm-bootstrap
  */
 
 import { pathToFileURL } from "node:url";
 import { safeTry } from "slang-ts";
-import type { MainToVmMessage, VmCallback, VmContext, VmSelf } from "./types";
+import { actorErr, actorOk } from "./errors";
 import { match } from "./match-msg";
+import type { MainToVmMessage, VmCallback, VmContext, VmMessage, VmSelf } from "./types";
 
-// Serialized vm callbacks have no outer scope: bare `match` global passes
-// callback validation (`globalThis` literal does not).
 Object.assign(globalThis, { match });
-
-// --- Mutable state (single execution context) ---
 
 let vmId = "";
 let callback: VmCallback | undefined;
 let isCancelled = false;
-let preInitQueue: unknown[] = [];
-
-// --- Port helper (Node-style IPC: process.send / process.on("message")) ---
+let preInitQueue: VmMessage[] = [];
 
 function postToMain(msg: unknown): void {
   process.send?.(msg);
 }
 
-// --- VmSelf — mirrors ActorSelf ergonomics ---
-
 function createVmSelf(): VmSelf {
   return {
     id: vmId,
-    emit: (msg, data) => postToMain({ type: "SEND", msg, data }),
+    send: (msg, data) => {
+      if (isCancelled) return actorErr("ISOLATE_CLOSED", `VM ${vmId} is stopped`);
+      postToMain({ type: "SEND", msg, data });
+      return actorOk();
+    },
   };
 }
-
-// --- VmContext — minimal by design ---
 
 function createVmContext(): VmContext {
   return {
     get isCancelled() { return isCancelled; },
-    terminate: () => {
+    stop: () => {
       isCancelled = true;
       postToMain({ type: "CLOSED" });
       process.exit(0);
@@ -49,8 +43,6 @@ function createVmContext(): VmContext {
     match,
   };
 }
-
-// --- Message handling ---
 
 const dangerous = [/\brequire\s*\(/, /\bprocess\b/, /\bglobalThis\b/, /\bimport\s*\(/, /\beval\s*\(/, /\bFunction\s*\(/];
 
@@ -104,7 +96,7 @@ async function handleInit(msg: { vmId: string; callback?: string; file?: string 
   }
 }
 
-async function handleMsg(raw: unknown): Promise<void> {
+async function handleMsg(raw: VmMessage): Promise<void> {
   if (isCancelled) return;
   if (!callback) {
     preInitQueue.push(raw);
@@ -121,8 +113,6 @@ function handleClose(): void {
   postToMain({ type: "CLOSED" });
   process.exit(0);
 }
-
-// --- Dispatch ---
 
 process.on("message", (raw: unknown) => {
   const msg = raw as MainToVmMessage;

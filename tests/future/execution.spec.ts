@@ -1,7 +1,3 @@
-/**
- * Actor execution: every supervisor actor runs in its own worker thread.
- */
-
 import { describe, expect, it } from "bun:test";
 import { z } from "zod";
 import { createSupervisor, match } from "../../index";
@@ -20,16 +16,15 @@ function createSup() {
 describe("actor execution", () => {
   it("is a worker by default and serializes the body", async () => {
     const sup = createSup();
-    // `let` stays a free variable; Bun may inline const primitives.
     let secret = "s3cret";
     const a = sup.spawn((self, msg) => {
-      match(msg as { msg: string }, {
-        go: () => self.emit("result", { value: `${secret}-leaked` }),
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+      match(msg, {
+        go: () => self.send("result", { value: `${secret}-leaked` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
-    a.receive({ msg: "go" });
+    a.receive("go");
     let gone = false;
     const deadline = Date.now() + 10000;
     while (Date.now() < deadline) {
@@ -40,7 +35,7 @@ describe("actor execution", () => {
     await sup.shutdown();
   });
 
-  it("supports link/monitor/DOWN/terminate", async () => {
+  it("supports link/monitor/DOWN/stop", async () => {
     const sup = createSup();
     const victim = sup.spawn(() => {});
     const watcher = sup.spawn(() => {});
@@ -51,13 +46,13 @@ describe("actor execution", () => {
         if (msg.msg === "DOWN") resolve(msg);
       });
     });
-    victim.terminate();
+    victim.stop();
     const m = await down;
     expect((m.data as { address: { node: string; actor: string } }).address).toEqual(victim.address);
     await sup.shutdown();
   });
 
-  it("a throw terminates the actor and frees the worker", async () => {
+  it("a throw stops the actor and frees the worker", async () => {
     const sup = createSup();
     const a = sup.spawn(() => {
       throw new Error("boom");
@@ -75,10 +70,10 @@ describe("actor execution", () => {
       retry: { max: 2, backoff: "exponential", delayMs: 50 },
     });
     const actor = group.spawn((self, msg) => {
-      match(msg as { msg: string; data?: { tag?: string } }, {
-        work: (m) => self.emit("did-work", { tag: m.data?.tag }),
+      match(msg, {
+        work: (m) => self.send("did-work", { tag: (m.data as { tag?: string })?.tag }),
         boom: () => { throw new Error("restart me"); },
-        _: (m) => self.emit("error", { reason: `unknown message: ${m.msg}` }),
+        _: (m) => self.send("error", { reason: `unknown message: ${m.msg}` }),
       });
     });
 
@@ -87,34 +82,31 @@ describe("actor execution", () => {
         if (msg.msg === "did-work") resolve((msg.data as { tag: string }).tag);
       });
     });
-    actor.receive({ msg: "work", data: { tag: "worker-tag" } });
+    actor.receive("work", { tag: "worker-tag" });
     expect(await seen).toBe("worker-tag");
 
-    actor.receive({ msg: "boom" });
+    actor.receive("boom");
     await wait(1500);
     const diag = sup.getDiagnostics();
     expect(diag.isOk).toBe(true);
     if (diag.isOk) expect(diag.value.activeActors).toBe(1);
 
-    group.terminateAll();
+    group.stopAll();
     await sup.shutdown();
   });
 
-  it("Tier-2 write/read/release round-trips through the shared pool", async () => {
+  it("Tier-2 write/use round-trips through the shared pool with auto-encoding and auto-release", async () => {
     const sup = createSup();
     const c = sup.spawn(async (self, _msg, ctx) => {
-      const data = ctx.fmt.encode({ n: 7 });
-      const r = await ctx.write({ msg: "payload", type: "json", data, share: "owner" });
-      if (r.isErr) self.emit("write-err", { e: r.error });
+      const r = await ctx.write("payload", { n: 7 });
+      if (r.isErr) self.send("write-err", { e: r.error });
     });
 
     const n = await new Promise<number>((resolve) => {
       c.subscribe((msg) => {
         if (msg.msg !== "payload") return;
-        const reader = c.read(msg);
-        const value = (reader?.json() as { n: number }).n;
-        if (msg.handle) c.release(msg.handle);
-        resolve(value);
+        const read = c.use(msg, (reader) => (reader.json() as { n: number }).n);
+        if (read.isOk) resolve(read.value);
       });
       c.receive("go");
     });
@@ -140,7 +132,7 @@ describe("actor execution", () => {
     const a = sup.spawn(async (self, _msg, ctx) => {
       const math = ctx.resources.math as unknown as { double: (args: { n: number }) => Promise<unknown> };
       const r = await math.double({ n: 21 });
-      self.emit("result", { value: r });
+      self.send("result", { value: r });
     });
     const value = await new Promise<unknown>((resolve) => {
       a.subscribe((msg) => {
@@ -152,16 +144,17 @@ describe("actor execution", () => {
     await sup.shutdown();
   });
 
-  it("delivery is async: receive() returns before the actor runs", async () => {
+  it("delivery is async: receive() returns Ok immediately before the actor runs", async () => {
     const sup = createSup();
     let delivered = false;
     const a = sup.spawn((self) => {
-      self.emit("ran", {});
+      self.send("ran", {});
     });
     a.subscribe((msg) => {
       if (msg.msg === "ran") delivered = true;
     });
-    a.receive("go");
+    const ack = a.receive("go");
+    expect(ack.isOk).toBe(true);
     expect(delivered).toBe(false);
     await wait(300);
     expect(delivered).toBe(true);

@@ -15,7 +15,7 @@ export async function actorSpawnLatency(): Promise<BenchResult> {
 
   const result = await bench("actor: spawn + first signal", async () => {
     const actor = sup.spawn(async (self) => {
-      self.emit("ready");
+      self.send("ready");
     });
 
     await new Promise<void>((resolve) => {
@@ -28,7 +28,7 @@ export async function actorSpawnLatency(): Promise<BenchResult> {
       actor.receive("start");
     });
 
-    actor.terminate();
+    actor.stop();
   }, { warmup: 5, iterations: 20, rounds: 5 });
 
   await sup.shutdown();

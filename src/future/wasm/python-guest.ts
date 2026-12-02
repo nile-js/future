@@ -39,18 +39,19 @@ class _WasmSelf:
     def __init__(self, wasm_id):
         self.id = wasm_id
 
-    def emit(self, msg, data=None):
+    def send(self, msg, data=None):
         frame = {"type": "SEND", "msg": str(msg)}
         if data is not None:
             frame["data"] = data
         _write_frame(frame)
+        return {"ok": True}
 
 
 class _WasmContext:
     def __init__(self):
         self.is_cancelled = False
 
-    def terminate(self):
+    def stop(self):
         self.is_cancelled = True
         _write_frame({"type": "CLOSED"})
         raise _Terminate()

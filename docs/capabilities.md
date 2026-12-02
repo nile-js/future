@@ -1,17 +1,10 @@
 # Capabilities
 
-**Category:** Guide
-
-Give an actor narrow authority over resources and pass it on deliberately
-
-## Intent
-
-An actor should use only the resources you allow. A capability names one
-resource, an optional set of methods, and optional limits. You grant
-capabilities at spawn time. The runtime checks them before a resource call runs
-when enforcement is on.
+Give an actor narrow authority over resources and delegate it explicitly
 
 ## Creating and granting
+
+Create a capability naming one resource, an optional method list, and optional bounds, then grant it when spawning the actor:
 
 ```typescript
 import { createCapability, createSupervisor } from "@nilejs/future";
@@ -33,22 +26,22 @@ const reader = supervisor.spawn(handler, {
 });
 ```
 
-Enforcement is off by default. Turn it on with
-`capabilities: { enforce: true }`. With enforcement on, a resource call succeeds
-only when the actor holds a matching capability.
+Enforcement is off by default. Turn it on with `capabilities: { enforce: true }`. With enforcement enabled, a resource call runs only when the actor holds a matching capability.
 
 ## Fields
 
 | Field | Meaning |
 |---|---|
 | `resource` | Resource name, or `"*"` for every resource |
-| `methods` | Allowed methods. Omit for every method |
-| `expiresAt` | Last time the capability is usable |
-| `maxUses` | Number of resource calls allowed |
-| `transferable` | Whether the holder may transfer it. Defaults to `true` |
-| `shareable` | Whether the holder may share it. Defaults to `true` |
+| `methods` | Allowed methods; omit for every method |
+| `expiresAt` | Last timestamp when the capability is usable |
+| `maxUses` | Maximum number of resource calls allowed |
+| `transferable` | Whether the holder may transfer it (defaults to `true`) |
+| `shareable` | Whether the holder may share it (defaults to `true`) |
 
 ## Sharing, transferring, and extending
+
+Inside an actor body, pass authority to another actor on the same supervisor or derive a narrower capability:
 
 ```typescript
 await ctx.capabilities.share(capability, otherActor);
@@ -56,47 +49,28 @@ await ctx.capabilities.transfer(capability, otherActor);
 const narrower = await ctx.capabilities.extend(capability, { maxUses: 10 });
 ```
 
-- `share` gives another actor access. Both keep it.
-- `transfer` moves authority. The sender loses it.
+- `share` grants the target access while the sender keeps it.
+- `transfer` moves authority to the target and removes it from the sender.
 - `extend` derives a new capability from one the actor holds.
 
-Extension only narrows. The derived capability cannot:
+Extension only narrows authority. A derived capability can never switch resources, add methods absent from the source, extend past the source expiry, exceed remaining uses, or enable sharing or transfer disabled on the source. Source and derived capabilities draw from the same remaining use budget.
 
-- change a named resource to a different resource, or add methods not in the source
-- extend past the source expiry
-- take more uses than the source has left
-- enable transfer or share when the source disabled it
+## Limits and scope
 
-A derived capability draws its uses from the source budget. Source and derived
-together never allow more calls than the source had left.
+- Uses decrement on each resource call; a capability with zero uses left cannot be used.
+- Expiry is checked before every call.
+- Stopping an actor releases every capability it held.
+- Capabilities govern resources on one supervisor. Cross-node traffic uses the cluster secret. See [Clusters and Transport](./transport.md).
 
-## Limits
+## Error categories
 
-- Uses are spent per resource call. A capability with no uses left is unusable.
-- Expiry is checked on every call.
-- Ending an actor drops the capabilities it held.
-
-## Scope
-
-Capabilities govern resources on one supervisor. An actor cannot share a
-capability with an actor on another supervisor. Remote traffic uses the cluster
-secret for connection and message trust. See [Clusters and Transport](./transport.md).
-
-## Failure modes
-
-| Code | Meaning |
+| Category | Meaning |
 |---|---|
-| `auth_failed` | The actor does not hold the capability, the capability is not shareable or transferable, the capability has no uses left, or the extension widens authority |
-| `cluster_mismatch` | The target actor belongs to another supervisor |
-| `unknown_address` | The target actor does not exist |
+| `AUTH_FAILED` | The actor does not hold the capability, sharing or transfer is disabled, no uses remain, or extension widens authority |
+| `CLUSTER_MISMATCH` | The target actor belongs to another supervisor |
+| `UNKNOWN_ADDRESS` | The target actor does not exist |
 
 A denied resource call rejects with a message naming the resource and method.
-
-## Non-goals
-
-- Per-actor authority over remote messages
-- A global capability registry
-- Borrowing and exclusive access rules
 
 ## See Also
 

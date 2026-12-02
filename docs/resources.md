@@ -1,35 +1,13 @@
 # Resources
 
-**Category:** Guide
+Expose validated main-thread services to actors with automatic cleanup on shutdown
 
-## Intent
+## Defining resources
 
-Document the resource manager in future: how actors access main-thread services, the intent relay pattern, schema validation, and cleanup hooks.
-
-## Responsibilities
-
-- Resource manager concept and architecture
-- Intent relay pattern (actor to main thread via proxy)
-- Schema validation for resource method inputs and outputs
-- Cleanup hooks for graceful resource release
-
-## Non-Goals
-
-- Does not cover shared memory or Tier 2 (see [Shared Memory](https://github.com/nile-js/future/blob/main/docs/shared-memory.md))
-- Does not cover supervision (see [Supervision](https://github.com/nile-js/future/blob/main/docs/supervision.md))
-
-## Resource Manager Concept
-
-Resources are services that run on the main thread but are accessible to actors. The resource manager provides safe, validated access through an intent relay pattern. Actors cannot directly access shared state or main-thread objects; all access is mediated through the resource proxy.
-
-## Intent Relay Pattern
-
-1. Actor calls `ctx.resources.db.query(...)`.
-2. The Proxy intercepts the call and sends a `RESOURCE_REQUEST` message to the main thread.
-3. The main thread validates the input using its Zod schema, executes the handler, and sends a `RESOURCE_RESPONSE` back.
-4. The actor receives the result.
+Actors run in isolated threads and cannot hold database pools or file descriptors directly. Declare shared services under `resources` when creating a supervisor; actors call them through `ctx.resources.<name>.<method>(args)`:
 
 ```typescript
+import { createSupervisor } from "@nilejs/future";
 import { z } from "zod";
 
 const supervisor = createSupervisor({
@@ -38,24 +16,27 @@ const supervisor = createSupervisor({
       query: {
         input: z.object({ sql: z.string() }),
         output: z.array(z.unknown()),
-        handler: async ({ sql }) => await db.query(sql),
+        handler: async (args) => {
+          const { sql } = args as { sql: string };
+          return await db.query(sql);
+        },
       },
-      release: async () => await db.close(),
+      release: async () => {
+        await db.close();
+      },
     },
   },
 });
 
-// Inside an actor body
-const results = await ctx.resources.database.query({ sql: "SELECT 1" });
+const reader = supervisor.spawn(async (self, _msg, ctx) => {
+  const rows = await ctx.resources.database.query({ sql: "SELECT 1" });
+  self.send("rows", { rows });
+});
 ```
 
-## Schema Validation
+## Boundary validation
 
-Each resource method declares input and output schemas using Zod. The supervisor validates all data at the boundary:
-
-- Input schema validates arguments before the handler runs
-- Output schema validates the return value before sending it to the actor
-- Validation failures are returned as errors, not thrown
+Every resource method declares input and output validation schemas:
 
 ```typescript
 type ResourceMethodConfig = {
@@ -65,9 +46,13 @@ type ResourceMethodConfig = {
 };
 ```
 
-## Cleanup Hooks
+- Invalid arguments are rejected before your handler runs.
+- Return values are checked against `output` before reaching the actor.
+- Enable [Capabilities](./capabilities.md) (`capabilities: { enforce: true }`) to control which actors may call which resource methods.
 
-Each resource can define a `release` function that is called during supervisor shutdown. This enables graceful cleanup of connections, file handles, or other resources.
+## Cleanup hooks
+
+Define an optional `release` hook on any resource namespace. Calling `await supervisor.shutdown()` runs every `release` hook once and then stops all actors:
 
 ```typescript
 const supervisor = createSupervisor({
@@ -76,7 +61,7 @@ const supervisor = createSupervisor({
       query: {
         input: z.object({ sql: z.string() }),
         output: z.array(z.unknown()),
-        handler: async ({ sql }) => await db.query(sql),
+        handler: async (args) => await db.query((args as { sql: string }).sql),
       },
       release: async () => {
         await db.close();
@@ -86,8 +71,13 @@ const supervisor = createSupervisor({
   },
 });
 
-// Calls all resource release hooks, then terminates all actors
 await supervisor.shutdown();
 ```
 
-The release function is a top-level cleanup hook distinct from method-level operations. It runs once on shutdown and is not called per-actor termination.
+`release` runs once at supervisor shutdown; individual actor stops leave shared pools open for remaining actors.
+
+## See Also
+
+- [Capabilities](./capabilities.md)
+- [Supervision](./supervision.md)
+- [Architecture](./architecture.md)

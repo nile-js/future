@@ -25,13 +25,12 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/wasm/fs-sync.ts` | Safe `/workspace`-anchored host-to-sandbox FS seeding + optional `syncOnClose` |
 | `src/future/wasm/js-guest.ts` | Embedded `/workspace/_future_guest.mjs` (callback/module loader, `self`/`ctx`/`match`) |
 | `src/future/wasm/python-guest.ts` | Embedded `/workspace/_future_guest.py` (`on_message(self, msg, ctx)` shim) |
-| `src/future/match-msg.ts` | `match()` message-tag dispatch helper (import / ctx.match / worker global) |
+| `src/future/match-msg.ts` | Unified `match()` for `Result`, `Option`, and `Message` (import / `ctx.match` / worker global) |
 | `src/future/task-notify.ts` | Settle-notification for actor-owned SuperPromises in the worker ctx |
-| `src/future/errors.ts` | `actorErr`/`actorOk`/`actorFail` + `describeActorError` — typed codes over slang `Result` |
-| `src/future/messages.ts` | `isRequestMessage` guard (`RequestMessage`) |
+| `src/future/errors.ts` | `actorErr`/`actorOk`/`actorFail`/`toFutureError` — slang-aligned `FutureResult` (`.error` human, `.category` UPPER_SNAKE, `.raw` cause) |
 | `src/future/envelope.ts` | zod wire schema, canonical JSON, HMAC sign/verify, replay cache, rate limiter |
-| `src/future/cluster.ts` | `createClusterGroup` — Socket.IO + HTTP transports, auth handshake, routing |
-| `src/future/fan-out.ts` | `runFanOut` — bounded concurrency, ordered outcomes, originator-side reduce |
+| `src/future/cluster.ts` | `createCluster` — Socket.IO + HTTP transports, auth handshake, routing |
+| `src/future/fan-out.ts` | `runFanOut` — bounded concurrency reactive dispatch over `send`, ordered `FanOutReport` |
 | `src/future/capability.ts` | `createCapability`, matching/usable checks, monotonic `extendCapability` |
 | `src/future/data-cache.ts` | Bounded TTL JSON cache backing data refs |
 | `src/future/scheduler.ts` | `createScheduler` — timers + node-cron schedules |
@@ -132,7 +131,7 @@ FREE → WRITING → READY → FREE
 All state transitions are deterministic and managed by the supervisor in response to worker protocol messages. No CAS. No atomic operations on data.
 
 ### Write Flow (Tier 2)
-1. Worker calls `ctx.write({ msg, type, data, share })` → sends `WRITE_REQUEST` to main thread
+1. Worker calls `ctx.write(msg, data, options?)` (auto-infers `type` from `data` and auto-encodes) → sends `WRITE_REQUEST` to main thread
 2. Main thread finds FREE box (or queues in FIFO write queue if none available), sets `BoxEntry.state = WRITING`, assigns writer, increments epoch
 3. Main thread sends `WRITE_GRANTED { lock: { boxIndex, epoch } }` to worker
 4. Worker copies data into SAB segment at `lock.boxIndex`, strips trailing null bytes
@@ -141,10 +140,9 @@ All state transitions are deterministic and managed by the supervisor in respons
 
 ### Read Flow (Tier 2)
 1. Reader receives `INBOX` message with `handle`, `from`, `msg`, `type`
-2. Reader calls `ctx.read(m)` → returns chainable decoder `{ json(), string(), binary(), cbor(), raw() }` or `null` if no handle
-3. Data is read directly from SAB. Zero-copy. No async round-trip. No state transition.
-4. Reader calls `ctx.release(handle)` → sends `RELEASE { lock }` to main
-5. Main decrements `refCount`. If 0 → box FREE, serve write queue if pending.
+2. Preferred: `ctx.use(msg, fn)` / `actor.use(msg, fn)` / `group.use(msg, fn)` reads, invokes `fn(reader)`, and always calls `release(msg.handle)` in `finally`, returning `FutureResult<R>`
+3. Manual: `ctx.read(m)` → returns chainable decoder `{ json(), string(), binary(), cbor(), raw() }` or `null` if no handle, followed by `ctx.release(handle)` → sends `RELEASE { lock }` to main
+4. Main decrements `refCount`. If 0 → box FREE, serve write queue if pending.
 
 ### Per-Actor Inbox
 ```typescript
@@ -200,33 +198,35 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - Supervision strategies: `one-for-one` (default), `one-for-all`, `rest-for-one`.
 - Linking = bi-directional suicide pact. Monitoring = uni-directional notification.
 - **Max actors**: Enforced at spawn time.
-- **`self.emit(msg, data)`**: Tier 1 broadcast. `msg` is string matching key. `data` auto-encoded as JSON. `from` auto-injected by supervisor. (`send` is reserved for directed delivery.)
+- **`self.send(msg, data?)`**: Tier 1 broadcast to subscribers. Returns immediate `FutureResult<void>`. `from` is auto-injected by supervisor.
+- **Universal `fn(msg, data?, options?)` shape & symmetric handles**: `actor.receive(msg, data?)` / `vm.receive(msg, data?)` / `wasm.receive(msg, data?)` = IN (returns immediate `FutureResult<void>`); `subscribe(fn)` = listen OUT; `stop()` = stop & reclaim (`actor.stop()`, `vm.stop()`, `wasm.stop()`, `supervisor.stop(target)`, `group.stopAll()`, `ctx.stop()`, `ctx.stopTask(name)`).
+- **One-way reactive messaging**: no public `request` / `ctx.reply`. Every operation returns an immediate `FutureResult` acknowledging delivery/queuing; actor responses travel reactively via `ctx.send("tag", data, { to: msg.from })` or `self.send(...)`.
 - **Config is zero-required**: `createSupervisor()` works — defaults `maxActors` from machine parallelism (2/4/8/16/32), `memory: { poolSize: 8, boxSize: "1mb" }`.
-- **`ctx.write({ msg, type, data, share })`**: Tier 2. Single async call. Returns `Result<Lock, string>`. Data is `Uint8Array`. Immutable after commit.
+- **`ctx.write(msg, data, options?)`**: Tier 2. Auto-infers `type` (`Uint8Array` → `"binary"`, `string` → `"string"`, else `"json"`) and auto-encodes. Returns `Promise<FutureResult<Lock>>`. Immutable after commit.
+- **`ctx.use(msg, fn)` / `actor.use(msg, fn)` / `group.use(msg, fn)`**: scoped Tier 2 read returning `FutureResult<R>` and always releasing `msg.handle`. `useSharedBox` wraps `fn(reader)` in `{ value }` to satisfy `slang-ts` `NestedValueGuard<R>`.
 - **`ctx.read(m)`**: Returns chainable decoder `{ json(), string(), binary(), cbor(), raw() }` or `null`. Zero-copy from SAB. No async.
 - **`ctx.release(handle)`**: Decrements ref count. If 0 → FREE.
 - **`from` is always auto-injected** by supervisor. Sender never sets it.
 - **`ActorAddress`** (`{ cluster?, node, actor }`) is the routable identity; `ActorId` stays the internal instance id. `actor` = stable `config.name` (unique per supervisor, preserved across supervised restart) or the instance id when unnamed. `supervisor.node` carries the node component (config `node`, else generated).
-- **`ctx.send(to, msg, data?)` / `supervisor.send(...)`**: directed Tier 1 delivery by address; returns `Promise<ActorSendResult>` = `Result<void, ActorErrorCode>`. `error` is the code (`unknown_address`, `actor_terminated`, `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`, `send_timeout`, `delivery_failed`); the readable detail is on slang's `raw` (`r.raw?.message`). `Ok` = routed into a live actor's queue. `self.emit` remains a broadcast, not directed delivery.
-- **Supervision accepts addresses**: `link`, `monitor`, and `terminateActor` take an `ActorRef`/`ActorId` or an `ActorAddress` (`toAddress`/`resolveTargetId` in supervisor). Worker LINK/MONITOR messages carry `{ address, fromId? }`.
-- **Clusters (Phase 4)**: `createClusterGroup({ name, transport, auth, policies })`; binding resolution actor → group → supervisor → none. Unclustered actors are node-local; cross-cluster sends Err `cluster_mismatch`. Same-node targets stay node-local. Remote targets go through Socket.IO or HTTP using one zod-validated, HMAC-signed `RemoteEnvelope`; receivers check sig, ts (±30s), replay id, cluster, allowlist. Error codes add `unknown_node`, `transport_failed`, `auth_failed`, `cluster_mismatch`, `rate_limited`; `foreign_node` removed.
+- **`ctx.send(msg, data, { to })` / `supervisor.send(msg, data, { to })`**: directed Tier 1 delivery by handle or address; returns `Promise<FutureResult<void>>`. On `Err`: `.error` is a plain-language human message, `.category` is an `UPPER_SNAKE_CASE` `FutureErrorCategory` (`UNKNOWN_ADDRESS`, `ACTOR_STOPPED`, `UNKNOWN_NODE`, `TRANSPORT_FAILED`, `AUTH_FAILED`, `CLUSTER_MISMATCH`, `RATE_LIMITED`, `SEND_TIMEOUT`, `DATA_NOT_FOUND`, `STORE_UNAVAILABLE`, `DELIVERY_FAILED`, `POOL_EXHAUSTED`, `INVALID_INPUT`, `ISOLATE_CLOSED`), and `.raw` holds `{ category, message }` non-enumerably. `Ok` = routed into a live actor's queue.
+- **Supervision accepts addresses**: `link`, `monitor`, and `supervisor.stop` take an `ActorRef`/`ActorId` or an `ActorAddress` (`toAddress`/`resolveTargetId` in supervisor). Worker LINK/MONITOR messages carry `{ address, fromId? }`.
+- **Clusters**: `createCluster({ name, transport, auth, policies })`; binding resolution actor → group → supervisor → none. Unclustered actors are node-local; cross-cluster sends Err `CLUSTER_MISMATCH`. Same-node targets stay node-local. Remote targets go through Socket.IO or HTTP using one zod-validated, HMAC-signed `RemoteEnvelope`; receivers check sig, ts (±30s), replay id, cluster, allowlist.
 - **Remote capability gap**: Tier 2/SAB never crosses a transport (wire `data` is JSON). Cross-node link/monitor/DOWN, retries, and node discovery are later phases. Transport failures are delivery errors, never actor deaths.
-- **`ctx.request` / `ctx.reply` (Phase 5)**: request/response over messaging. `request(to, msg, data?, { timeoutMs? })` → `Promise<Result<Message, ActorErrorCode>>`; request `Message.id` is internal and `ctx.reply(m, data)` uses it. Worker actors: supervisor outbound/inbound pending maps + `REQUEST`/`REQUEST_RESULT`/`REPLY` protocol. Remote: `kind: "request"` envelope answered transport-natively (Socket.IO ack / HTTP 200 body), reply envelope HMAC-validated against id + target. Adds `request_timeout` (caller 5s default, receiver 30s clamp). At-most-once; no retries/offline queue.
-- **Capabilities (Phase 7)**: `createCapability({ resource, methods?, expiresAt?, maxUses?, transferable?, shareable? })`; `ActorConfig.capabilities` grants at spawn; `SupervisorConfig.capabilities.enforce` opts into resource checks (default off). `ctx.capabilities.share/transfer/extend` — extension is monotonic and **debits the source's remaining uses**, so source + derived can never exceed the source budget; resource `"*"`→concrete, methods/expiry shrink, transfer/share only disabled. `maxUses` consumed per resource call; zero-balance records are unusable; holdings dropped on terminate. Capabilities are supervisor-local; remote targets → `cluster_mismatch`; cluster auth stays node-level HMAC.
-- **Data refs (Phase 8)**: `supervisor.data` / `ctx.data` `put/get/delete`; bounded JSON cache (`ClusterPolicies.dataCache`), served by a hidden **internal worker** (bypasses `maxActors`, errors return `Err`) over request/reply; `DataRef { cluster, node, actor, key }` travels in messages. Cluster required; refs are bearer tokens; `data_not_found`. Remote values travel as JSON (no Tier 2).
-- **Scheduler (Phase 9)**: `createScheduler()` with `every`, `at`, `cron(expr, handler, { timezone })`; `cron` delegates to `node-cron` (`timezone`, no-overlap); handler errors swallowed; `cancel`/`stop`.
-- **Persistence (Phase 10)**: `createStore({ path })` (`bun:sqlite`); `SupervisorConfig.store` enables `ctx.state.get/set/delete/keys`, namespaced by actor address (named actors recover; unnamed don't). JSON values; user-owned store; `store_unavailable` when absent. No event sourcing/automatic memory persistence.
-- **`fanOut` (Phase 6)**: `supervisor.fanOut` / `ctx.fanOut(targets, msg, { data | dataFor, timeoutMs, concurrency, reduce })` → `FanOutReport`. One `request` per target; entries input-ordered with typed errors; never rejects for target failures; `reduce` runs at the originator over successes in input order (exceptions captured in `reduceError`). `data`/`dataFor`/`reduce` run locally (workers run the loop in-worker). Defaults to full concurrency; invalid values throw. No discovery/selection (capabilities Phase 7).
+- **Capabilities**: `createCapability({ resource, methods?, expiresAt?, maxUses?, transferable?, shareable? })`; `ActorConfig.capabilities` grants at spawn; `SupervisorConfig.capabilities.enforce` opts into resource checks (default off). `ctx.capabilities.share/transfer/extend` — extension is monotonic and **debits the source's remaining uses**, so source + derived can never exceed the source budget; resource `"*"`→concrete, methods/expiry shrink, transfer/share only disabled. `maxUses` consumed per resource call; zero-balance records are unusable; holdings dropped on stop. Capabilities are supervisor-local; remote targets → `CLUSTER_MISMATCH`; cluster auth stays node-level HMAC.
+- **Data refs**: `supervisor.data` / `ctx.data` `put/get/delete`; bounded JSON cache (`ClusterPolicies.dataCache`), served by a hidden **internal worker** (bypasses `maxActors`, uses private `__dataReply` round-trip hidden from public API); `DataRef { cluster, node, actor, key }` travels in messages. Cluster required; refs are bearer tokens; `DATA_NOT_FOUND`. Remote values travel as JSON (no Tier 2).
+- **Scheduler**: `createScheduler()` with `every`, `at`, `cron(expr, handler, { timezone })`; `cron` delegates to `node-cron` (`timezone`, no-overlap); handler errors swallowed; `cancel`/`stop`.
+- **Persistence**: `createStore({ path })` (`bun:sqlite`); `SupervisorConfig.store` enables `ctx.state.get/set/delete/keys`, namespaced by actor address (named actors recover; unnamed don't). JSON values; user-owned store; `STORE_UNAVAILABLE` when absent.
+- **`fanOut`**: `supervisor.fanOut(msg, data, { to, dataFor?, concurrency? })` / `ctx.fanOut(...)` → `FanOutReport` (`results`, `fulfilled`, `failed`). Pure reactive dispatch over `send` with bounded concurrency; target failures captured per entry and never rejects.
 - **DOWN payload** is `{ address, reason }`; its envelope `from` is `{ node, actor: "__system__" }`.
-- **`match(msg, handlers)`** (ours, `src/future/match-msg.ts`): reads `msg.msg` tag, delegates primitive-key dispatch to slang's `matchAll`, passes FULL message to handler. Required `_` fallback (throws `Non-exhaustive match` without it) must EXPLICITLY handle unknown mail — never silent. Available 3 ways: `import { match }`, `ctx.match`, bare `match` global inside serialized worker/vm callbacks (injected via `Object.assign(globalThis, { match })` in bootstraps; `globalThis` literal is banned by callback validator). Root `match` is ours (explicit barrel export beats star-conflict); slang's Result/Option `match` still importable from `"slang-ts"` directly.
-- **`ctx.task(name, executor, opts?)`**: registers + starts a named slang `SuperPromise` inside the worker, returns it for direct await. Duplicate name aborts + replaces. Settle auto-sends a plain `task-settled { name, ok, value?, error? }` envelope to self; failure is a message, never actor death. `ctx.abortTask(name)` → boolean. Owned tasks are aborted on terminate and die with the worker.
-- **`matchAll(msg, ...)`**: primitives only (strings/numbers/booleans/symbols/atoms) — dispatches on `valueOf()`. Message objects THROW ("Unsupported match all value type"). Never use on messages; use `match`.
+- **Unified `match(value, handlers)`** (`src/future/match-msg.ts`): dispatches on `slang-ts` `Result` (`Ok`/`Err`), `Option` (`Some`/`None`), AND Future `Message` (tag keys + required `_` fallback) without colliding with `slang-ts`. Available 3 ways: `import { match }`, `ctx.match`, bare `match` global inside serialized worker/vm/wasm-js callbacks.
+- **`ctx.task(name, executor, opts?)`**: registers + starts a named slang `SuperPromise` inside the worker, returns it for direct await. Duplicate name aborts + replaces. Settle auto-sends a plain `task-settled { name, ok, value?, error? }` envelope to self; failure is a message, never actor death. `ctx.stopTask(name)` → boolean. Owned tasks are aborted on stop and die with the worker.
+- **`matchAll(value, ...)`**: primitives only (strings/numbers/booleans/symbols/atoms) — dispatches on `valueOf()`. Message objects THROW ("Unsupported match all value type"). Never use on messages; use `match`.
 
 ## Testing
 - **Use `bun test`**. Bun has native TypeScript support in worker threads.
 - Tests in `tests/future/*.spec.ts` for future features.
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **559 tests pass, 0 fail** (33 files: future incl. wasm-protocol + wasm + file-source + execution + tasks + addressing + transport + request + fan-out + capabilities + data + scheduler + persistence + caps, docs-verify, vm suite, slang-ts). Run on Bun 1.4.5 / TypeScript 7.0.2 / tsdown 0.23.7 / slang-ts 0.2.3 / socket.io 4.8.4 / node-cron 4.6.0 / optional `@wasmer/sdk` 0.19.1. All tests use `bun:test` (vitest removed).
+- **546 tests pass, 0 fail** (33 files: future incl. dx-ergonomics + wasm-protocol + wasm + file-source + execution + tasks + addressing + transport + fan-out + capabilities + data + scheduler + persistence + caps, docs-verify, vm suite, slang-ts). Run on Bun 1.4.5 / TypeScript 7.0.2 / tsdown 0.23.7 / slang-ts 0.2.3 / socket.io 4.8.4 / node-cron 4.6.0 / optional `@wasmer/sdk` 0.19.1. All tests use `bun:test` (vitest removed).
 
 ## Runtime Requirement
 - **Bun v1.4+ only** (tested on 1.4.5). Node.js is not supported.
@@ -234,23 +234,25 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - If Node.js support is needed, it requires a pre-compiled worker bootstrap or `tsx` loader — not currently implemented.
 
 ## Documentation Status
-- `README.md` — Approachable overview: one actor, feature table, isolation levels, Tier 1/Tier 2 messaging, remote actors, supervision, resources/capabilities, API summary, constraints, deep links.
-- `docs/architecture.md` — Execution model, memory pool, state machine, performance, slang-ts
-- `docs/shared-memory.md` — Tier 2, write/read/release, authorization, lease, buffer, lock
-- `docs/supervision.md` — Strategies, groups, linking, monitoring, child actors, termination, backoff
+- `README.md` — Approachable overview with `slang-ts`-style "Choose by what you want to solve" table, one actor, isolation levels, messaging/shared memory, unified `match`/errors, clusters, supervision, resources/capabilities, API at a glance, constraints, docs index, agent skill
+- `docs/README.md` — Full documentation index (Concepts, Guides, Reference, Agent skill)
+- `docs/messaging.md` — Universal `fn(msg, data?, options?)`, immediate `FutureResult` acks, reactive replies via `msg.from`, unified `match`, error categories (replaces archived `trash/request-response.md`)
+- `docs/architecture.md` — Execution model, actor caps, memory pool, state machine, `slang-ts` integration
+- `docs/shared-memory.md` — Tier 2 writes (auto-encode), scoped `use()`, manual read/release, `share`, leases, `ctx.fmt`
+- `docs/supervision.md` — Strategies, groups, linking, monitoring, child actors, stopping, backoff
 - `docs/diagnostics.md` — Configuration reference, sampling, per-actor and supervisor metrics
-- `docs/resources.md` — Intent relay, schema validation, cleanup hooks
-- `docs/transport.md` — Clusters, Socket.IO/HTTP transports, signing, policies, limits
+- `docs/resources.md` — Validated main-thread services and cleanup hooks
+- `docs/transport.md` — `createCluster`, Socket.IO/HTTP transports, signing, policies, limits
 - `docs/addressing.md` — Addresses, directed sends, supervision by address
-- `docs/request-response.md` — Request/reply, timeouts, failures
-- `docs/fan-out.md` — Many targets, ordered outcomes, originator reduction
-- `docs/tasks.md` — Named actor computations and settle messages
+- `docs/fan-out.md` — Bounded-concurrency reactive dispatch across many actors
+- `docs/tasks.md` — Named actor computations and `task-settled` messages
 - `docs/capabilities.md` — Resource authority, share, transfer, extend
 - `docs/data.md` — Data references, cache bounds, remote resolution
 - `docs/scheduling.md` — Timers and cron expressions
 - `docs/persistence.md` — Durable actor state and recovery rules
 - `docs/wasm.md` — Sandboxed WASM isolates (JS, Python, raw binary), `{ file }` sources, deny-by-default permissions
-- `spec.md` — Canonical spec (~1650 lines, 20 sections, 8 ADRs)
+- `skill/SKILL.md` — Bundled agent skill shipped via `package.json` `files: ["dist", "skill"]`
+- `spec.md` — Canonical spec (20 sections, 9 ADRs)
 - `docs/ADR-006-bun-only-runtime.md` — Bun-only runtime decision
 - `context.md` — Project context (this file)
 
@@ -274,6 +276,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Build warning on TypeScript 7.0**: tsdown reports the `tsgo` declaration generator as deprecated and asks for TypeScript 7.1. Upgrade when 7.1 is published; the build still succeeds on 7.0.2.
 
 ## Recent Changes
+- DX & Documentation Overhaul (slang-aligned, one-way reactive model): standardized every messaging call on `fn(msg, data?, options?)`; symmetric handle verbs across `ActorRef`, `Vm`, and `Wasm` (`receive`, `subscribe`, `stop`, plus `self.send` / `ctx.stop` / `ctx.stopTask` / `supervisor.stop` / `group.stopAll`); removed public `request`/`ctx.reply`/`RequestMessage`/`isRequestMessage`/`describeActorError` (internal data cache keeps private `__dataReply` hidden); unified root `match` across `Result`, `Option`, and `Message`; aligned errors to `slang-ts` (`FutureResult<T>` with human `.error`, `UPPER_SNAKE_CASE` `.category`, non-enumerable `.raw`); added `ctx.write` auto-encode/type-infer, scoped `use(msg, fn)` auto-release (`useSharedBox` wraps `fn(reader)` to satisfy `slang-ts` `NestedValueGuard`), typed `msg: Message` default in callbacks, and renamed `createClusterGroup` → `createCluster`. Overhauled `README.md`, added `docs/README.md` + `docs/messaging.md` (archived `request-response.md` to `trash/`), aligned all `docs/*.md` to `writing-guide.md`, fixed `docs/persistence.md` `Result` unwrap bug, and added bundled `skill/SKILL.md` (`package.json` `files: ["dist", "skill"]`).
 - WASM isolates (`createWasm`) + `{ file }` source QoL: added `src/future/wasm/` (`createWasm`, `\x1e`-prefixed NDJSON stdio protocol, Zod validation, 1 MiB frame cap, JS default via `wasmer/edgejs@=0.2.5`, Python via `python/python@=3.13.20`, raw WASI/WASIX `.wasm` via `packages.load(bytes)`). Mirrors `createVm` (`id`, `runtime`, `send`, `receive`, `close`, optional `fs` when `permissions.fs` opted in). Deny-by-default permissions (`network: false`, `fs: false`, `env: {}`); host FS mounts copy into `/workspace` (copy-on-write by default; opt-in `syncOnClose: true`). `@wasmer/sdk` kept optional peer dep + external in `tsdown.config.ts` and fully hidden behind `WasmBackend`. Refcounted shared `Wasmer` client closes cleanly when last isolate closes. Added `{ file: string }` handler loading across `createWasm`, `createVm`, and `supervisor.spawn`/`group.spawn` (with pre-init message buffering during async `import()`). Learnings: Wasmer `sandbox.fs` requires paths inside `/workspace` (`normalizeGuestPath` anchors all paths automatically); EdgeJS `process.exit(0)` does not unwind the current callback turn (shim closes readline and returns immediately); Wasmer registry GraphQL cache expires after ~10m while `.bin` blobs stay cached.
 - Worker-only execution: in-process execution was removed. Every supervisor actor is a `node:worker_threads` Worker, serialized, killable, and closure-free. `maxActors` is 2/4/8/16/32 per supervisor node, defaulting from CPU parallelism. VM remains the process-level option via `createVm`. Isolation is fixed at spawn.
 - Toolchain: Bun 1.4.4 → 1.4.5, TypeScript 5 → 7.0.2, build moved from `bun-build.ts` + `tsc -p tsconfig.build.json` to `tsdown` 0.23.7 (`tsdown.config.ts`). Build emits `index.js`, `worker-bootstrap.js`, `vm-bootstrap.js`, chunks, and `.d.ts` into `dist`; bootstraps resolve `.ts` in source and `.js` in the package. TypeScript peer is `^5.9.3 || ^7.0.2` and optional. `bun run build` is `tsdown`; `bun run export` runs tests, typecheck, build.

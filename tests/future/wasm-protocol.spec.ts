@@ -80,17 +80,23 @@ function createInMemoryFs(): {
 
 describe("wasm protocol", () => {
   it("encodes valid host frames as newline-delimited JSON", () => {
-    const res = encodeHostFrame({ message: { v: 1, type: "MSG", msg: { a: 1 } } });
+    const res = encodeHostFrame({
+      message: { v: 1, type: "MSG", msg: { msg: "go", data: { a: 1 }, from: "host" } },
+    });
     expect(res.isOk).toBe(true);
     if (res.isOk) {
       expect(res.value.endsWith("\n")).toBe(true);
-      expect(JSON.parse(res.value)).toEqual({ v: 1, type: "MSG", msg: { a: 1 } });
+      expect(JSON.parse(res.value)).toEqual({
+        v: 1,
+        type: "MSG",
+        msg: { msg: "go", data: { a: 1 }, from: "host" },
+      });
     }
   });
 
   it("rejects host frames exceeding maxFrameBytes", () => {
     const res = encodeHostFrame({
-      message: { v: 1, type: "MSG", msg: "x".repeat(200) },
+      message: { v: 1, type: "MSG", msg: { msg: "big", data: "x".repeat(200), from: "host" } },
       maxFrameBytes: 64,
     });
     expect(res.isErr).toBe(true);
@@ -100,7 +106,9 @@ describe("wasm protocol", () => {
   it("rejects circular host payloads without throwing", () => {
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
-    const res = encodeHostFrame({ message: { v: 1, type: "MSG", msg: cyclic } });
+    const res = encodeHostFrame({
+      message: { v: 1, type: "MSG", msg: { msg: "loop", data: cyclic, from: "host" } },
+    });
     expect(res.isErr).toBe(true);
   });
 

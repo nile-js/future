@@ -14,8 +14,8 @@ describe("file source QoL ({ file })", () => {
       file,
       `export default async function (self: any, msg: any, ctx: any) {
         ctx.match(msg, {
-          square: (m: any) => self.emit("squared", { value: m.data.n * m.data.n }),
-          _: (m: any) => self.emit("unknown", { tag: m?.msg }),
+          square: (m: any) => self.send("squared", { value: m.data.n * m.data.n }),
+          _: (m: any) => self.send("unknown", { tag: m?.msg }),
         });
       }`,
     );
@@ -24,19 +24,20 @@ describe("file source QoL ({ file })", () => {
     try {
       const reply = await new Promise<VmMessage>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("vm file reply timeout")), 5000);
-        vm.receive((m) => {
+        vm.subscribe((m) => {
           if (m.msg === "squared") {
             clearTimeout(timer);
             resolve(m);
           }
         });
-        vm.send({ msg: "square", data: { n: 7 } });
+        const ack = vm.receive("square", { n: 7 });
+        expect(ack.isOk).toBe(true);
       });
 
       expect(reply.msg).toBe("squared");
       expect((reply.data as { value: number }).value).toBe(49);
     } finally {
-      await vm.close();
+      await vm.stop();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -45,16 +46,16 @@ describe("file source QoL ({ file })", () => {
     expect(() => createVm({ file: "/nonexistent/path/vm-handler.ts" })).toThrow("VM source file not found");
   });
 
-  it("supervisor.spawn runs a file-based actor with request/reply and supervision", async () => {
+  it("supervisor.spawn runs a file-based actor with reactive messaging and supervision", async () => {
     const dir = mkdtempSync(join(tmpdir(), "future-actor-file-"));
     const file = join(dir, "actor.ts");
     writeFileSync(
       file,
       `export default function (self: any, msg: any, ctx: any) {
         ctx.match(msg, {
-          triple: (m: any) => ctx.reply(m, { value: m.data.n * 3 }),
-          ping: () => self.emit("pong", { fromFile: true }),
-          _: (m: any) => self.emit("error", { reason: String(m?.msg) }),
+          triple: (m: any) => self.send("tripled", { value: m.data.n * 3 }),
+          ping: () => self.send("pong", { fromFile: true }),
+          _: (m: any) => self.send("error", { reason: String(m?.msg) }),
         });
       }`,
     );
@@ -63,11 +64,18 @@ describe("file source QoL ({ file })", () => {
     try {
       const actor = supervisor.spawn({ file }, { name: "tripler" });
 
-      const res = await supervisor.request(actor, "triple", { n: 9 }, { timeoutMs: 5000 });
-      expect(res.isOk).toBe(true);
-      if (res.isOk) {
-        expect((res.value.data as { value: number }).value).toBe(27);
-      }
+      const tripled = await new Promise<Message>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("file actor timeout")), 5000);
+        actor.subscribe((m) => {
+          if (m.msg === "tripled") {
+            clearTimeout(timer);
+            resolve(m);
+          }
+        });
+        const ack = actor.receive("triple", { n: 9 });
+        expect(ack.isOk).toBe(true);
+      });
+      expect((tripled.data as { value: number }).value).toBe(27);
 
       const group = supervisor.createGroup({ strategy: "one-for-one" });
       const grouped = group.spawn({ file }, { name: "grouped-file" });
@@ -79,7 +87,7 @@ describe("file source QoL ({ file })", () => {
             resolve(m);
           }
         });
-        grouped.receive({ msg: "ping" });
+        grouped.receive("ping");
       });
       expect((pong.data as { fromFile: boolean }).fromFile).toBe(true);
     } finally {

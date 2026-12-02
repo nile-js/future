@@ -1,5 +1,5 @@
 /**
- * Remote envelope — one zod-validated JSON shape for every transport.
+ * Remote envelope — one validated JSON shape for every transport.
  * Signed with the cluster secret so the sender address and payload cannot be
  * tampered with; timestamp + replay cache bound reuse.
  * @module envelope
@@ -8,19 +8,13 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { Ok } from "slang-ts";
-import type { Result } from "slang-ts";
-import type { ActorErrorCode, RemoteActorAddress, RemoteEnvelope } from "./types";
-import { actorFail } from "./errors";
+import type { FutureErrorCategory, FutureResult, RemoteActorAddress, RemoteEnvelope } from "./types";
+import { actorFail, toFutureError } from "./errors";
 
-/** Default maximum frame size on the wire (1 MiB). */
 export const DEFAULT_MAX_MESSAGE_BYTES = 1_048_576;
-/** Default accepted clock skew for envelope timestamps. */
 export const MAX_CLOCK_SKEW_MS = 30_000;
-/** Caller-side default for `request()` when no timeout is supplied. */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
-/** Upper bound for request timeouts, enforced on both sides. */
 export const MAX_REQUEST_TIMEOUT_MS = 60_000;
-/** Receiver-side fallback when a request envelope omits timeoutMs. */
 export const RECEIVER_REQUEST_TIMEOUT_MS = 30_000;
 
 export function clampRequestTimeout(value: number | undefined, fallback: number): number {
@@ -36,7 +30,6 @@ const remoteAddressSchema = z
   })
   .strict();
 
-/** Strict wire schema — unknown keys, versions, or kinds are rejected. */
 export const remoteEnvelopeSchema = z
   .object({
     v: z.literal(1),
@@ -54,7 +47,6 @@ export const remoteEnvelopeSchema = z
 
 export type UnsignedEnvelope = Omit<RemoteEnvelope, "sig">;
 
-/** Stable field order — signer and verifier must canonicalize identically. */
 export function canonicalEnvelope(envelope: UnsignedEnvelope): string {
   return JSON.stringify({
     v: envelope.v,
@@ -73,7 +65,6 @@ export function signEnvelope(secret: string, envelope: UnsignedEnvelope): string
   return createHmac("sha256", secret).update(canonicalEnvelope(envelope)).digest("hex");
 }
 
-/** Constant-time signature check. */
 export function verifyEnvelopeSignature(secret: string, envelope: RemoteEnvelope): boolean {
   const expected = Buffer.from(signEnvelope(secret, envelope), "hex");
   let received: Buffer;
@@ -108,7 +99,6 @@ export function createRemoteEnvelope(params: {
   return { ...unsigned, sig: signEnvelope(params.secret, unsigned) };
 }
 
-/** Build the signed reply for an inbound request. */
 export function createReplyEnvelope(params: {
   readonly secret: string;
   readonly request: RemoteEnvelope;
@@ -132,7 +122,6 @@ function sameRemoteAddress(a: RemoteActorAddress, b: RemoteActorAddress): boolea
   return a.cluster === b.cluster && a.node === b.node && a.actor === b.actor;
 }
 
-/** Validate a reply against the request it answers. */
 export function validateReplyEnvelope(params: {
   readonly raw: unknown;
   readonly secret: string;
@@ -141,47 +130,46 @@ export function validateReplyEnvelope(params: {
   readonly request: RemoteEnvelope;
   readonly maxMessageBytes: number;
   readonly now?: number;
-}): Result<RemoteEnvelope, ActorErrorCode> {
+}): FutureResult<RemoteEnvelope> {
   const size = envelopeByteSize(params.raw);
-  if (size === null) return actorFail<RemoteEnvelope>("delivery_failed", "reply is not JSON-serializable");
+  if (size === null) return actorFail<RemoteEnvelope>("DELIVERY_FAILED", "Reply is not JSON-serializable");
   if (size > params.maxMessageBytes) {
-    return actorFail<RemoteEnvelope>("delivery_failed", `reply exceeds ${params.maxMessageBytes} bytes`);
+    return actorFail<RemoteEnvelope>("DELIVERY_FAILED", `Reply exceeds ${params.maxMessageBytes} bytes`);
   }
 
   const parsed = remoteEnvelopeSchema.safeParse(params.raw);
   if (!parsed.success) {
-    return actorFail<RemoteEnvelope>("delivery_failed", `invalid reply: ${parsed.error.issues[0]?.message ?? "schema"}`);
+    return actorFail<RemoteEnvelope>("DELIVERY_FAILED", `Invalid reply: ${parsed.error.issues[0]?.message ?? "schema"}`);
   }
   const reply = parsed.data as RemoteEnvelope;
 
   if (reply.kind !== "reply") {
-    return actorFail<RemoteEnvelope>("delivery_failed", "expected a reply envelope");
+    return actorFail<RemoteEnvelope>("DELIVERY_FAILED", "Expected a reply envelope");
   }
   if (reply.id !== params.request.id) {
-    return actorFail<RemoteEnvelope>("auth_failed", "reply id does not match the request");
+    return actorFail<RemoteEnvelope>("AUTH_FAILED", "Reply id does not match the request");
   }
   if (!sameRemoteAddress(reply.from, params.request.to)) {
-    return actorFail<RemoteEnvelope>("auth_failed", "reply sender is not the request target");
+    return actorFail<RemoteEnvelope>("AUTH_FAILED", "Reply sender is not the request target");
   }
   if (!sameRemoteAddress(reply.to, params.request.from)) {
-    return actorFail<RemoteEnvelope>("auth_failed", "reply target is not the requester");
+    return actorFail<RemoteEnvelope>("AUTH_FAILED", "Reply target is not the requester");
   }
   if (reply.to.node !== params.localNode || reply.from.cluster !== params.clusterName) {
-    return actorFail<RemoteEnvelope>("cluster_mismatch", `reply is not for cluster ${params.clusterName}`);
+    return actorFail<RemoteEnvelope>("CLUSTER_MISMATCH", `Reply is not for cluster ${params.clusterName}`);
   }
 
   const now = params.now ?? Date.now();
   if (Math.abs(now - reply.ts) > MAX_CLOCK_SKEW_MS) {
-    return actorFail<RemoteEnvelope>("auth_failed", "reply timestamp outside the accepted window");
+    return actorFail<RemoteEnvelope>("AUTH_FAILED", "Reply timestamp outside the accepted window");
   }
   if (!verifyEnvelopeSignature(params.secret, reply)) {
-    return actorFail<RemoteEnvelope>("auth_failed", "reply signature mismatch");
+    return actorFail<RemoteEnvelope>("AUTH_FAILED", "Could not verify the reply signature");
   }
 
-  return Ok(reply);
+  return Ok(reply) as FutureResult<RemoteEnvelope>;
 }
 
-/** Byte size of the serialized frame; unencodable payloads are rejected. */
 export function envelopeByteSize(raw: unknown): number | null {
   try {
     return Buffer.byteLength(JSON.stringify(raw) ?? "");
@@ -192,7 +180,6 @@ export function envelopeByteSize(raw: unknown): number | null {
 
 export type ReplayCache = { readonly check: (id: string, ts: number) => boolean };
 
-/** Bounded replay cache — an id may only be accepted once per window. */
 export function createReplayCache(options: { readonly windowMs: number; readonly max?: number }): ReplayCache {
   const seen = new Map<string, number>();
   const max = options.max ?? 10_000;
@@ -215,7 +202,6 @@ export function createReplayCache(options: { readonly windowMs: number; readonly
 
 export type RateLimiter = (key: string) => boolean;
 
-/** Per-peer token bucket; used after signature verification. */
 export function createRateLimiter(options: { readonly perSecond: number; readonly burst: number }): RateLimiter {
   const buckets = new Map<string, { tokens: number; last: number }>();
   const { perSecond, burst } = options;
@@ -236,7 +222,6 @@ export function createRateLimiter(options: { readonly perSecond: number; readonl
   };
 }
 
-/** Validate one inbound frame. Replay ids are consumed only on success. */
 export function validateInboundEnvelope(params: {
   readonly raw: unknown;
   readonly secret: string;
@@ -246,73 +231,70 @@ export function validateInboundEnvelope(params: {
   readonly replay: ReplayCache;
   readonly allowActors?: readonly string[];
   readonly now?: number;
-  /** Inbound frames must be `send` or `request`; replies are validated separately. */
   readonly expectKind?: "send" | "request";
-}): Result<RemoteEnvelope, ActorErrorCode> {
+}): FutureResult<RemoteEnvelope> {
   const size = envelopeByteSize(params.raw);
-  if (size === null) return actorFail<RemoteEnvelope>("delivery_failed", "envelope is not JSON-serializable");
+  if (size === null) return actorFail<RemoteEnvelope>("DELIVERY_FAILED", "Envelope is not JSON-serializable");
   if (size > params.maxMessageBytes) {
-    return actorFail<RemoteEnvelope>("delivery_failed", `envelope exceeds ${params.maxMessageBytes} bytes`);
+    return actorFail<RemoteEnvelope>("DELIVERY_FAILED", `Envelope exceeds ${params.maxMessageBytes} bytes`);
   }
 
   const parsed = remoteEnvelopeSchema.safeParse(params.raw);
   if (!parsed.success) {
-    return actorFail<RemoteEnvelope>("delivery_failed", `invalid envelope: ${parsed.error.issues[0]?.message ?? "schema"}`);
+    return actorFail<RemoteEnvelope>("DELIVERY_FAILED", `Invalid envelope: ${parsed.error.issues[0]?.message ?? "schema"}`);
   }
   const envelope = parsed.data as RemoteEnvelope;
 
   if (envelope.kind !== "send" && envelope.kind !== "request") {
-    return actorFail<RemoteEnvelope>("delivery_failed", `unexpected envelope kind: ${envelope.kind}`);
+    return actorFail<RemoteEnvelope>("DELIVERY_FAILED", `Unexpected envelope kind: ${envelope.kind}`);
   }
   if (envelope.kind !== "request" && envelope.timeoutMs !== undefined) {
-    return actorFail<RemoteEnvelope>("delivery_failed", "timeoutMs is only valid on requests");
+    return actorFail<RemoteEnvelope>("DELIVERY_FAILED", "timeoutMs is only valid on internal data fetches");
   }
   if (params.expectKind && envelope.kind !== params.expectKind) {
-    return actorFail<RemoteEnvelope>("delivery_failed", `expected a ${params.expectKind} envelope`);
+    return actorFail<RemoteEnvelope>("DELIVERY_FAILED", `Expected a ${params.expectKind} envelope`);
   }
 
   if (envelope.from.cluster !== params.clusterName || envelope.to.cluster !== params.clusterName) {
-    return actorFail<RemoteEnvelope>("cluster_mismatch", `envelope is not for cluster ${params.clusterName}`);
+    return actorFail<RemoteEnvelope>("CLUSTER_MISMATCH", `Envelope is not for cluster ${params.clusterName}`);
   }
   if (envelope.to.node !== params.localNode) {
-    return actorFail<RemoteEnvelope>("unknown_address", `envelope target node ${envelope.to.node} is not ${params.localNode}`);
+    return actorFail<RemoteEnvelope>("UNKNOWN_ADDRESS", `Envelope target node ${envelope.to.node} is not ${params.localNode}`);
   }
 
   const now = params.now ?? Date.now();
   if (Math.abs(now - envelope.ts) > MAX_CLOCK_SKEW_MS) {
-    return actorFail<RemoteEnvelope>("auth_failed", "envelope timestamp outside the accepted window");
+    return actorFail<RemoteEnvelope>("AUTH_FAILED", "Envelope timestamp outside the accepted window");
   }
   if (!verifyEnvelopeSignature(params.secret, envelope)) {
-    return actorFail<RemoteEnvelope>("auth_failed", "envelope signature mismatch");
+    return actorFail<RemoteEnvelope>("AUTH_FAILED", "Could not verify the message signature");
   }
   if (!params.replay.check(envelope.id, envelope.ts)) {
-    return actorFail<RemoteEnvelope>("auth_failed", "envelope id already seen");
+    return actorFail<RemoteEnvelope>("AUTH_FAILED", "Envelope id already seen");
   }
   if (params.allowActors && !params.allowActors.includes(envelope.to.actor)) {
-    return actorFail<RemoteEnvelope>("auth_failed", `actor not allowed in cluster: ${envelope.to.actor}`);
+    return actorFail<RemoteEnvelope>("AUTH_FAILED", `Actor not allowed in cluster: ${envelope.to.actor}`);
   }
 
-  return Ok(envelope);
+  return Ok(envelope) as FutureResult<RemoteEnvelope>;
 }
 
-/** Result-shaped helper for transports that just need ok/error. */
 export type InboundOutcome =
   | { readonly ok: true }
-  | { readonly ok: false; readonly code: ActorErrorCode; readonly message: string };
+  | { readonly ok: false; readonly category: FutureErrorCategory; readonly message: string };
 
-export function toInboundOutcome(result: Result<RemoteEnvelope, ActorErrorCode>): InboundOutcome {
+export function toInboundOutcome(result: FutureResult<RemoteEnvelope>): InboundOutcome {
   if (result.isOk) return { ok: true };
-  const detail = result.raw as { readonly message?: string } | undefined;
-  return { ok: false, code: result.error, message: detail?.message ?? result.error };
+  const err = toFutureError(result);
+  return { ok: false, category: err.category, message: err.message };
 }
 
-/** Request outcome — success carries the signed reply envelope. */
 export type RequestOutcome =
   | { readonly ok: true; readonly reply: RemoteEnvelope }
-  | { readonly ok: false; readonly code: ActorErrorCode; readonly message: string };
+  | { readonly ok: false; readonly category: FutureErrorCategory; readonly message: string };
 
-export function toRequestOutcome(result: Result<RemoteEnvelope, ActorErrorCode>): RequestOutcome {
+export function toRequestOutcome(result: FutureResult<RemoteEnvelope>): RequestOutcome {
   if (result.isOk) return { ok: true, reply: result.value };
-  const detail = result.raw as { readonly message?: string } | undefined;
-  return { ok: false, code: result.error, message: detail?.message ?? result.error };
+  const err = toFutureError(result);
+  return { ok: false, category: err.category, message: err.message };
 }

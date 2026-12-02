@@ -8,6 +8,7 @@
  */
 
 import { safeTry } from "slang-ts";
+import { actorErr, actorOk } from "../errors";
 import { createWasmerBackend } from "./backend";
 import type { WasmBackend, WasmProcessHandle, WasmSandboxHandle } from "./backend";
 import { normalizeGuestPath, resolveFsMounts, seedSandboxMounts, syncMountsBackToHost } from "./fs-sync";
@@ -15,6 +16,7 @@ import type { ResolvedFsMount } from "./fs-sync";
 import { isFileSource, prepareWasmLaunch } from "./prepare";
 import { DEFAULT_WASM_MAX_FRAME_BYTES, decodeGuestLine, encodeHostFrame } from "./protocol";
 import type {
+  FutureResult,
   MainToWasmMessage,
   Wasm,
   WasmFileSystem,
@@ -82,7 +84,7 @@ export function createWasmWithBackend(params: {
   let stderrBuffer = "";
 
   const subscribers = new Set<(msg: WasmMessage) => void>();
-  const pendingOutbound: unknown[] = [];
+  const pendingOutbound: WasmMessage[] = [];
 
   let resolveSandboxReady!: (handle: WasmSandboxHandle) => void;
   let rejectSandboxReady!: (error: Error) => void;
@@ -103,8 +105,8 @@ export function createWasmWithBackend(params: {
     if (messageTimer) clearTimeout(messageTimer);
     messageTimer = setTimeout(() => {
       if (!closed) {
-        console.error(`[wasm ${wasmId}] message timed out after ${messageTimeoutMs}ms; closing isolate`);
-        void close();
+        console.error(`[wasm ${wasmId}] message timed out after ${messageTimeoutMs}ms; stopping isolate`);
+        void stop();
       }
     }, messageTimeoutMs);
   }
@@ -124,14 +126,14 @@ export function createWasmWithBackend(params: {
       if (!closed) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`[wasm ${wasmId}] stdin write failed: ${msg}`);
-        void close();
+        void stop();
       }
     });
   }
 
   function flushPending(): void {
     while (pendingOutbound.length > 0 && !closed) {
-      const next = pendingOutbound.shift();
+      const next = pendingOutbound.shift()!;
       armMessageTimer();
       writeToGuest({ v: 1, type: "MSG", msg: next });
     }
@@ -158,7 +160,7 @@ export function createWasmWithBackend(params: {
         if (decoded.kind === "ignore") continue;
         if (decoded.kind === "invalid") {
           console.error(`[wasm ${wasmId}] error: ${decoded.error}`);
-          await close();
+          await stop();
           return;
         }
         const frame = decoded.frame;
@@ -177,11 +179,11 @@ export function createWasmWithBackend(params: {
         }
         if (frame.type === "ERROR") {
           console.error(`[wasm ${wasmId}] error: ${frame.error}`);
-          await close();
+          await stop();
           return;
         }
         if (frame.type === "CLOSED") {
-          await close();
+          await stop();
           return;
         }
       }
@@ -191,8 +193,8 @@ export function createWasmWithBackend(params: {
   async function boot(): Promise<void> {
     startupTimer = setTimeout(() => {
       if (!ready && !closed) {
-        console.error(`[wasm ${wasmId}] startup timed out after ${startupTimeoutMs}ms; closing isolate`);
-        void close();
+        console.error(`[wasm ${wasmId}] startup timed out after ${startupTimeoutMs}ms; stopping isolate`);
+        void stop();
       }
     }, startupTimeoutMs);
 
@@ -254,7 +256,7 @@ export function createWasmWithBackend(params: {
       clearTimers();
       if (!closed) {
         console.error(`[wasm ${wasmId}] failed to launch guest command: ${spawned.error}`);
-        await close();
+        await stop();
       }
       return;
     }
@@ -277,28 +279,32 @@ export function createWasmWithBackend(params: {
         ? `code=${exitResult.value.exitCode}, reason=${exitResult.value.reason}`
         : `wait failed: ${exitResult.error}`;
       const stderrNote = stderrBuffer ? ` | stderr: ${stderrBuffer}` : "";
-      console.error(`[wasm ${wasmId}] guest exited unexpectedly (${detail}${stderrNote}); isolate closed`);
-      await close();
+      console.error(`[wasm ${wasmId}] guest exited unexpectedly (${detail}${stderrNote}); isolate stopped`);
+      await stop();
     }
   }
 
-  function send(msg: unknown): void {
-    if (closed) return;
+  function receive(msg: string, data?: unknown): FutureResult<void> {
+    if (closed) {
+      return actorErr("ISOLATE_CLOSED", `WASM isolate ${wasmId} is stopped`);
+    }
+    const envelope: WasmMessage = { msg, ...(data !== undefined ? { data } : {}), from: "host" };
     if (!ready) {
-      pendingOutbound.push(msg);
-      return;
+      pendingOutbound.push(envelope);
+      return actorOk();
     }
     armMessageTimer();
-    writeToGuest({ v: 1, type: "MSG", msg });
+    writeToGuest({ v: 1, type: "MSG", msg: envelope });
+    return actorOk();
   }
 
-  function receive(fn: (msg: WasmMessage) => void): () => void {
+  function subscribe(fn: (msg: WasmMessage) => void): () => void {
     if (closed) return () => {};
     subscribers.add(fn);
     return () => subscribers.delete(fn);
   }
 
-  async function close(): Promise<void> {
+  async function stop(): Promise<void> {
     if (closingPromise) return closingPromise;
     closed = true;
     clearTimers();
@@ -341,13 +347,13 @@ export function createWasmWithBackend(params: {
   const handle: Wasm = {
     id: wasmId,
     runtime: launch.runtime,
-    send,
     receive,
-    close,
+    subscribe,
+    stop,
     ...(fsEnabled
       ? {
           fs: createDeferredFs(async () => {
-            if (closed) throw new Error("WASM isolate is closed");
+            if (closed) throw new Error("WASM isolate is stopped");
             return sandboxReadyPromise;
           }),
         }
