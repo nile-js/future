@@ -54,8 +54,18 @@
 - [x] Bootstrap paths resolve source `.ts` and built `.js`
 - [x] Peer TypeScript `^5.9.3 || ^7.0.2` (optional)
 
+## WASM Isolates & File Sources (`{ file }`)
+- [x] Phase 0 Bun 1.4.5 spike verifying `@wasmer/sdk@0.19.1` (EdgeJS, Python 3.13.20, raw WASI binary, piped stdio, `kill()`, clean exit)
+- [x] `src/future/wasm/` (`protocol.ts`, `fs-sync.ts`, `backend.ts`, `prepare.ts`, `js-guest.ts`, `python-guest.ts`, `index.ts`)
+- [x] `createWasm` exported with `createVm`-aligned handle (`id`, `runtime`, `send`, `receive`, `close`, optional `fs`)
+- [x] Deny-by-default `permissions` (`network: false`, `fs: false`, `env: {}`), copy-on-write host mounts + opt-in `syncOnClose`
+- [x] `@wasmer/sdk` optional peer dependency + `tsdown` external; hidden behind `WasmBackend`
+- [x] `{ file: string }` source loading across `createWasm`, `createVm`, `supervisor.spawn`, and `group.spawn`
+- [x] Tests (`wasm-protocol.spec.ts`, `wasm.spec.ts`, `file-source.spec.ts`, `docs-verify.spec.ts`)
+- [x] Docs (`docs/wasm.md`, `docs/architecture.md`, `README.md`, `spec.md`, `context.md`, `intent.md`)
+
 ## Verification
-- typecheck clean, **532/532 tests** across 30 files, build clean.
+- typecheck clean, **559/559 tests** across 33 files, build clean.
 - Docs: README sections and deep links, spec §5 additions, context.md, docs-verify phases 4–10, and new `docs/` pages for addressing, request/reply, fan-out, tasks, capabilities, data, scheduling, and persistence.
 - README rewritten for approachability: one actor, feature table, isolation levels, Tier 1/Tier 2, remote actors, supervision, resources/capabilities, API summary, constraints, deep links.
 

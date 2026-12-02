@@ -22,6 +22,7 @@ import {
   createStore,
   createSupervisor,
   createVm,
+  createWasm,
   match,
   matchAll,
 } from "../index";
@@ -117,6 +118,45 @@ describe("README createVm example", () => {
 
     await vm.close();
   });
+});
+
+// ============================================================================
+// docs/wasm.md — createWasm Python example
+// ============================================================================
+
+describe("docs/wasm.md createWasm example", () => {
+  it(
+    "runs the documented Python createWasm send/receive/close flow",
+    async () => {
+      const py = createWasm(
+        `
+def on_message(self, msg, ctx):
+    if msg.get("msg") == "stats":
+        vals = msg["data"]["values"]
+        self.emit("result", {"mean": sum(vals) / len(vals)})
+`,
+        { runtime: "python" },
+      );
+
+      try {
+        const received = await new Promise<{ msg: string; data?: unknown }>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("docs wasm timeout")), 25_000);
+          py.receive((m) => {
+            if (m.msg === "result") {
+              clearTimeout(timer);
+              resolve(m);
+            }
+          });
+          py.send({ msg: "stats", data: { values: [10, 20, 30] } });
+        });
+        expect(received.msg).toBe("result");
+        expect(received.data).toEqual({ mean: 20 });
+      } finally {
+        await py.close();
+      }
+    },
+    30_000,
+  );
 });
 
 // ============================================================================

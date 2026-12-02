@@ -1,7 +1,10 @@
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { Ok, Err, safeTry } from "slang-ts";
 import type { Result } from "slang-ts";
+import { isFileSource } from "./wasm";
 import { createMemoryPool } from "./memory-pool";
 import { createPubSub, createMessageChannel } from "./pubsub";
 import { createResourceManager } from "./resource-manager";
@@ -28,6 +31,7 @@ import type {
   ActorRef,
   ActorSelf,
   ActorSendResult,
+  ActorSource,
   BoxEntry,
   Capability,
   CapabilityConstraints,
@@ -1313,7 +1317,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     };
   }
 
-  function spawnActor(callback: ActorCallback, options?: ActorConfig): ActorRef {
+  function spawnActor(source: ActorSource, options?: ActorConfig): ActorRef {
+    const resolvedFile = isFileSource(source) ? resolve(source.file) : undefined;
+    if (resolvedFile && !existsSync(resolvedFile)) {
+      throw new Error(`Actor source file not found: ${resolvedFile}`);
+    }
+
     if (!options?.internal) {
       let userActors = 0;
       for (const actor of actors.values()) {
@@ -1345,7 +1354,9 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     // Send INIT
     channel.send({
       type: "INIT",
-      callback: callback.toString(),
+      ...(resolvedFile
+        ? { file: resolvedFile }
+        : { callback: (source as ActorCallback).toString() }),
       config: {
         // Resolve boxSize to bytes — workers must not re-parse the raw config
         // (Number("1mb") === NaN silently breaks box offsets)
@@ -1622,10 +1633,10 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   return Object.freeze({
     id,
     node: nodeId,
-    spawn: (callback: ActorCallback, options?: ActorConfig) => {
+    spawn: (source: ActorSource, options?: ActorConfig) => {
       const resolved: ActorConfig = { ...options, cluster: options?.cluster ?? config.cluster };
-      const actor = spawnActor(callback, resolved);
-      groupManager.registerActor(rootGroupState.id, actor.id, callback, resolved);
+      const actor = spawnActor(source, resolved);
+      groupManager.registerActor(rootGroupState.id, actor.id, source, resolved);
       return actor;
     },
     send: async (to, msg, data) => {

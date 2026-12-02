@@ -5,6 +5,7 @@
  * @module worker-bootstrap
  */
 
+import { pathToFileURL } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
 import { Ok, Err, safeTry, superPromise } from "slang-ts";
 import type { Result } from "slang-ts";
@@ -529,7 +530,7 @@ function rejectAllPending(reason: string): void {
 
 // --- Message handlers ---
 
-function handleInit(msg: WorkerInitPayload): void {
+async function handleInit(msg: WorkerInitPayload): Promise<void> {
   actorId = msg.actorId;
   actorAddress = msg.address;
   clusterName = msg.cluster;
@@ -541,28 +542,56 @@ function handleInit(msg: WorkerInitPayload): void {
     Object.assign(globalThis, { dataCache: createDataCache(msg.config.dataCache) });
   }
 
-  const dangerous = [/\brequire\s*\(/, /\bprocess\b/, /\bglobalThis\b/, /\bimport\s*\(/, /\beval\s*\(/, /\bFunction\s*\(/];
-  if (dangerous.some((p) => p.test(msg.callback))) {
-    postToMain({ type: "ERROR", error: "Callback contains potentially dangerous code patterns" });
+  if (msg.file) {
+    const loaded = await safeTry(async () => {
+      const mod = (await import(pathToFileURL(msg.file!).href)) as {
+        default?: unknown;
+        actor?: unknown;
+        onMessage?: unknown;
+      };
+      return mod.default ?? mod.actor ?? mod.onMessage;
+    });
+    if (loaded.isErr || typeof loaded.value !== "function") {
+      const detail = loaded.isErr
+        ? loaded.error
+        : `File ${msg.file} must export a default handler function`;
+      postToMain({ type: "ERROR", error: detail });
+      process.exit(1);
+      return;
+    }
+    callback = loaded.value as ActorCallback;
+  } else if (msg.callback) {
+    const dangerous = [/\brequire\s*\(/, /\bprocess\b/, /\bglobalThis\b/, /\bimport\s*\(/, /\beval\s*\(/, /\bFunction\s*\(/];
+    if (dangerous.some((p) => p.test(msg.callback!))) {
+      postToMain({ type: "ERROR", error: "Callback contains potentially dangerous code patterns" });
+      process.exit(1);
+      return;
+    }
+
+    const fn = new Function("return " + msg.callback)() as unknown;
+    if (typeof fn !== "function") {
+      postToMain({ type: "ERROR", error: "Invalid callback: reconstructed value is not a function" });
+      process.exit(1);
+      return;
+    }
+    callback = fn as ActorCallback;
+  } else {
+    postToMain({ type: "ERROR", error: "Worker INIT requires either callback or file" });
     process.exit(1);
     return;
   }
 
-  const fn = new Function("return " + msg.callback)() as unknown;
-  if (typeof fn !== "function") {
-    postToMain({ type: "ERROR", error: "Invalid callback: reconstructed value is not a function" });
-    process.exit(1);
-    return;
-  }
-  callback = fn as ActorCallback;
-
-  // Flush messages queued before INIT completed (child.receive race)
-  for (const data of preInitQueue) deliverToCallback(data);
+  // Flush messages queued before INIT completed (child.receive or async file import race)
+  const queued = preInitQueue;
   preInitQueue = [];
+  for (const data of queued) await deliverToCallback(data);
 }
 
 async function handleSpawn(msg: WorkerSpawnPayload): Promise<void> {
-  if (!callback) return;
+  if (!callback) {
+    preInitQueue.push(msg.data);
+    return;
+  }
   const fn = callback;
   const self = createActorSelf();
   const ctx = createActorContext();

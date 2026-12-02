@@ -1,3 +1,8 @@
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { isFileSource } from "./wasm";
+import type { MainToVmMessage, Vm, VmMessage, VmSource, VmToMainMessage } from "./types";
+
 /**
  * createVm — isolated OS subprocess for UNTRUSTED code.
  *
@@ -19,6 +24,9 @@
  * NO supervision, NO Tier 2, NO memory pool. One actor body, one subprocess,
  * send + receive. Limited by design to prevent overuse.
  *
+ * Accepts an inline callback (default) or `{ file: "./handler.ts" }` exporting
+ * a default handler function.
+ *
  * @example
  * const vm = createVm(async (self, msg, ctx) => {
  *   ctx.match(msg, {
@@ -30,7 +38,12 @@
  * vm.receive((m) => match(m, { result: (m) => println(m.data) }));
  * await vm.close();
  */
-export function createVm(callback: VmCallback): Vm {
+export function createVm(source: VmSource): Vm {
+  const resolvedFile = isFileSource(source) ? resolve(source.file) : undefined;
+  if (resolvedFile && !existsSync(resolvedFile)) {
+    throw new Error(`VM source file not found: ${resolvedFile}`);
+  }
+
   const vmId = generateId("vm");
   const bootstrapExtension = import.meta.url.endsWith(".ts") ? "ts" : "js";
   const vmBootstrapPath = new URL(`./vm-bootstrap.${bootstrapExtension}`, import.meta.url).pathname;
@@ -98,7 +111,10 @@ export function createVm(callback: VmCallback): Vm {
   }
 
   // Send INIT once the IPC channel is open
-  child.send({ type: "INIT", vmId, callback: callback.toString() } satisfies MainToVmMessage);
+  const initMsg: MainToVmMessage = resolvedFile
+    ? { type: "INIT", vmId, file: resolvedFile }
+    : { type: "INIT", vmId, callback: (source as Exclude<VmSource, { file: string }>).toString() };
+  child.send(initMsg);
 
   return Object.freeze({ id: vmId, send, receive, close });
 }
@@ -109,5 +125,3 @@ let idCounter = 0;
 function generateId(prefix: string): string {
   return `${prefix}-${Date.now()}-${++idCounter}-${Math.random().toString(36).slice(2, 7)}`;
 }
-
-import type { MainToVmMessage, Vm, VmCallback, VmMessage, VmToMainMessage } from "./types";

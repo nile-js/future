@@ -14,7 +14,7 @@ The design follows Erlang's message-passing model: immutable data, per-actor inb
 
 ### ADR 001: In-Code Actor Bodies
 
-* **Decision:** Actors are spawned from an in-code body rather than external files. Supervisor actors run in worker threads; VM bodies run in an OS process. The isolation level is fixed at spawn.
+* **Decision:** Actors default to inline bodies (`fn.toString()`), and optionally accept `{ file: "./handler.ts" }` modules. Supervisor actors run in worker threads; WASM isolates run through `createWasm`; OS process VMs run through `createVm`. The isolation level is fixed at spawn.
 * **Why:** Allows the Supervisor to inject Resource Manager proxies and context (`ctx`) automatically. Improves Developer Experience (DX) by keeping logic co-located. Enables safe concurrent execution with automatic cleanup.
 * **Trade-off:** Bodies are serialized, so outer scope is not inherited. State passed explicitly via `msg` or `ctx` works at both isolation levels.
 * **Benefits:** Worker and VM actors can be terminated on demand, including hanging code. One actor's state cannot leak into another through the actor contract.
@@ -449,12 +449,15 @@ const count = await ctx.state.get("count");
 
 ### Actor Body Interface
 
-Supervisor actors run in **worker threads**. VM bodies run through `createVm`.
-Both **serialize** the body and do **not inherit outer scope**: `let`, objects,
-functions, and imports are unavailable (Bun may inline `const` primitives into
-the serialized source; never rely on it). Children are workers and inherit the
-spawner's cluster. State travels via `msg` or `ctx`. An actor's isolation level
-is fixed at spawn; moving to a stricter level means a new declaration.
+Supervisor actors run in **worker threads**. Sandboxed WebAssembly isolates run
+through `createWasm` (JS default, Python, or compiled WASI/WASIX `.wasm` binaries,
+with deny-by-default `permissions`). OS process VMs run through `createVm`. All
+three accept inline code by default or `{ file: "./path" }` modules. Serialized
+inline bodies do **not inherit outer scope**: `let`, objects, functions, and
+imports are unavailable (Bun may inline `const` primitives into the serialized
+source; never rely on it). Children are workers and inherit the spawner's
+cluster. State travels via `msg` or `ctx`. An actor's isolation level is fixed
+at spawn; moving to a stricter level means a new declaration.
 
 ```typescript
 // WRONG: serialization removes outer captures.
@@ -1599,7 +1602,7 @@ notifier.subscribe((msg) => {
 
 | Feature | Description |
 | --- | --- |
-| **Actor Isolation** | Actor bodies are serialized into a worker thread or VM process, so outer scope is not inherited. State via `msg` or `ctx`. |
+| **Actor Isolation** | Worker threads, `createWasm` isolates (JS/Python/binary with deny-by-default permissions), and `createVm` OS processes. Inline bodies are serialized (no outer scope); `{ file }` sources load handler modules. |
 | **On-Demand Termination** | Any actor can be terminated from userland via `actor.terminate()` or `supervisor.terminateActor(idOrAddress)`. |
 | **Two-Tier Communication** | Tier 1: PubSub (signals, heartbeats, resource intents). Tier 2: Immutable SAB boxes (zero-copy data). |
 | **Memory Pool** | Fixed-size boxes (configurable `poolSize` and `boxSize`). Queue-based assignment. No CAS. |

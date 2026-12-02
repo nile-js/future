@@ -4,12 +4,12 @@
 
 ## Intent
 
-Document the internal architecture of future: worker-thread actor execution, VM processes, actor caps, memory pool design, state machine, performance characteristics, and integration with slang-ts.
+Document the internal architecture of future: worker-thread actor execution, WASM isolates, VM processes, actor caps, memory pool design, state machine, performance characteristics, and integration with slang-ts.
 
 ## Responsibilities
 
-- Worker-thread actor execution and VM processes
-- Serialized actor bodies for worker and VM
+- Worker-thread actor execution, WASM isolates, and VM processes
+- Serialized bodies and `{ file }` handlers for worker, WASM, and VM
 - Actor caps per supervisor node
 - Shared memory pool management (data boxes, no state board)
 - State machine (FREE to WRITING to READY to FREE)
@@ -21,12 +21,13 @@ Document the internal architecture of future: worker-thread actor execution, VM 
 - Does not cover Tier 1 and Tier 2 communication details (see [Shared Memory](https://github.com/nile-js/future/blob/main/docs/shared-memory.md))
 - Does not cover supervision strategies (see [Supervision](https://github.com/nile-js/future/blob/main/docs/supervision.md))
 - Does not cover diagnostics configuration (see [Diagnostics](https://github.com/nile-js/future/blob/main/docs/diagnostics.md))
+- Does not cover WASM isolate permissions and polyglot runtimes (see [WASM Isolates](https://github.com/nile-js/future/blob/main/docs/wasm.md))
 
 ## Execution Model
 
-An actor is a mailbox-driven unit of execution with its own address, lifecycle, and supervision record. The function passed to `spawn` is its body.
+An actor is a mailbox-driven unit of execution with its own address, lifecycle, and supervision record. The function or `{ file }` module passed to `spawn` is its body.
 
-Every supervisor actor runs in its own worker thread. The supervisor serializes the body with `fn.toString()` and sends it to a worker bootstrap file. The worker reconstructs the body with `new Function('return ' + serialized)()`. `createVm` declares it in an OS process through the same serialization. An actor's isolation level is fixed at spawn; moving to a stricter level means a new declaration.
+Every supervisor actor runs in its own worker thread. The supervisor serializes inline callbacks with `fn.toString()` (or passes a resolved file path for `{ file }` sources) to a worker bootstrap file. `createWasm` runs JS (default), Python, or compiled WASI/WASIX `.wasm` binaries inside a sandboxed WebAssembly isolate with deny-by-default permissions and framed JSON messaging over stdio. `createVm` declares an isolated OS process through the same serialization or `{ file }` import. An actor's isolation level is fixed at spawn; moving to a stricter level means a new declaration.
 
 A supervisor node, one cluster member, allows 2, 4, 8, 16, or 32 user actors. The default is the machine's usable parallelism rounded up to that set. The hidden data actor is outside the budget. Additional clusters run as additional supervisor nodes with their own caps.
 
@@ -92,10 +93,11 @@ All transitions are deterministic and managed by the supervisor in response to w
 - Supervision strategies control failure blast radius
 - Linking enables cascading termination for dependent actors
 - Monitoring provides failure notification without forced termination
-- Worker and VM isolation keeps actor crashes away from the main process.
+- Worker, WASM, and VM isolation keeps crashes away from the main process.
 
 **Isolation Guarantees:**
-- Worker and VM actors run with serialized bodies in a separate thread or process.
+- Worker and VM actors run with serialized or file-loaded bodies in a separate thread or process.
+- WASM isolates run JS, Python, or `.wasm` binaries in sandboxed linear memory with deny-by-default network, filesystem, and environment permissions.
 - Resource access mediated through serialized intent packets
 - Immutable shared memory after commit
 - Actor termination includes guaranteed buffer cleanup

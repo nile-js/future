@@ -446,15 +446,17 @@ export type MatchReturn<M, P extends MatchHandlers<M>> = {
 export type MatchFn = <M, P extends MatchHandlers<M>>(msg: M, handlers: P) => MatchReturn<M, P>;
 
 /**
- * Actor body. The runtime gives it a mailbox, address, lifecycle, and
- * supervision, and runs it in its own worker thread.
- *
- * The body is serialized into the worker, so outer variables are unavailable.
- * State arrives through the message, `self`, or `ctx`.
- *
- * VM bodies use the same serialization through `createVm`.
+ * File-based handler source — pass `{ file: "./path/to/handler.ts" }` anywhere
+ * an actor, VM, or WASM isolate accepts code, so handlers can live in their own
+ * files with full editor support instead of inline functions or strings.
  */
+export type FileSource = { readonly file: string };
+
+/** Actor body. Runs in its own worker thread. */
 export type ActorCallback = (self: ActorSelf, msg: unknown, ctx: ActorContext) => void | Promise<void>;
+
+/** Actor input — inline callback (default) or a file exporting a default handler. */
+export type ActorSource = ActorCallback | FileSource;
 
 /** ActorRef — main-thread handle to a running actor. read/release are synchronous. */
 export type ActorRef = {
@@ -498,7 +500,7 @@ export type ActorGroupConfig = {
 /** Actor group — scoped spawn/terminate with shared supervision policy. */
 export type ActorGroup = {
   readonly id: string;
-  readonly spawn: (callback: ActorCallback, options?: ActorConfig) => ActorRef;
+  readonly spawn: (source: ActorSource, options?: ActorConfig) => ActorRef;
   readonly terminateAll: () => void;
   readonly read: (msg: Message) => ChainableReader | null;
   readonly release: (handle: Lock) => void;
@@ -579,7 +581,7 @@ export type Supervisor = {
   readonly id: string;
   /** Node identity carried by every `ActorAddress` this supervisor produces. */
   readonly node: string;
-  readonly spawn: (callback: ActorCallback, options?: ActorConfig) => ActorRef;
+  readonly spawn: (source: ActorSource, options?: ActorConfig) => ActorRef;
   /** Directed message by address — same `Result` semantics as `ctx.send`. */
   readonly send: (to: ActorRef | ActorAddress, msg: string, data?: unknown) => Promise<ActorSendResult>;
   /** Request/response over messaging: resolves with the reply message. */
@@ -626,7 +628,10 @@ export type SupervisorDiagnostics = {
 // Worker control messages
 /** Worker init payload — sent once when worker thread starts. */
 export type WorkerInitPayload = {
-  readonly type: "INIT"; readonly callback: string;
+  readonly type: "INIT";
+  readonly callback?: string;
+  /** Absolute file path whose default export is the actor callback. */
+  readonly file?: string;
   /** `memory` is always resolved to concrete numbers by the supervisor. */
   readonly config: {
     readonly memory: MemoryConfig; readonly timeouts?: TimeoutConfig;
@@ -796,7 +801,7 @@ export type PendingResourceRequest = {
 /** Internal group state tracked by supervisor. */
 export type GroupState = {
   readonly id: string; readonly config: ActorGroupConfig; readonly actorIds: ActorId[];
-  readonly callbacks: Map<ActorId, { readonly callback: ActorCallback; readonly config?: ActorConfig }>;
+  readonly callbacks: Map<ActorId, { readonly callback: ActorSource; readonly config?: ActorConfig }>;
   readonly restartState: { restarts: number[] };
 };
 
@@ -871,6 +876,9 @@ export type VmContext = {
  */
 export type VmCallback = (self: VmSelf, msg: unknown, ctx: VmContext) => void | Promise<void>;
 
+/** VM input — inline callback (default) or a file exporting a default handler. */
+export type VmSource = VmCallback | FileSource;
+
 /** Message delivered to vm.receive() subscribers — shape mirrors Message. */
 export type VmMessage = {
   readonly msg: string;
@@ -896,7 +904,7 @@ export type Vm = {
 // IPC protocol between main process and VM subprocess
 /** Main → VM subprocess messages */
 export type MainToVmMessage =
-  | { readonly type: "INIT"; readonly vmId: VmId; readonly callback: string }
+  | { readonly type: "INIT"; readonly vmId: VmId; readonly callback?: string; readonly file?: string }
   | { readonly type: "MSG"; readonly msg: unknown }
   | { readonly type: "CLOSE" };
 /** VM subprocess → main messages */
@@ -905,3 +913,131 @@ export type VmToMainMessage =
   | { readonly type: "READY" }
   | { readonly type: "ERROR"; readonly error: string }
   | { readonly type: "CLOSED" };
+
+// ============================================================================
+// Wasm — sandboxed WebAssembly isolate (JS default, Python, raw WASI/WASIX)
+// ============================================================================
+
+/** Unique WASM isolate identifier. */
+export type WasmId = string;
+
+/** Supported guest runtimes inside a WASM isolate. */
+export type WasmRuntime = "js" | "python" | "binary";
+
+/** Self handle inside a scripted WASM guest (mirrors VmSelf). */
+export type WasmSelf = {
+  readonly id: WasmId;
+  readonly emit: (msg: string, data?: unknown) => void;
+};
+
+/** Context inside a scripted WASM guest (mirrors VmContext). */
+export type WasmContext = {
+  readonly isCancelled: boolean;
+  readonly terminate: () => void;
+  readonly match: MatchFn;
+};
+
+/** JS callback executed inside a WASM isolate (`runtime: "js"`). */
+export type WasmCallback = (self: WasmSelf, msg: unknown, ctx: WasmContext) => void | Promise<void>;
+
+/** Code input for `createWasm` — callback, inline code string, `.wasm` bytes, or `{ file }`. */
+export type WasmSource = WasmCallback | string | Uint8Array | FileSource;
+
+/** Message emitted by a WASM isolate (mirrors VmMessage). */
+export type WasmMessage = {
+  readonly msg: string;
+  readonly data?: unknown;
+  readonly from: WasmId;
+};
+
+/** Host-to-sandbox filesystem mount target. Copied into sandbox FS; opt-in `syncOnClose` writes back. */
+export type WasmFsMount = string | {
+  readonly path: string;
+  /** When true, writes modified guest files back to host path on clean close(). Default: false. */
+  readonly syncOnClose?: boolean;
+};
+
+/**
+ * Explicit capability toggles for a WASM isolate. Everything is denied by default.
+ * Opt in per permission only when guest code genuinely requires it.
+ */
+export type WasmPermissions = {
+  /** Allow outbound network access (TCP/DNS). Default: false. */
+  readonly network?: boolean;
+  /**
+   * Filesystem capability:
+   * - `false` (default): virtual `/workspace` only, `wasm.fs` disabled.
+   * - `true`: enable `wasm.fs` API against the sandbox's virtual FS.
+   * - `Record<guestPath, hostPath | { path, syncOnClose? }>`: seed host files/dirs into sandbox FS and enable `wasm.fs`.
+   */
+  readonly fs?: boolean | Readonly<Record<string, WasmFsMount>>;
+  /** Explicit environment variables exposed to the guest. Default: none (host env never inherited). */
+  readonly env?: Readonly<Record<string, string>>;
+};
+
+/** Isolated virtual filesystem view exposed on `wasm.fs` when `permissions.fs` is enabled. */
+export type WasmFileSystem = {
+  readonly readFile: (path: string) => Promise<Uint8Array>;
+  readonly readText: (path: string) => Promise<string>;
+  readonly writeFile: (path: string, data: string | Uint8Array) => Promise<void>;
+  readonly writeText: (path: string, text: string) => Promise<void>;
+  readonly mkdir: (path: string, options?: { readonly recursive?: boolean }) => Promise<void>;
+  readonly readDir: (path: string) => Promise<readonly { readonly name: string; readonly kind: "file" | "directory"; readonly size: number }[]>;
+  readonly stat: (path: string) => Promise<{ readonly kind: "file" | "directory"; readonly size: number }>;
+  readonly remove: (path: string, options?: { readonly recursive?: boolean }) => Promise<void>;
+  readonly rename: (from: string, to: string) => Promise<void>;
+};
+
+/** Progressive options for `createWasm`. Omit for sensible locked-down defaults. */
+export type WasmOptions = {
+  /** Guest runtime. Defaults to `"js"`, or auto-inferred from `Uint8Array` / file extension. */
+  readonly runtime?: WasmRuntime;
+  /** Explicit sandbox permissions. Everything denied by default. */
+  readonly permissions?: WasmPermissions;
+  /** Virtual in-memory files mounted under `/workspace` at boot. */
+  readonly files?: Readonly<Record<string, string | Uint8Array>>;
+  /** Advanced: extra packages installed inside the sandbox environment. */
+  readonly packages?: readonly string[];
+  /** Advanced: override command name executed inside the sandbox. */
+  readonly command?: string;
+  /** Advanced: override arguments passed to the sandbox command. */
+  readonly args?: readonly string[];
+  /** Handler function name for scripted runtimes like Python (default: `"on_message"`). */
+  readonly entry?: string;
+  /** Optional per-message execution timeout in ms (kills isolate if exceeded). */
+  readonly timeoutMs?: number;
+  /** Startup readiness timeout in ms before closing isolate. Default: 15_000. */
+  readonly startupTimeoutMs?: number;
+  /** Max framed message size in bytes across stdio. Default: 1 MiB. */
+  readonly maxFrameBytes?: number;
+  /** Cache strategy for runtime packages: directory path, `"memory"`, or `false`. */
+  readonly cache?: false | "memory" | string;
+};
+
+/** Handle to a sandboxed WebAssembly isolate (mirrors `Vm`). */
+export type Wasm = {
+  readonly id: WasmId;
+  readonly runtime: WasmRuntime;
+  /** Send a JSON-serializable message into the isolate (buffered until guest is ready). */
+  readonly send: (msg: unknown) => void;
+  /** Subscribe to messages emitted by the isolate. Returns unsubscribe function. */
+  readonly receive: (fn: (msg: WasmMessage) => void) => () => void;
+  /** Stop the isolate and release its sandbox resources. */
+  readonly close: () => Promise<void>;
+  /** Virtual sandbox filesystem — present only when `permissions.fs` is enabled. */
+  readonly fs?: WasmFileSystem;
+};
+
+// Framed stdio protocol between host and WASM guest (mirrors MainToVmMessage / VmToMainMessage)
+/** Host → WASM guest frames (JSON lines over stdin). */
+export type MainToWasmMessage =
+  | { readonly v: 1; readonly type: "INIT"; readonly id: WasmId }
+  | { readonly v: 1; readonly type: "MSG"; readonly msg: unknown }
+  | { readonly v: 1; readonly type: "CLOSE" };
+
+/** WASM guest → host frames (`\x1e`-prefixed JSON lines over stdout). */
+export type WasmToMainMessage =
+  | { readonly v: 1; readonly type: "READY" }
+  | { readonly v: 1; readonly type: "SEND"; readonly msg: string; readonly data?: unknown }
+  | { readonly v: 1; readonly type: "ERROR"; readonly error: string }
+  | { readonly v: 1; readonly type: "CLOSED" };

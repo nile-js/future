@@ -1,8 +1,8 @@
 import type {
-  ActorCallback,
   ActorConfig,
   ActorId,
   ActorGroupConfig,
+  ActorSource,
   GroupState,
 } from "./types";
 import { safeTry } from "slang-ts";
@@ -28,11 +28,11 @@ const DEFAULT_RESTART_WINDOW_MS = 60_000;
  * @returns group manager API for creating groups, registering actors, and handling failures
  */
 export function createGroupManager(options: {
-  readonly spawnActor: (callback: ActorCallback, config?: ActorConfig) => import("./types").ActorRef;
+  readonly spawnActor: (source: ActorSource, config?: ActorConfig) => import("./types").ActorRef;
   readonly terminateActor: (id: ActorId, reason?: string) => void;
 }): {
   readonly createGroup: (config: ActorGroupConfig) => GroupState;
-  readonly registerActor: (groupId: string, actorId: ActorId, callback: ActorCallback, config?: ActorConfig) => void;
+  readonly registerActor: (groupId: string, actorId: ActorId, callback: ActorSource, config?: ActorConfig) => void;
   readonly handleActorFailure: (actorId: ActorId, reason: string) => Promise<void>;
   readonly getGroupForActor: (actorId: ActorId) => GroupState | undefined;
   readonly destroyGroup: (groupId: string) => void;
@@ -61,7 +61,7 @@ export function createGroupManager(options: {
   function registerActor(
     groupId: string,
     actorId: ActorId,
-    callback: ActorCallback,
+    callback: ActorSource,
     config?: ActorConfig,
   ): void {
     const group = groups.get(groupId);

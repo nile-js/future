@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "bun:test";
 import { createGroupManager } from "../../src/future/group-manager";
-import type { ActorCallback, ActorConfig, ActorRef } from "../../src/future/types";
+import type { ActorCallback, ActorConfig, ActorRef, ActorSource } from "../../src/future/types";
 
-const mockSpawnActor = vi.fn((callback: ActorCallback, config?: ActorConfig) => {
+const mockSpawnActor = vi.fn((callback: ActorSource, config?: ActorConfig) => {
   return { id: `actor-${mockSpawnActor.mock.calls.length}` } as ActorRef;
 });
 

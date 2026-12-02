@@ -20,6 +20,12 @@ The core promise is: **future brings battle tested erlang fault tolerence, self 
 bun add @nilejs/future
 ```
 
+For WASM isolates (`createWasm`), also install the optional peer package:
+
+```bash
+bun add @wasmer/sdk
+```
+
 Requires Bun 1.4.5 or newer. TypeScript 7 is the development toolchain; TypeScript 5.9.3 or newer is supported as a peer.
 
 ## Execution model
@@ -71,6 +77,7 @@ Actors run in worker threads. The body receives each message with `self` and
 | Feature | What it gives you |
 |---|---|
 | Worker actors | One worker thread per actor. The default |
+| WASM isolates | Sandboxed JS, Python, or compiled `.wasm` with deny-by-default permissions |
 | OS process VMs | The same body declared in a separate process for code you cannot trust |
 | Actor caps | `2`, `4`, `8`, `16`, or `32` workers per supervisor node |
 | Clusters | Connect runtimes over Socket.IO or HTTP |
@@ -89,22 +96,28 @@ Actors run in worker threads. The body receives each message with `self` and
 
 | Level | Runs in | State boundary | Stop behavior |
 |---|---|---|---|
-| Worker | Its own thread | Serialized body; no outer variables | The thread stops, memory is reclaimed |
-| VM | Its own OS process | Serialized body; no outer variables | Closing the VM reclaims the process |
+| Worker | Its own thread | Serialized body or `{ file }`; no outer variables | The thread stops, memory is reclaimed |
+| WASM | Sandboxed WebAssembly isolate | JS, Python, or `.wasm` binary; deny-by-default FS/net/env | Closing the isolate kills the guest and frees its sandbox |
+| VM | Its own OS process | Serialized body or `{ file }`; no outer variables | Closing the VM reclaims the process |
 
-Every supervisor actor is a worker. Use `createVm` when code needs an OS process
-boundary. The isolation level is fixed when the actor spawns; a body with no
-outer captures works unchanged at the stricter level.
+Every supervisor actor is a worker. Use `createWasm` for sandboxed JS, Python, or
+compiled WASI/WASIX code, and `createVm` when code needs an OS process boundary.
+All three accept `{ file: "./handler.ts" }` as an alternative to inline callbacks
+or strings.
 
 ```typescript
-import { createVm } from "@nilejs/future";
+import { createVm, createWasm } from "@nilejs/future";
 
 const vm = createVm(async (self, msg) => {
   self.emit("result", { value: String(msg) });
 });
 
+const py = createWasm({ file: "./workers/stats.py" }); // infers runtime: "python"
+
 vm.send("work");
+py.send({ msg: "stats", data: { values: [10, 20, 30] } });
 await vm.close();
+await py.close();
 ```
 
 ## Messaging
@@ -251,13 +264,20 @@ resources on one supervisor.
 
 ```typescript
 // Supervisor
-const actor = supervisor.spawn(callback, { name, cluster, capabilities });
+const actor = supervisor.spawn(callbackOrFile, { name, cluster, capabilities });
 await supervisor.send(actor, "msg", data);
 await supervisor.request(actor, "msg", data, { timeoutMs });
 await supervisor.fanOut(actors, "msg", options);
 await supervisor.data.put(value);
 supervisor.terminateActor(actor);
 await supervisor.shutdown();
+
+// Isolates (VM & WASM)
+const vm = createVm(callbackOrFile);
+const wasm = createWasm(source, { runtime, permissions, files, timeoutMs });
+wasm.receive(fn);
+wasm.send(message);
+await wasm.close();
 
 // ActorRef
 actor.address;
@@ -329,7 +349,8 @@ Results depend on the machine. Close other heavy programs before running.
 - Message data must be cloneable.
 - Resource methods declare input and output validation.
 - Requests are at most once. There are no automatic retries or offline queues.
-- Bun 1.4 does not enforce a worker heap limit. Use a VM for a hard memory boundary.
+- Bun 1.4 does not enforce a worker heap limit. Use `createWasm` for sandboxed isolation or `createVm` for a hard OS memory boundary.
+- WASM isolates relay messages as JSON and anchor sandbox files inside `/workspace`.
 - Supervision events stay inside one supervisor.
 
 ## Deep Dives
@@ -348,6 +369,7 @@ Results depend on the machine. Close other heavy programs before running.
 - [Data References](https://github.com/nile-js/future/blob/main/docs/data.md): Pass references to cached JSON values
 - [Scheduling](https://github.com/nile-js/future/blob/main/docs/scheduling.md): Timers and cron expressions
 - [Persistence](https://github.com/nile-js/future/blob/main/docs/persistence.md): Durable actor state across restarts
+- [WASM Isolates](https://github.com/nile-js/future/blob/main/docs/wasm.md): Sandboxed JS, Python, and `.wasm` binaries with opt-in permissions
 
 ## Status
 

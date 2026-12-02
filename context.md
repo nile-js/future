@@ -17,8 +17,14 @@ High-performance actor/promise primitives for **Bun**, Erlang-inspired. Isolates
 | `src/future/restart.ts` | Backoff calculation + retry orchestration |
 | `src/future/group-manager.ts` | Group state tracking + auto-restart |
 | `src/future/diagnostics.ts` | Configurable metrics collector with sampling |
-| `src/future/vm.ts` | createVm factory — isolated OS subprocess for untrusted code |
-| `src/future/vm-bootstrap.ts` | VM subprocess entry point (process.on("message")/process.send IPC) |
+| `src/future/vm.ts` | createVm factory — isolated OS subprocess for untrusted code (callback or `{ file }`) |
+| `src/future/vm-bootstrap.ts` | VM subprocess entry point (process.on("message")/process.send IPC, file import) |
+| `src/future/wasm/index.ts` | createWasm factory — sandboxed WASM isolate (JS default, Python, raw WASI binary, `{ file }`) |
+| `src/future/wasm/protocol.ts` | `\x1e`-prefixed NDJSON codec, Zod frame validation, 1 MiB cap, stray stdout filter |
+| `src/future/wasm/backend.ts` | Internal `WasmBackend` + refcounted lazy `@wasmer/sdk/node` client (optional peer dep) |
+| `src/future/wasm/fs-sync.ts` | Safe `/workspace`-anchored host-to-sandbox FS seeding + optional `syncOnClose` |
+| `src/future/wasm/js-guest.ts` | Embedded `/workspace/_future_guest.mjs` (callback/module loader, `self`/`ctx`/`match`) |
+| `src/future/wasm/python-guest.ts` | Embedded `/workspace/_future_guest.py` (`on_message(self, msg, ctx)` shim) |
 | `src/future/match-msg.ts` | `match()` message-tag dispatch helper (import / ctx.match / worker global) |
 | `src/future/task-notify.ts` | Settle-notification for actor-owned SuperPromises in the worker ctx |
 | `src/future/errors.ts` | `actorErr`/`actorOk`/`actorFail` + `describeActorError` — typed codes over slang `Result` |
@@ -220,7 +226,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Use `bun test`**. Bun has native TypeScript support in worker threads.
 - Tests in `tests/future/*.spec.ts` for future features.
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **532 tests pass, 0 fail** (30 files: future incl. 7 execution + 9 tasks + 15 addressing + 13 transport + 16 request + 11 fan-out + 10 capabilities + 8 data + 6 scheduler + 7 persistence + 3 caps, docs-verify incl. Tasks/Addressing/Phases 4-10, vm suite, slang-ts). Run on Bun 1.4.5 / TypeScript 7.0.2 / tsdown 0.23.7 / slang-ts 0.2.3 / socket.io 4.8.4 / node-cron 4.6.0. All tests use `bun:test` (vitest removed).
+- **559 tests pass, 0 fail** (33 files: future incl. wasm-protocol + wasm + file-source + execution + tasks + addressing + transport + request + fan-out + capabilities + data + scheduler + persistence + caps, docs-verify, vm suite, slang-ts). Run on Bun 1.4.5 / TypeScript 7.0.2 / tsdown 0.23.7 / slang-ts 0.2.3 / socket.io 4.8.4 / node-cron 4.6.0 / optional `@wasmer/sdk` 0.19.1. All tests use `bun:test` (vitest removed).
 
 ## Runtime Requirement
 - **Bun v1.4+ only** (tested on 1.4.5). Node.js is not supported.
@@ -243,6 +249,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - `docs/data.md` — Data references, cache bounds, remote resolution
 - `docs/scheduling.md` — Timers and cron expressions
 - `docs/persistence.md` — Durable actor state and recovery rules
+- `docs/wasm.md` — Sandboxed WASM isolates (JS, Python, raw binary), `{ file }` sources, deny-by-default permissions
 - `spec.md` — Canonical spec (~1650 lines, 20 sections, 8 ADRs)
 - `docs/ADR-006-bun-only-runtime.md` — Bun-only runtime decision
 - `context.md` — Project context (this file)
@@ -267,6 +274,7 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Build warning on TypeScript 7.0**: tsdown reports the `tsgo` declaration generator as deprecated and asks for TypeScript 7.1. Upgrade when 7.1 is published; the build still succeeds on 7.0.2.
 
 ## Recent Changes
+- WASM isolates (`createWasm`) + `{ file }` source QoL: added `src/future/wasm/` (`createWasm`, `\x1e`-prefixed NDJSON stdio protocol, Zod validation, 1 MiB frame cap, JS default via `wasmer/edgejs@=0.2.5`, Python via `python/python@=3.13.20`, raw WASI/WASIX `.wasm` via `packages.load(bytes)`). Mirrors `createVm` (`id`, `runtime`, `send`, `receive`, `close`, optional `fs` when `permissions.fs` opted in). Deny-by-default permissions (`network: false`, `fs: false`, `env: {}`); host FS mounts copy into `/workspace` (copy-on-write by default; opt-in `syncOnClose: true`). `@wasmer/sdk` kept optional peer dep + external in `tsdown.config.ts` and fully hidden behind `WasmBackend`. Refcounted shared `Wasmer` client closes cleanly when last isolate closes. Added `{ file: string }` handler loading across `createWasm`, `createVm`, and `supervisor.spawn`/`group.spawn` (with pre-init message buffering during async `import()`). Learnings: Wasmer `sandbox.fs` requires paths inside `/workspace` (`normalizeGuestPath` anchors all paths automatically); EdgeJS `process.exit(0)` does not unwind the current callback turn (shim closes readline and returns immediately); Wasmer registry GraphQL cache expires after ~10m while `.bin` blobs stay cached.
 - Worker-only execution: in-process execution was removed. Every supervisor actor is a `node:worker_threads` Worker, serialized, killable, and closure-free. `maxActors` is 2/4/8/16/32 per supervisor node, defaulting from CPU parallelism. VM remains the process-level option via `createVm`. Isolation is fixed at spawn.
 - Toolchain: Bun 1.4.4 → 1.4.5, TypeScript 5 → 7.0.2, build moved from `bun-build.ts` + `tsc -p tsconfig.build.json` to `tsdown` 0.23.7 (`tsdown.config.ts`). Build emits `index.js`, `worker-bootstrap.js`, `vm-bootstrap.js`, chunks, and `.d.ts` into `dist`; bootstraps resolve `.ts` in source and `.js` in the package. TypeScript peer is `^5.9.3 || ^7.0.2` and optional. `bun run build` is `tsdown`; `bun run export` runs tests, typecheck, build.
 - Review fixes: capability extension now debits the source budget (no use amplification); local replies must come from the request target; worker protocol handlers are typed and dispatched through `safeTry` (malformed/rejected frames terminate the offending actor instead of leaking); hidden data actor is internal (does not consume `maxActors`) and returns `Err`; cluster secret minimum 16 bytes and socket auth failures map to `auth_failed`; `RequestMessage`/`isRequestMessage` + `describeActorError` added; `ctx.reply` returns boolean; public factories have JSDoc examples; docs-verify covers phases 4–10; vitest removed and `.backup`/`.commandcode` ignored.

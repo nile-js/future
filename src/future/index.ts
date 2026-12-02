@@ -17,6 +17,7 @@ export type {
   ActorRef,
   ActorSelf,
   ActorSendResult,
+  ActorSource,
   BoxEntry,
   Capability,
   CapabilityConstraints,
@@ -32,6 +33,7 @@ export type {
   FanOutEntry,
   FanOutOptions,
   FanOutReport,
+  FileSource,
   DiagnosticsConfig,
   FmtType,
   FormatUtils,
@@ -69,6 +71,19 @@ export type {
   VmId,
   VmMessage,
   VmSelf,
+  VmSource,
+  Wasm,
+  WasmCallback,
+  WasmContext,
+  WasmFileSystem,
+  WasmFsMount,
+  WasmId,
+  WasmMessage,
+  WasmOptions,
+  WasmPermissions,
+  WasmRuntime,
+  WasmSelf,
+  WasmSource,
 } from "./types";
 
 // Public API
@@ -82,4 +97,5 @@ export { createClusterGroup } from "./cluster";
 export { createScheduler } from "./scheduler";
 export { createStore } from "./store";
 export { createVm } from "./vm";
+export { createWasm } from "./wasm";
 export { match } from "./match-msg";
