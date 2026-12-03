@@ -79,7 +79,7 @@ function validateConfig(config: ClusterConfig): void {
     throw new Error("Cluster: auth.secret must be at least 16 bytes (32+ recommended)");
   }
   const transport = config.transport;
-  if (transport.type !== "socket.io" && transport.type !== "http") {
+  if (transport.type !== "socket" && transport.type !== "http") {
     throw new Error(`Cluster: unknown transport type: ${String((transport as { type?: string }).type)}`);
   }
   if (transport.listen) {
@@ -492,7 +492,7 @@ function createHttpTransport(params: TransportParams): Transport {
  * @example
  * const compute = createCluster({
  *   name: "compute",
- *   transport: { type: "socket.io", listen: { port: 4700 } },
+ *   transport: { type: "socket", listen: { port: 4700 } },
  *   auth: { secret: clusterSecret },
  * });
  * const supervisor = createSupervisor({ node: "node-a", cluster: compute });
@@ -610,7 +610,7 @@ export function createCluster(config: ClusterConfig): ClusterRuntime {
         onRequest: processRequest,
         getLocalNode: () => localNode,
       };
-      transport = config.transport.type === "socket.io"
+      transport = config.transport.type === "socket"
         ? createSocketIOTransport(params)
         : createHttpTransport(params);
     }

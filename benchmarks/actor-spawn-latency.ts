@@ -19,7 +19,7 @@ export async function actorSpawnLatency(): Promise<BenchResult> {
     });
 
     await new Promise<void>((resolve) => {
-      const unsub = actor.subscribe((msg) => {
+      const unsub = actor.on("msg", (msg) => {
         if (msg.msg === "ready") {
           unsub();
           resolve();

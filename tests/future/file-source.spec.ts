@@ -24,7 +24,7 @@ describe("file source QoL ({ file })", () => {
     try {
       const reply = await new Promise<VmMessage>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("vm file reply timeout")), 5000);
-        vm.subscribe((m) => {
+        vm.on("msg", (m) => {
           if (m.msg === "squared") {
             clearTimeout(timer);
             resolve(m);
@@ -66,7 +66,7 @@ describe("file source QoL ({ file })", () => {
 
       const tripled = await new Promise<Message>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("file actor timeout")), 5000);
-        actor.subscribe((m) => {
+        actor.on("msg", (m) => {
           if (m.msg === "tripled") {
             clearTimeout(timer);
             resolve(m);
@@ -81,7 +81,7 @@ describe("file source QoL ({ file })", () => {
       const grouped = group.spawn({ file }, { name: "grouped-file" });
       const pong = await new Promise<Message>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("grouped actor pong timeout")), 5000);
-        grouped.subscribe((m) => {
+        grouped.on("msg", (m) => {
           if (m.msg === "pong") {
             clearTimeout(timer);
             resolve(m);

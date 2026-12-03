@@ -49,13 +49,13 @@ describe("socket.io cluster", () => {
   it("same callback body works locally and remotely (DX invariant)", async () => {
     const b = createCluster({
       name: CLUSTER,
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     const portB = (await b.ready()).port;
     const a = createCluster({
       name: CLUSTER,
-      transport: { type: "socket.io", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
+      transport: { type: "socket", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
       auth: { secret: SECRET },
     });
     await a.ready();
@@ -66,13 +66,13 @@ describe("socket.io cluster", () => {
     const local = supA.spawn(echo, { name: "echo-local" });
 
     const localMsg = new Promise<Message>((resolve) => {
-      local.subscribe((m) => { if (m.msg === "pong") resolve(m); });
+      local.on("msg", (m) => { if (m.msg === "pong") resolve(m); });
     });
     expect((await supA.send("ping", { n: 0 }, { to: local })).isOk).toBe(true);
     expect((await localMsg).data).toEqual({ data: { n: 0 }, from: { cluster: CLUSTER, node: "a", actor: "__main_thread__" } });
 
     const remoteMsg = new Promise<Message>((resolve) => {
-      remote.subscribe((m) => { if (m.msg === "pong") resolve(m); });
+      remote.on("msg", (m) => { if (m.msg === "pong") resolve(m); });
     });
     expect((await supA.send("ping", { n: 1 }, { to: remote })).isOk).toBe(true);
     const got = await remoteMsg;
@@ -84,13 +84,13 @@ describe("socket.io cluster", () => {
   it("replies over the inbound connection without peers on the responder", async () => {
     const b = createCluster({
       name: CLUSTER,
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     const portB = (await b.ready()).port;
     const a = createCluster({
       name: CLUSTER,
-      transport: { type: "socket.io", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
+      transport: { type: "socket", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
       auth: { secret: SECRET },
     });
     await a.ready();
@@ -121,10 +121,10 @@ describe("socket.io cluster", () => {
     }, { name: "responder" });
 
     const replied = new Promise<boolean>((resolve) => {
-      responder.subscribe((m) => { if (m.msg === "replied") resolve((m.data as { ok: boolean }).ok); });
+      responder.on("msg", (m) => { if (m.msg === "replied") resolve((m.data as { ok: boolean }).ok); });
     });
     const received = new Promise<Message>((resolve) => {
-      requester.subscribe((m) => { if (m.msg === "pong-received") resolve(m); });
+      requester.on("msg", (m) => { if (m.msg === "pong-received") resolve(m); });
     });
 
     requester.receive("go", { to: responder.address });
@@ -137,13 +137,13 @@ describe("socket.io cluster", () => {
   it("worker actors send to remote actors and back", async () => {
     const b = createCluster({
       name: CLUSTER,
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     const portB = (await b.ready()).port;
     const a = createCluster({
       name: CLUSTER,
-      transport: { type: "socket.io", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
+      transport: { type: "socket", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
       auth: { secret: SECRET },
     });
     await a.ready();
@@ -164,10 +164,10 @@ describe("socket.io cluster", () => {
     }, { name: "worker-sender" });
 
     const sent = new Promise<{ ok: boolean; category?: string }>((resolve) => {
-      worker.subscribe((m) => { if (m.msg === "sent") resolve(m.data as { ok: boolean; category?: string }); });
+      worker.on("msg", (m) => { if (m.msg === "sent") resolve(m.data as { ok: boolean; category?: string }); });
     });
     const received = new Promise<Message>((resolve) => {
-      remote.subscribe((m) => { if (m.msg === "pong") resolve(m); });
+      remote.on("msg", (m) => { if (m.msg === "pong") resolve(m); });
     });
 
     worker.receive("go", { to: remote.address });
@@ -184,12 +184,12 @@ describe("socket.io cluster", () => {
   it("returns UNKNOWN_NODE for unconfigured peers", async () => {
     const cluster = createCluster({
       name: CLUSTER,
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     const other = createCluster({
       name: "other",
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     await cluster.ready();
@@ -209,12 +209,12 @@ describe("socket.io cluster", () => {
   it("actor-to-actor cross-cluster send returns CLUSTER_MISMATCH", async () => {
     const one = createCluster({
       name: "one",
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     const two = createCluster({
       name: "two",
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     await one.ready();
@@ -235,7 +235,7 @@ describe("socket.io cluster", () => {
     }, { name: "sender" });
 
     const result = new Promise<string>((resolve) => {
-      sender.subscribe((m) => { if (m.msg === "result") resolve((m.data as { category: string }).category); });
+      sender.on("msg", (m) => { if (m.msg === "result") resolve((m.data as { category: string }).category); });
     });
     sender.receive("go", { to: target.address });
 
@@ -257,13 +257,13 @@ describe("socket.io cluster", () => {
   it("rejects a wrong cluster secret at handshake", async () => {
     const b = createCluster({
       name: CLUSTER,
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     const portB = (await b.ready()).port;
     const a = createCluster({
       name: CLUSTER,
-      transport: { type: "socket.io", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
+      transport: { type: "socket", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
       auth: { secret: "wrong-secret-value" },
     });
     await a.ready();
@@ -306,7 +306,7 @@ describe("http cluster", () => {
     const remote = supB.spawn(echo, { name: "echo" });
 
     const received = new Promise<Message>((resolve) => {
-      remote.subscribe((m) => { if (m.msg === "pong") resolve(m); });
+      remote.on("msg", (m) => { if (m.msg === "pong") resolve(m); });
     });
 
     expect((await supA.send("ping", { n: 3 }, { to: remote })).isOk).toBe(true);

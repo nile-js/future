@@ -37,11 +37,13 @@ When every box in the pool is busy, new writes wait in order until a box becomes
 Prefer `actor.use(msg, fn)`, `ctx.use(msg, fn)`, or `group.use(msg, fn)`. The callback receives a `ChainableReader`, and the handle is released automatically when your callback returns or throws:
 
 ```typescript
+type ReportData = { readonly rows: number };
+
 // On the main thread
-actor.subscribe((msg) => {
+actor.on("msg", (msg) => {
   match(msg, {
     report: (m) => {
-      const read = actor.use(m, (reader) => reader.json() as { rows: number });
+      const read = actor.use(m, (reader) => reader.json() as ReportData);
       if (read.isOk) {
         println("Rows:", read.value.rows);
       }

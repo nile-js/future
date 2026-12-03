@@ -7,8 +7,9 @@ export type BenchResult = {
   readonly name: string;
   readonly iterations: number;     // how many times the action ran per round
   readonly rounds: number;         // how many rounds were averaged
-  readonly typicalMs: number;      // "typical" time per action (half faster, half slower)
-  readonly slowest5Ms: number;     // worst 5% of actions
+  readonly typicalMs: number;      // "typical" time per action (p50)
+  readonly slowest5Ms: number;     // worst 5% of actions (p95)
+  readonly slowest1Ms: number;     // worst 1% of actions (p99)
   readonly worstMs: number;        // single worst action
   readonly fastestMs: number;      // single fastest action
   readonly averageMs: number;      // plain average
@@ -18,12 +19,12 @@ export type BenchResult = {
 };
 
 function percentiles(sorted: number[]): {
-  p50: number; p95: number; min: number; max: number; mean: number;
+  p50: number; p95: number; p99: number; min: number; max: number; mean: number;
 } {
   const len = sorted.length;
   const idx = (p: number) => sorted[Math.min(Math.floor((len * p) / 100), len - 1)]!;
   return {
-    p50: idx(50), p95: idx(95),
+    p50: idx(50), p95: idx(95), p99: idx(99),
     min: sorted[0]!, max: sorted[len - 1]!,
     mean: sorted.reduce((a, b) => a + b, 0) / len,
   };
@@ -57,6 +58,7 @@ export async function bench(
   const perRound = {
     typicalMs: [] as number[],
     slowest5Ms: [] as number[],
+    slowest1Ms: [] as number[],
     worstMs: [] as number[],
     fastestMs: [] as number[],
     averageMs: [] as number[],
@@ -79,6 +81,7 @@ export async function bench(
 
     perRound.typicalMs.push(p.p50);
     perRound.slowest5Ms.push(p.p95);
+    perRound.slowest1Ms.push(p.p99);
     perRound.worstMs.push(p.max);
     perRound.fastestMs.push(p.min);
     perRound.averageMs.push(p.mean);
@@ -97,6 +100,7 @@ export async function bench(
     rounds,
     typicalMs: avg(perRound.typicalMs),
     slowest5Ms: avg(perRound.slowest5Ms),
+    slowest1Ms: avg(perRound.slowest1Ms),
     worstMs: Math.max(...perRound.worstMs),
     fastestMs: Math.min(...perRound.fastestMs),
     averageMs: avg(perRound.averageMs),
@@ -125,6 +129,7 @@ export function averageRuns(runs: BenchResult[][]): BenchResult[] {
     rounds: results[0]!.rounds,
     typicalMs: avg(results.map((r) => r.typicalMs)),
     slowest5Ms: avg(results.map((r) => r.slowest5Ms)),
+    slowest1Ms: avg(results.map((r) => r.slowest1Ms)),
     worstMs: avg(results.map((r) => r.worstMs)),
     fastestMs: avg(results.map((r) => r.fastestMs)),
     averageMs: avg(results.map((r) => r.averageMs)),

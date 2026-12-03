@@ -34,7 +34,7 @@ describe("tier 1 messaging", () => {
       self.send("progress", { percent: 0.5 });
     });
 
-    actor.subscribe((msg) => messages.push(msg));
+    actor.on("msg", (msg) => messages.push(msg));
     actor.receive("start");
     await wait(100);
 
@@ -52,7 +52,7 @@ describe("tier 1 messaging", () => {
       self.send("test", { from: "fake" });
     });
 
-    actor.subscribe((msg) => messages.push(msg));
+    actor.on("msg", (msg) => messages.push(msg));
     actor.receive("start");
     await wait(100);
 
@@ -69,8 +69,8 @@ describe("tier 1 messaging", () => {
       self.send("hello");
     });
 
-    actor.subscribe((msg) => msgs1.push(msg));
-    actor.subscribe((msg) => msgs2.push(msg));
+    actor.on("msg", (msg) => msgs1.push(msg));
+    actor.on("msg", (msg) => msgs2.push(msg));
     actor.receive("start");
     await wait(100);
 
@@ -86,7 +86,7 @@ describe("tier 1 messaging", () => {
       self.send("msg1");
     });
 
-    const unsub = actor.subscribe((msg) => messages.push(msg));
+    const unsub = actor.on("msg", (msg) => messages.push(msg));
     actor.receive("first");
     await wait(100);
     unsub();
@@ -98,9 +98,9 @@ describe("tier 1 messaging", () => {
     expect(messages[0]!.msg).toBe("msg1");
   });
 
-  it("supervisor.subscribe receives actor messages", async () => {
+  it("supervisor.receive receives actor messages", async () => {
     const messages: Message[] = [];
-    sup.subscribe((msg) => messages.push(msg as Message));
+    sup.on("msg", (msg) => messages.push(msg as Message));
 
     const actor = sup.spawn(async (self) => {
       self.send("broadcast");
@@ -128,7 +128,7 @@ describe("tier 2 shared memory", () => {
     });
 
     const data = await new Promise<unknown>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "auto-data" && m.handle) {
           const reader = actor.read(m);
@@ -155,7 +155,7 @@ describe("tier 2 shared memory", () => {
     });
 
     const lockData = await new Promise<{ boxIndex: number; epoch: number }>((resolve, reject) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "write_ok" && m.data) resolve(m.data as { boxIndex: number; epoch: number });
         if (m.msg === "write_err") reject(new Error((m.data as { error: string }).error));
@@ -176,7 +176,7 @@ describe("tier 2 shared memory", () => {
     });
 
     const data = await new Promise<unknown>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "result" && m.data) {
           const d = m.data as { handle: Lock };
@@ -198,7 +198,7 @@ describe("tier 2 shared memory", () => {
     });
 
     const result = await new Promise<unknown>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "tier1") {
           resolve(actor.read(m));
@@ -219,7 +219,7 @@ describe("tier 2 shared memory", () => {
     });
 
     const handle = await new Promise<Lock>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "written" && m.data) {
           resolve((m.data as { handle: Lock }).handle);
@@ -246,7 +246,7 @@ describe("tier 2 shared memory", () => {
     });
 
     const data = await new Promise<unknown>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "json" && m.data) {
           const reader = actor.read({ ...m, handle: (m.data as { handle: Lock }).handle });
@@ -266,7 +266,7 @@ describe("tier 2 shared memory", () => {
     });
 
     const data = await new Promise<string>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "str" && m.data) {
           const reader = actor.read({ ...m, handle: (m.data as { handle: Lock }).handle });
@@ -297,7 +297,7 @@ describe("authorization", () => {
     });
 
     const data = await new Promise<unknown>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "private" && m.data) {
           const reader = actor.read({ ...m, handle: (m.data as { handle: Lock }).handle });
@@ -321,7 +321,7 @@ describe("authorization", () => {
     });
 
     const handle = await new Promise<Lock>((resolve) => {
-      writer.subscribe((msg) => {
+      writer.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "shared" && m.data) {
           resolve((m.data as { handle: Lock }).handle);
@@ -528,7 +528,7 @@ describe("edge cases", () => {
     });
 
     const result = await new Promise<unknown>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "roundtrip") resolve(m.data);
       });
@@ -566,7 +566,7 @@ describe("epoch stale-handle rejection", () => {
     // subscriber would miss "released" (latent race under worker timing too).
     const handle = await new Promise<Lock>((resolve) => {
       let written: Lock | null = null;
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "written" && m.data) written = (m.data as { handle: Lock }).handle;
         if (m.msg === "released" && written) resolve(written);
@@ -608,7 +608,7 @@ describe("per-actor INBOX delivery", () => {
         }
       });
 
-      reader.subscribe((msg) => {
+      reader.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "inbox-received" && m.data) {
           clearTimeout(timeout);
@@ -659,7 +659,7 @@ describe("authorization enforcement", () => {
     });
 
     // Set up subscription before writer writes
-    unauthorized.subscribe((msg) => {
+    unauthorized.on("msg", (msg) => {
       if (msg.msg === "inbox-leak") leaked = true;
     });
     unauthorized.receive("ready");
@@ -671,7 +671,7 @@ describe("authorization enforcement", () => {
     });
 
     await new Promise<void>((resolve) => {
-      writer.subscribe((msg) => {
+      writer.on("msg", (msg) => {
         if (msg.msg === "written") resolve();
       });
       writer.receive("write");
@@ -688,7 +688,7 @@ describe("authorization enforcement", () => {
     });
 
     const data = await new Promise<unknown>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "owner-data" && m.data) {
           const reader = actor.read({ ...m, handle: (m.data as { handle: Lock }).handle });
@@ -745,7 +745,7 @@ describe("one writer per WRITING box", () => {
     // Set up C's listener first
     const cPromise = new Promise<Lock>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("C never got write grant")), 5000);
-      actorC.subscribe((msg) => {
+      actorC.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "c-written" && m.data) {
           clearTimeout(timeout);
@@ -757,7 +757,7 @@ describe("one writer per WRITING box", () => {
     // Spawn B first (will hold one box)
     actorB.receive("write");
     await new Promise<void>((resolve) => {
-      actorB.subscribe((msg) => {
+      actorB.on("msg", (msg) => {
         if (msg.msg === "b-written") resolve();
       });
     });
@@ -767,7 +767,7 @@ describe("one writer per WRITING box", () => {
     // Spawn A (will hold the other box)
     actorA.receive("write");
     await new Promise<void>((resolve) => {
-      actorA.subscribe((msg) => {
+      actorA.on("msg", (msg) => {
         if (msg.msg === "a-written") resolve();
       });
     });
@@ -806,7 +806,7 @@ describe("lease expiry kills WRITING actor", () => {
     });
 
     await new Promise<void>((resolve) => {
-      writer.subscribe((msg) => {
+      writer.on("msg", (msg) => {
         if (msg.msg === "write-requested") resolve();
       });
       writer.receive("write");
@@ -826,7 +826,7 @@ describe("lease expiry kills WRITING actor", () => {
     });
 
     await new Promise<void>((resolve) => {
-      trigger.subscribe((msg) => {
+      trigger.on("msg", (msg) => {
         if (msg.msg === "trigger-check") resolve();
       });
       trigger.receive("trigger");
@@ -860,7 +860,7 @@ describe("monitoring", () => {
 
     const downMsg = await new Promise<Message>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("No DOWN received")), 3000);
-      monitor.subscribe((msg) => {
+      monitor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "DOWN" && m.data) {
           clearTimeout(timeout);
@@ -923,7 +923,7 @@ describe("ctx.isCancelled", () => {
     });
 
     const result = await new Promise<boolean>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "cancelled" && m.data) {
           resolve((m.data as { value: boolean }).value);
@@ -942,7 +942,7 @@ describe("ctx.isCancelled", () => {
     });
 
     const beforeVal = await new Promise<boolean>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "before" && m.data) {
           resolve((m.data as { value: boolean }).value);
@@ -981,7 +981,7 @@ describe("ChainableReader.binary and raw", () => {
 
     const data = await new Promise<Uint8Array>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("Timeout waiting for binary data")), 5000);
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "binary-data" && m.data) {
           clearTimeout(timeout);
@@ -1009,7 +1009,7 @@ describe("ChainableReader.binary and raw", () => {
 
     const data = await new Promise<Uint8Array>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("Timeout waiting for raw data")), 5000);
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "raw-data" && m.data) {
           clearTimeout(timeout);
@@ -1055,7 +1055,7 @@ describe("explicit heartbeat", () => {
 
     const survived = await new Promise<boolean>((resolve, reject) => {
       const timeout = setTimeout(() => resolve(false), 3000);
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         if (msg.msg === "survived") { clearTimeout(timeout); resolve(true); }
       });
       actor.receive("write");
@@ -1073,7 +1073,7 @@ describe("explicit heartbeat", () => {
     });
 
     await new Promise<void>((resolve) => {
-      actor.subscribe((msg) => { if (msg.msg === "done") resolve(); });
+      actor.on("msg", (msg) => { if (msg.msg === "done") resolve(); });
       actor.receive("start");
     });
 
@@ -1105,7 +1105,7 @@ describe("implicit heartbeat", () => {
     });
 
     await new Promise<void>((resolve) => {
-      actor.subscribe((msg) => { if (msg.msg === "done") resolve(); });
+      actor.on("msg", (msg) => { if (msg.msg === "done") resolve(); });
       actor.receive("start");
     });
 
@@ -1156,7 +1156,7 @@ describe("resource manager integration", () => {
 
     const data = await new Promise<unknown>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("Timeout")), 5000);
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "query-result") { clearTimeout(timeout); resolve(m.data); }
       });
@@ -1179,7 +1179,7 @@ describe("resource manager integration", () => {
 
     const result = await new Promise<string>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("Timeout")), 5000);
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "caught-error" && m.data) {
           clearTimeout(timeout);
@@ -1209,14 +1209,14 @@ describe("ctx.spawn from worker", () => {
     // parent would spawn a local child instead — different path).
     const parent = sup.spawn(async (self, _msg, ctx) => {
       const child = await ctx.spawn(async (childSelf) => {
-        childSelf.send("child-ready");
+        childSelf.receive("child-ready");
       });
       self.send("child-id", { childId: child.id });
     });
 
     const childId = await new Promise<string>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("Timeout")), 5000);
-      parent.subscribe((msg) => {
+      parent.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "child-id" && m.data) {
           clearTimeout(timeout);
@@ -1285,7 +1285,7 @@ describe("callback validation", () => {
     const actor = sup.spawn(async (self) => {
       self.send("safe", { ok: true });
     });
-    actor.subscribe((msg) => messages.push(msg as Message));
+    actor.on("msg", (msg) => messages.push(msg as Message));
     actor.receive("start");
     await wait(800);
 
@@ -1325,7 +1325,7 @@ describe("linked authorization", () => {
     // Set up reader subscription before writer writes
     const readerData = new Promise<unknown>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error("Reader never received data")), 5000);
-      reader.subscribe((msg) => {
+      reader.on("msg", (msg) => {
         const m = msg as Message;
         if (m.msg === "reader-got" && m.data) {
           clearTimeout(timeout);
@@ -1359,7 +1359,7 @@ describe("linked authorization", () => {
       }
     });
 
-    unlinked.subscribe((msg) => { if (msg.msg === "leak") leaked = true; });
+    unlinked.on("msg", (msg) => { if (msg.msg === "leak") leaked = true; });
     unlinked.receive("ready");
     await wait(100);
 
@@ -1397,7 +1397,7 @@ describe("per-actor timeout overrides", () => {
     );
 
     await new Promise<void>((resolve) => {
-      slowWriter.subscribe((msg) => {
+      slowWriter.on("msg", (msg) => {
         if (msg.msg === "write-requested") resolve();
       });
       slowWriter.receive("write");
@@ -1415,7 +1415,7 @@ describe("per-actor timeout overrides", () => {
     // Trigger lease check via another actor
     const trigger = sup.spawn(async (self) => { self.send("trigger"); });
     await new Promise<void>((resolve) => {
-      trigger.subscribe((msg) => { if (msg.msg === "trigger") resolve(); });
+      trigger.on("msg", (msg) => { if (msg.msg === "trigger") resolve(); });
       trigger.receive("start");
     });
     await wait(200);

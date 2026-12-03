@@ -50,7 +50,7 @@ describe("README featured example", () => {
 
     const events: string[] = [];
     const skipped: string[] = [];
-    actor.subscribe((msg) => {
+    actor.on("msg", (msg) => {
       match(msg, {
         started: (m) => events.push(`started:${(m.data as { input: string }).input}`),
         done: (m) => {
@@ -88,7 +88,7 @@ describe("README createVm example", () => {
     });
 
     const received = new Promise<{ msg: string; data?: unknown }>((resolve) => {
-      vm.subscribe((m) => {
+      vm.on("msg", (m) => {
         match(m, {
           result: (r) => resolve(r),
           _: (r) => resolve(r),
@@ -125,7 +125,7 @@ def on_message(self, msg, ctx):
       try {
         const received = await new Promise<{ msg: string; data?: unknown }>((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error("docs wasm timeout")), 25_000);
-          py.subscribe((m) => {
+          py.on("msg", (m) => {
             if (m.msg === "result") {
               clearTimeout(timer);
               resolve(m);
@@ -162,7 +162,7 @@ describe("README API reference", () => {
 
     const skipped: string[] = [];
     const m = await new Promise<Message>((resolve) => {
-      sup.subscribe((msg) => {
+      sup.on("msg", (msg) => {
         match(msg, {
           hi: (h) => resolve(h),
           _: (u) => skipped.push(u.msg),
@@ -202,7 +202,7 @@ describe("README API reference", () => {
 
     const skipped: string[] = [];
     const m = await new Promise<Message>((resolve) => {
-      a.subscribe((msg) => {
+      a.on("msg", (msg) => {
         match(msg, {
           pong: (p) => resolve(p),
           _: (u) => skipped.push(u.msg),
@@ -260,7 +260,7 @@ describe("docs/shared-memory.md", () => {
 
     const m = await new Promise<Message>((resolve) => {
       const skipped: string[] = [];
-      writer.subscribe((msg) => {
+      writer.on("msg", (msg) => {
         match(msg, {
           payload: (p) => resolve(p),
           _: (u) => skipped.push(u.msg),
@@ -303,7 +303,7 @@ describe("docs/shared-memory.md", () => {
           str: ctx.fmt.string.decode(ctx.fmt.string.encode("hello")),
         });
       });
-      actor.subscribe((m) => {
+      actor.on("msg", (m) => {
         match(m, {
           results: (r) => resolve(r.data as Record<string, unknown>),
           _: (u) => skipped.push(u.msg),
@@ -346,7 +346,7 @@ describe("docs/architecture.md", () => {
         }
       });
       const skipped: string[] = [];
-      actor.subscribe((m) => {
+      actor.on("msg", (m) => {
         match(m, {
           outcome: (o) => resolve(JSON.stringify(o.data)),
           _: (u) => skipped.push(u.msg),
@@ -394,7 +394,7 @@ describe("docs/supervision.md", () => {
 
     const skipped: string[] = [];
     const m = await new Promise<Message>((resolve) => {
-      watcher.subscribe((msg) => {
+      watcher.on("msg", (msg) => {
         match(msg, {
           DOWN: (d) => resolve(d),
           _: (u) => skipped.push(u.msg),
@@ -426,7 +426,7 @@ describe("docs/supervision.md", () => {
             });
             child.receive("task", { value: 42 });
             let subResult = "no-throw";
-            try { child.subscribe(() => {}); } catch { subResult = "threw"; }
+            try { child.on("msg", () => {}); } catch { subResult = "threw"; }
             let readResult = "no-throw";
             try { child.read({} as Message); } catch { readResult = "threw"; }
             self.send("report", { childId: child.id, subResult, readResult });
@@ -435,7 +435,7 @@ describe("docs/supervision.md", () => {
         });
       });
       const skipped: string[] = [];
-      parent.subscribe((msg) => {
+      parent.on("msg", (msg) => {
         match(msg, {
           report: (r) => resolve(r.data as { childId: string; subResult: string; readResult: string }),
           _: (u) => skipped.push(u.msg),
@@ -448,7 +448,7 @@ describe("docs/supervision.md", () => {
       report,
       new Promise<Message>((resolve) => {
         const skipped: string[] = [];
-        sup.subscribe((msg) => {
+        sup.on("msg", (msg) => {
           match(msg, {
             done: (d) => resolve(d),
             _: (u) => skipped.push(u.msg),
@@ -517,7 +517,7 @@ describe("docs/resources.md", () => {
         self.send("result", { rows: r });
       });
       const skipped: string[] = [];
-      actor.subscribe((m) => {
+      actor.on("msg", (m) => {
         match(m, {
           result: (r) => resolve((r.data as { rows: unknown }).rows),
           _: (u) => skipped.push(u.msg),
@@ -558,7 +558,7 @@ describe("docs/diagnostics.md", () => {
     const actor = sup.spawn(async (self) => { self.send("hi"); });
     await new Promise<void>((resolve) => {
       const skipped: string[] = [];
-      sup.subscribe((m) => {
+      sup.on("msg", (m) => {
         match(m, {
           hi: () => resolve(),
           _: (u) => skipped.push(u.msg),
@@ -603,7 +603,7 @@ describe("README owner-share delivery", () => {
     });
     const m = await new Promise<Message>((resolve) => {
       const skipped: string[] = [];
-      writer.subscribe((msg) => {
+      writer.on("msg", (msg) => {
         match(msg, {
           owned: (o) => resolve(o),
           _: (u) => skipped.push(u.msg),
@@ -696,7 +696,7 @@ describe("README Tasks", () => {
 
     const settled = await new Promise<{ name: string; ok: boolean; value?: unknown }>((resolve) => {
       const skipped: string[] = [];
-      agent.subscribe((msg) => {
+      agent.on("msg", (msg) => {
         match(msg, {
           "task-settled": (m) => {
             const s = m.data as { name: string; ok: boolean; value?: unknown };
@@ -711,7 +711,7 @@ describe("README Tasks", () => {
 
     const abortResult = await new Promise<boolean>((resolve) => {
       const skipped: string[] = [];
-      agent.subscribe((msg) => {
+      agent.on("msg", (msg) => {
         match(msg, {
           "abort-result": (m) => resolve((m.data as { value: boolean }).value),
           _: (u) => skipped.push(u.msg),
@@ -723,7 +723,7 @@ describe("README Tasks", () => {
 
     const failed = await new Promise<{ name: string; ok: boolean }>((resolve) => {
       const skipped: string[] = [];
-      agent.subscribe((msg) => {
+      agent.on("msg", (msg) => {
         match(msg, {
           "task-settled": (m) => {
             const s = m.data as { name: string; ok: boolean };
@@ -763,7 +763,7 @@ describe("README Addressing", () => {
     expect(greeter.address).toEqual({ node: supervisor.node, actor: "greeter" });
 
     const greeted = new Promise<Message>((resolve) => {
-      greeter.subscribe((m) => { if (m.msg === "greeted") resolve(m); });
+      greeter.on("msg", (m) => { if (m.msg === "greeted") resolve(m); });
     });
 
     const result = await supervisor.send("greet", { text: "hi" }, { to: greeter.address });
@@ -789,7 +789,7 @@ describe("README Clusters & Remote", () => {
   it("sends to a cluster-bound actor with the local call shape", async () => {
     const cluster = createCluster({
       name: "compute",
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: "docs-cluster-secret-value" },
     });
     await cluster.ready();
@@ -803,7 +803,7 @@ describe("README Clusters & Remote", () => {
     }, { name: "echo" });
 
     const reply = new Promise<Message>((resolve) => {
-      echo.subscribe((m) => { if (m.msg === "pong") resolve(m); });
+      echo.on("msg", (m) => { if (m.msg === "pong") resolve(m); });
     });
 
     expect((await supervisor.send("ping", { n: 1 }, { to: echo })).isOk).toBe(true);
@@ -833,7 +833,7 @@ describe("README Reactive Messaging", () => {
     }, { name: "caller" });
 
     const done = new Promise<Message>((resolve) => {
-      caller.subscribe((m) => { if (m.msg === "done") resolve(m); });
+      caller.on("msg", (m) => { if (m.msg === "done") resolve(m); });
     });
 
     const ack = caller.receive("start", { to: greeter.address });
@@ -856,7 +856,7 @@ describe("README Fan-out", () => {
     }, { name: `worker-${n}` }));
 
     const allDone = new Promise<void>((resolve) => {
-      supervisor.subscribe((m) => {
+      supervisor.on("msg", (m) => {
         if (m.msg === "worked") {
           seen.push((m.data as { n: number }).n);
           if (seen.length === 2) resolve();
@@ -906,7 +906,7 @@ describe("README Capabilities", () => {
     }, { name: "reader", capabilities: [readDb] });
 
     const result = new Promise<boolean>((resolve) => {
-      reader.subscribe((m) => { if (m.msg === "result") resolve((m.data as { ok: boolean }).ok); });
+      reader.on("msg", (m) => { if (m.msg === "result") resolve((m.data as { ok: boolean }).ok); });
     });
     reader.receive("go");
 
@@ -919,7 +919,7 @@ describe("README Data refs", () => {
   it("puts and gets a data ref with a cluster", async () => {
     const cluster = createCluster({
       name: "compute",
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: "docs-cluster-secret-value" },
     });
     await cluster.ready();
@@ -963,7 +963,7 @@ describe("README Persistence", () => {
     }, { name: "counter" });
 
     const result = new Promise<unknown>((resolve) => {
-      counter.subscribe((m) => { if (m.msg === "count") resolve((m.data as { value: unknown }).value); });
+      counter.on("msg", (m) => { if (m.msg === "count") resolve((m.data as { value: unknown }).value); });
     });
     counter.receive("go");
 

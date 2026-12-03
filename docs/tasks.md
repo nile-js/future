@@ -4,45 +4,54 @@ Run named async computations inside an actor and react to outcomes through its m
 
 ## Starting a task
 
-An actor often coordinates several async operations at once, such as API calls, tool runs, or retries. `ctx.task(name, executor, options?)` runs a named computation and delivers a `task-settled` message when it finishes, keeping the actor's message loop non-blocking:
+An actor often coordinates several async operations at once, such as API calls, tool runs, or retries. `ctx.task(name, executor, options?)` runs a named computation inside the actor and broadcasts a `task-settled` message to the actor's subscribers when it finishes, keeping the actor non-blocking:
 
 ```typescript
+type ResearchJob = { readonly url: string };
+type CancelJob = { readonly name: string };
+
 const agent = supervisor.spawn(async (self, msg, ctx) => {
   ctx.match(msg, {
     research: (m) => {
-      const { url } = m.data as { url: string };
+      const { url } = m.data as ResearchJob;
       ctx.task("deep-dive", async (signal) => fetchPaper(url, { signal }), {
         timeout: 30_000,
         retry: 2,
       });
     },
     cancel: (m) => {
-      const { name } = m.data as { name: string };
+      const { name } = m.data as CancelJob;
       ctx.stopTask(name);
-    },
-    "task-settled": (m) => {
-      const settled = m.data as { name: string; ok: boolean; value?: unknown };
-      if (settled.ok) {
-        self.send("summarize", { result: settled.value });
-      }
     },
     _: (m) => self.send("error", { reason: m.msg }),
   });
 });
+
+agent.on("msg", (msg) => {
+  match(msg, {
+    "task-settled": (m) => {
+      const settled = m.data as TaskSettled;
+      if (settled.ok) {
+        println("Task completed:", settled.name, settled.value);
+      }
+    },
+    _: () => {},
+  });
+});
 ```
 
-`ctx.task` also returns the `SuperPromise` so you can await it directly when you want the result inline:
+`ctx.task` also returns the `SuperPromise` so you can await it directly inside the actor when you want the result inline:
 
 ```typescript
 const result = await ctx.task("quick", async () => 41);
 if (result.isOk) {
-  println(result.value);
+  self.send("computed", { value: result.value });
 }
 ```
 
 ## Settlement messages
 
-When a task finishes, the actor receives a `task-settled` message with this `data` shape:
+When a task finishes, subscribers receive a `task-settled` message with this `data` shape:
 
 ```typescript
 type TaskSettled = {

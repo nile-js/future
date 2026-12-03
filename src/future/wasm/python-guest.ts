@@ -3,7 +3,7 @@
  *
  * Loads `/workspace/_future_user.py` and dispatches incoming messages to
  * `on_message(self, msg, ctx)` (or a custom `entry` name). Exposes idiomatic
- * `self.id`, `self.emit(msg, data=None)`, `ctx.is_cancelled`, `ctx.terminate()`.
+ * `self.id`, `self.send(msg, data=None)`, `self.receive(msg, data=None)`, `ctx.is_cancelled`, `ctx.stop()`.
  * Speaks `\x1e`-prefixed NDJSON over stdout so user `print()` stays harmless.
  */
 
@@ -36,14 +36,22 @@ class _Terminate(Exception):
 
 
 class _WasmSelf:
-    def __init__(self, wasm_id):
+    def __init__(self, wasm_id, self_queue):
         self.id = wasm_id
+        self._queue = self_queue
 
     def send(self, msg, data=None):
         frame = {"type": "SEND", "msg": str(msg)}
         if data is not None:
             frame["data"] = data
         _write_frame(frame)
+        return {"ok": True}
+
+    def receive(self, msg, data=None):
+        envelope = {"msg": str(msg), "from": self.id}
+        if data is not None:
+            envelope["data"] = data
+        self._queue.append(envelope)
         return {"ok": True}
 
 
@@ -106,7 +114,11 @@ def main():
                 _write_frame({"type": "CLOSED"})
                 break
             if kind == "MSG":
-                _invoke(handler, _WasmSelf(wasm_id), frame.get("msg"), ctx)
+                self_queue = []
+                self_obj = _WasmSelf(wasm_id, self_queue)
+                _invoke(handler, self_obj, frame.get("msg"), ctx)
+                while self_queue and not ctx.is_cancelled:
+                    _invoke(handler, self_obj, self_queue.pop(0), ctx)
         except _Terminate:
             break
         except Exception as exc:

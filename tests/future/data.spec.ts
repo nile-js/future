@@ -33,13 +33,13 @@ async function linkedPair(policies?: Parameters<typeof createCluster>[0]["polici
   const [portA, portB] = [await freePort(), await freePort()];
   const a = createCluster({
     name: CLUSTER,
-    transport: { type: "socket.io", listen: { port: portA }, peers: { b: `ws://127.0.0.1:${portB}` } },
+    transport: { type: "socket", listen: { port: portA }, peers: { b: `ws://127.0.0.1:${portB}` } },
     auth: { secret: SECRET },
     policies,
   });
   const b = createCluster({
     name: CLUSTER,
-    transport: { type: "socket.io", listen: { port: portB }, peers: { a: `ws://127.0.0.1:${portA}` } },
+    transport: { type: "socket", listen: { port: portB }, peers: { a: `ws://127.0.0.1:${portA}` } },
     auth: { secret: SECRET },
   });
   await a.ready();
@@ -50,7 +50,7 @@ async function linkedPair(policies?: Parameters<typeof createCluster>[0]["polici
 async function soloCluster(policies?: Parameters<typeof createCluster>[0]["policies"]) {
   const cluster = createCluster({
     name: CLUSTER,
-    transport: { type: "socket.io", listen: { port: 0 } },
+    transport: { type: "socket", listen: { port: 0 } },
     auth: { secret: SECRET },
     policies,
   });
@@ -113,7 +113,7 @@ describe("local data refs", () => {
     }, { name: "local-data" });
 
     const localResult = new Promise<{ ok: boolean; data?: unknown }>((resolve) => {
-      local.subscribe((m) => { if (m.msg === "local") resolve(m.data as { ok: boolean; data?: unknown }); });
+      local.on("msg", (m) => { if (m.msg === "local") resolve(m.data as { ok: boolean; data?: unknown }); });
     });
     local.receive("go");
     expect(await localResult).toEqual({ ok: true, data: { from: "local" } });
@@ -126,7 +126,7 @@ describe("local data refs", () => {
     }, { name: "worker-data" });
 
     const workerResult = new Promise<{ ok: boolean; data?: unknown; category?: string }>((resolve) => {
-      workerActor.subscribe((m) => { if (m.msg === "worker") resolve(m.data as { ok: boolean; data?: unknown; category?: string }); });
+      workerActor.on("msg", (m) => { if (m.msg === "worker") resolve(m.data as { ok: boolean; data?: unknown; category?: string }); });
     });
     workerActor.receive("go");
     expect(await workerResult).toEqual({ ok: true, data: { from: "worker" } });
@@ -198,7 +198,7 @@ describe("remote data refs", () => {
     }, { name: "reader" });
 
     const read = new Promise<{ ok: boolean; data?: unknown; category?: string }>((resolve) => {
-      reader.subscribe((m) => { if (m.msg === "read") resolve(m.data as { ok: boolean; data?: unknown; category?: string }); });
+      reader.on("msg", (m) => { if (m.msg === "read") resolve(m.data as { ok: boolean; data?: unknown; category?: string }); });
     });
     reader.receive("read", { ref: put.value });
 

@@ -6,7 +6,7 @@ Everything you can do with `@nilejs/future`. Each topic links to its full guide 
 
 - [Architecture](./architecture.md): Worker threads, WASM isolates, VM processes, actor caps, and the shared memory pool
 - [Addressing](./addressing.md): Stable actor addresses, directed sends, and supervision by address
-- [Messaging](./messaging.md): Universal `fn(msg, data?, options?)` calls, immediate results, reactive replies, and error categories
+- [Messaging](./messaging.md): `send` and `receive` calls, immediate results, reactive replies, `@nilejs/future/fp`, and error categories
 
 ## Guides
 
@@ -14,7 +14,7 @@ Everything you can do with `@nilejs/future`. Each topic links to its full guide 
 - [Supervision](./supervision.md): Restart strategies, groups, links, monitors, and child actors
 - [WASM Isolates](./wasm.md): Run sandboxed JavaScript, Python, or `.wasm` binaries with opt-in permissions
 - [Fan-out](./fan-out.md): Dispatch one message across many actors with bounded concurrency
-- [Clusters and Transport](./transport.md): Connect runtimes over Socket.IO or HTTP
+- [Clusters and Transport](./transport.md): Connect runtimes over socket or HTTP transport
 - [Resources](./resources.md): Expose validated main-thread services and cleanup hooks
 - [Capabilities](./capabilities.md): Grant, share, transfer, and narrow resource authority
 - [Tasks](./tasks.md): Run named async computations inside an actor

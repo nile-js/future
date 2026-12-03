@@ -95,7 +95,7 @@ describe("match()", () => {
     const seen: unknown[] = [];
     const errors: unknown[] = [];
     const skipped: string[] = [];
-    a.subscribe((msg) => {
+    a.on("msg", (msg) => {
       match(msg, {
         result: (m) => seen.push((m.data as { value: unknown }).value),
         error: (m) => errors.push((m.data as { reason: string }).reason),

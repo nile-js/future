@@ -23,8 +23,10 @@ await supervisor.send("use-report", { ref: put.value }, { to: remoteActor });
 ```
 
 ```typescript
+type ReportRefMessage = { readonly ref: DataRef };
+
 "use-report": async (m) => {
-  const { ref } = m.data as { ref: DataRef };
+  const { ref } = m.data as ReportRefMessage;
   const value = await ctx.data.get(ref);
   if (value.isOk) {
     self.send("report", { value: value.value });
@@ -52,7 +54,7 @@ Configure cache bounds in your cluster policies:
 ```typescript
 const compute = createCluster({
   name: "compute",
-  transport: { type: "socket.io", listen: { port: 4700 } },
+  transport: { type: "socket", listen: { port: 4700 } },
   auth: { secret: clusterSecret },
   policies: {
     dataCache: {

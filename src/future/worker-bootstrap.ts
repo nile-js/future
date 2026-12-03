@@ -15,14 +15,14 @@ import { watchTaskSettlement } from "./task-notify";
 import { actorErr, actorFail, actorOk, toFutureError } from "./errors";
 import { runFanOut } from "./fan-out";
 import { createFormatUtils } from "./fmt-utils";
-import { createDataCache } from "./data-cache";
-import { isFileSource } from "./wasm/prepare";
+import { executeWithSendPolicy, hasSendPolicy } from "./send-policy";
+import { hasDangerousCallbackPattern, isFileSource } from "./source-utils";
 import type {
   ActorAddress, ActorCallback, ActorContext, ActorRef, ActorSelf, ActorSource,
   Capability, CapabilityConstraints, CapabilityResultMessage, ChainableReader,
   ChildSpawnErrorMessage, ChildSpawnedMessage, DataRef, FanOutOptions, FanOutReport,
   FmtType, FutureError, FutureResult, InboxMessage, Lock, Message,
-  RequestResultMessage, SendOptions, SendResultMessage, StateResultMessage,
+  RequestResultMessage, SendOptions, SendPolicy, SendResultMessage, StateResultMessage,
   WorkerInitPayload, WorkerSpawnPayload, WriteGrantedMessage, WriteOptions,
 } from "./types";
 
@@ -55,6 +55,8 @@ let actorAddress: ActorAddress;
 let clusterName: string | undefined;
 let dataActorAddress: ActorAddress | undefined;
 let callback: ActorCallback | undefined;
+let cachedSelf: ActorSelf | undefined;
+let cachedCtx: ActorContext | undefined;
 let config: WorkerInitPayload["config"];
 let isCancelled = false;
 let sab: SharedArrayBuffer;
@@ -118,14 +120,34 @@ const toAddress = (target: ActorRef | ActorAddress): ActorAddress =>
   "address" in target ? target.address : target;
 
 function createActorSelf(): ActorSelf {
+  function send(msg: string, data?: unknown): FutureResult<void>;
+  function send(msg: string, data: unknown, options: SendOptions): Promise<FutureResult<void>>;
+  function send(msg: string, data?: unknown, options?: SendOptions): FutureResult<void> | Promise<FutureResult<void>> {
+    if (options !== undefined) {
+      if (!cachedCtx) {
+        return Promise.resolve(actorErr("ACTOR_STOPPED", `Actor ${actorId} is not ready`));
+      }
+      return cachedCtx.send(msg, data, options);
+    }
+    if (isCancelled) return actorErr("ACTOR_STOPPED", `Actor ${actorId} is stopped`);
+    postToMain({ type: "SEND", msg, data });
+    return actorOk();
+  }
+
+  function receive(msg: string, data?: unknown): FutureResult<void> {
+    if (isCancelled) return actorErr("ACTOR_STOPPED", `Actor ${actorId} is stopped`);
+    const selfMessage: Message = { msg, ...(data !== undefined ? { data } : {}), from: actorAddress };
+    queueMicrotask(() => {
+      if (!isCancelled) handleIncomingMsg(selfMessage);
+    });
+    return actorOk();
+  }
+
   return {
     id: actorId,
     address: actorAddress,
-    send: (msg, data) => {
-      if (isCancelled) return actorErr("ACTOR_STOPPED", `Actor ${actorId} is stopped`);
-      postToMain({ type: "SEND", msg, data });
-      return actorOk();
-    },
+    send,
+    receive,
   };
 }
 
@@ -242,18 +264,14 @@ function createActorContext(): ActorContext {
       }
     });
 
-  const sendDirected = (
+  const sendDirectedOnce = (
+    target: ActorAddress,
     msg: string,
     data: unknown,
-    options: SendOptions,
+    timeoutOverrideMs?: number,
   ): Promise<FutureResult<void>> => new Promise<FutureResult<void>>((resolve) => {
-    if (!options?.to) {
-      resolve(actorErr("INVALID_INPUT", "send() requires options.to"));
-      return;
-    }
-    const target = toAddress(options.to);
     const requestId = `send-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const timeout = config.timeouts?.defaultLeaseMs ?? 5000;
+    const timeout = timeoutOverrideMs ?? config.timeouts?.defaultLeaseMs ?? 5000;
     const timer = setTimeout(() => {
       pendingSends.delete(requestId);
       resolve(actorErr("SEND_TIMEOUT", `Timed out sending to ${target.node}/${target.actor}`));
@@ -264,7 +282,14 @@ function createActorContext(): ActorContext {
       timer,
     });
     try {
-      postToMain({ type: "SEND_TO", requestId, to: target, msg, data });
+      postToMain({
+        type: "SEND_TO",
+        requestId,
+        to: target,
+        msg,
+        data,
+        ...(timeoutOverrideMs !== undefined ? { timeoutMs: timeoutOverrideMs } : {}),
+      });
     } catch (error) {
       clearTimeout(timer);
       pendingSends.delete(requestId);
@@ -272,22 +297,45 @@ function createActorContext(): ActorContext {
     }
   });
 
+  const sendDirected = (
+    msg: string,
+    data: unknown,
+    options: SendOptions,
+  ): Promise<FutureResult<void>> => {
+    if (!options?.to) {
+      return Promise.resolve(actorErr("INVALID_INPUT", "send() requires options.to"));
+    }
+    const target = toAddress(options.to);
+    if (!hasSendPolicy(options)) {
+      return sendDirectedOnce(target, msg, data);
+    }
+    return executeWithSendPolicy({
+      policy: options,
+      attempt: () => sendDirectedOnce(target, msg, data, options.timeout),
+      timeoutMessage: `Timed out sending to ${target.node}/${target.actor}`,
+    });
+  };
+
   const readFromSab = (msg: Message): ChainableReader | null => {
     if (!msg.handle) return null;
     const boxSize = Number(config.memory.boxSize);
     const offset = msg.handle.boxIndex * boxSize;
-    const view = new Uint8Array(sab, offset, boxSize);
-    const stripNulls = (bytes: Uint8Array): Uint8Array => {
-      let end = bytes.length;
-      while (end > 0 && bytes[end - 1] === 0) end--;
-      return bytes.subarray(0, end);
+    const knownLen = msg.handle.byteLength;
+    const rawView = knownLen !== undefined
+      ? new Uint8Array(sab, offset, Math.min(knownLen, boxSize))
+      : new Uint8Array(sab, offset, boxSize);
+    const textBytes = (): Uint8Array => {
+      if (knownLen !== undefined) return rawView;
+      let end = rawView.length;
+      while (end > 0 && rawView[end - 1] === 0) end--;
+      return rawView.subarray(0, end);
     };
     return {
-      json: () => JSON.parse(decoder.decode(stripNulls(view))),
-      string: () => decoder.decode(stripNulls(view)),
-      binary: () => new Uint8Array(view),
+      json: () => JSON.parse(decoder.decode(textBytes())),
+      string: () => decoder.decode(textBytes()),
+      binary: () => rawView.slice(),
       cbor: () => { throw new Error("CBOR not implemented"); },
-      raw: () => new Uint8Array(view),
+      raw: () => rawView,
     };
   };
 
@@ -335,14 +383,16 @@ function createActorContext(): ActorContext {
         resolve: (lock) => {
           const boxSize = Number(config.memory.boxSize);
           const offset = lock.boxIndex * boxSize;
-          const view = new Uint8Array(sab, offset, Math.min(bytes.length, boxSize));
-          view.set(bytes.subarray(0, boxSize));
-          postToMain({ type: "COMMIT", lock });
-          resolve(Ok(lock) as FutureResult<Lock>);
+          const writeLen = Math.min(bytes.length, boxSize);
+          const view = new Uint8Array(sab, offset, writeLen);
+          view.set(bytes.subarray(0, writeLen));
+          const committed: Lock = { boxIndex: lock.boxIndex, epoch: lock.epoch, byteLength: writeLen };
+          postToMain({ type: "COMMIT", lock: committed, byteLength: writeLen });
+          resolve(Ok(committed) as FutureResult<Lock>);
         },
         reject: (err) => resolve(actorFail<Lock>("POOL_EXHAUSTED", err)),
       };
-      postToMain({ type: "WRITE_REQUEST", msg, fmt: inferredType, data: bytes, share });
+      postToMain({ type: "WRITE_REQUEST", msg, fmt: inferredType, share });
     }),
 
     read: readFromSab,
@@ -534,14 +584,20 @@ function createActorContext(): ActorContext {
 
 function createChildActorRef(childId: string, address: ActorAddress): ActorRef {
   const throwCtx = () => { throw new Error("Not available in worker context"); };
+  function receive(msg: string, data?: unknown): FutureResult<void>;
+  function receive(msg: string, data: unknown, options: SendPolicy): Promise<FutureResult<void>>;
+  function receive(msg: string, data?: unknown, options?: SendPolicy): FutureResult<void> | Promise<FutureResult<void>> {
+    if (options !== undefined && cachedCtx) {
+      return cachedCtx.send(msg, data, { ...options, to: address });
+    }
+    postToMain({ type: "CHILD_MESSAGE", childId, data: { msg, data, from: actorAddress } });
+    return actorOk();
+  }
   return {
     id: childId,
     address,
-    receive: (msg, data) => {
-      postToMain({ type: "CHILD_MESSAGE", childId, data: { msg, data, from: actorAddress } });
-      return actorOk();
-    },
-    subscribe: throwCtx,
+    receive,
+    on: throwCtx,
     stop: () => postToMain({ type: "TERMINATE_CHILD", childId }),
     read: throwCtx,
     release: throwCtx,
@@ -593,6 +649,7 @@ async function handleInit(msg: WorkerInitPayload): Promise<void> {
   sab = (workerData as { sab: SharedArrayBuffer }).sab;
 
   if (msg.config.dataCache) {
+    const { createDataCache } = await import("./data-cache");
     Object.assign(globalThis, {
       dataCache: createDataCache(msg.config.dataCache),
       __dataReply: (m: Message, data?: unknown) => {
@@ -600,6 +657,9 @@ async function handleInit(msg: WorkerInitPayload): Promise<void> {
       },
     });
   }
+
+  cachedSelf = createActorSelf();
+  cachedCtx = createActorContext();
 
   if (msg.file) {
     const loaded = await safeTry(async () => {
@@ -620,8 +680,7 @@ async function handleInit(msg: WorkerInitPayload): Promise<void> {
     }
     callback = loaded.value as ActorCallback;
   } else if (msg.callback) {
-    const dangerous = [/\brequire\s*\(/, /\bprocess\b/, /\bglobalThis\b/, /\bimport\s*\(/, /\beval\s*\(/, /\bFunction\s*\(/];
-    if (dangerous.some((p) => p.test(msg.callback!))) {
+    if (hasDangerousCallbackPattern(msg.callback)) {
       postToMain({ type: "ERROR", error: "Callback contains potentially dangerous code patterns" });
       process.exit(1);
       return;
@@ -640,21 +699,20 @@ async function handleInit(msg: WorkerInitPayload): Promise<void> {
     return;
   }
 
+  postToMain({ type: "READY" });
+
   // Flush messages queued before INIT completed (child.receive or async file import race)
   const queued = preInitQueue;
   preInitQueue = [];
-  for (const data of queued) await deliverToCallback(data);
+  for (const item of queued) await deliverToCallback(item.data, item.ackId);
 }
 
 async function handleSpawn(msg: WorkerSpawnPayload): Promise<void> {
   if (!callback) {
-    preInitQueue.push(msg.data);
+    preInitQueue.push({ data: msg.data });
     return;
   }
-  const fn = callback;
-  const self = createActorSelf();
-  const ctx = createActorContext();
-  const result = await safeTry(() => fn(self, msg.data as Message, ctx));
+  const result = await safeTry(() => callback!(cachedSelf!, msg.data as Message, cachedCtx!));
   if (result.isErr) postToMain({ type: "ERROR", error: result.error });
 }
 
@@ -672,30 +730,30 @@ function handleWriteGranted(msg: WriteGrantedMessage): void {
 
 async function handleInbox(msg: InboxMessage): Promise<void> {
   if (!callback) return;
-  const fn = callback;
-  const self = createActorSelf();
-  const ctx = createActorContext();
   const message: Message = { msg: msg.msg, type: msg.fmt, handle: msg.handle, from: msg.from };
-  const result = await safeTry(() => fn(self, message, ctx));
+  const result = await safeTry(() => callback!(cachedSelf!, message, cachedCtx!));
   if (result.isErr) postToMain({ type: "ERROR", error: result.error });
 }
+
+type QueuedWorkerMsg = { readonly data: unknown; readonly ackId?: string };
 
 /** Messages received before INIT completed — buffered, flushed after callback set. */
-let preInitQueue: unknown[] = [];
+let preInitQueue: QueuedWorkerMsg[] = [];
 
 /** Deliver a generic message to the callback. Queued until INIT completes. */
-function handleIncomingMsg(data: unknown): void {
-  if (callback) deliverToCallback(data);
-  else preInitQueue.push(data);
+function handleIncomingMsg(data: unknown, ackId?: string): void {
+  if (callback) void deliverToCallback(data, ackId);
+  else preInitQueue.push({ data, ackId });
 }
 
-async function deliverToCallback(data: unknown): Promise<void> {
+async function deliverToCallback(data: unknown, ackId?: string): Promise<void> {
   if (!callback) return;
-  const fn = callback;
-  const self = createActorSelf();
-  const ctx = createActorContext();
-  const result = await safeTry(() => fn(self, data as Message, ctx));
-  if (result.isErr) postToMain({ type: "ERROR", error: result.error });
+  try {
+    const result = await safeTry(() => callback!(cachedSelf!, data as Message, cachedCtx!));
+    if (result.isErr) postToMain({ type: "ERROR", error: result.error });
+  } finally {
+    if (ackId) postToMain({ type: "MSG_DONE", ackId });
+  }
 }
 
 function handleResourceResponse(id: string, result: unknown): void {
@@ -796,7 +854,10 @@ const incomingHandlers: Record<string, (msg: IncomingMessage) => void | Promise<
   REQUEST_RESULT: (msg) => handleRequestResult(msg as RequestResultMessage),
   CAPABILITY_RESULT: (msg) => handleCapabilityResult(msg as CapabilityResultMessage),
   STATE_RESULT: (msg) => handleStateResult(msg as StateResultMessage),
-  MSG: (msg) => handleIncomingMsg((msg as { readonly data: unknown }).data),
+  MSG: (msg) => {
+    const m = msg as { readonly data: unknown; readonly ackId?: string };
+    handleIncomingMsg(m.data, m.ackId);
+  },
 };
 
 function handleMessage(raw: unknown): void {

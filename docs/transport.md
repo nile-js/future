@@ -1,6 +1,6 @@
 # Clusters and Transport
 
-Connect multiple Future runtimes over Socket.IO or HTTP so actors message across nodes with the same API
+Connect multiple Future runtimes over socket or HTTP transport so actors message across nodes with the same API
 
 ## Declaring a cluster
 
@@ -12,7 +12,7 @@ import { createCluster, createSupervisor } from "@nilejs/future";
 const compute = createCluster({
   name: "compute",
   transport: {
-    type: "socket.io",
+    type: "socket",
     listen: { port: 4700 },
     peers: { "node-b": "ws://10.0.0.2:4701" },
   },
@@ -55,7 +55,7 @@ if (sent.isErr) {
 }
 ```
 
-Inside an actor body, reply to remote senders with `ctx.send("pong", data, { to: msg.from })`. Over Socket.IO, replies can travel back over the inbound connection even when the responding node has no `peers` entry for the caller.
+Inside an actor body, reply to remote senders with `ctx.send("pong", data, { to: msg.from })`. Over `socket` transport, replies can travel back over the inbound connection even when the responding node has no `peers` entry for the caller.
 
 ## Data references
 
@@ -94,7 +94,7 @@ See [Data References](./data.md).
 
 ## Connection behavior
 
-- **Socket.IO:** maintains one persistent connection per peer and preserves order on a single connection.
+- **`socket`:** maintains one persistent WebSocket connection per peer and preserves order on a single connection.
 - **HTTP:** sends each message as a POST and resolves once the peer accepts it.
 - A transport failure returns an `Err` to the sender; it never crashes actors or triggers supervision.
 

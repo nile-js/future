@@ -4,64 +4,77 @@ Use this skill to write correct TypeScript with `@nilejs/future`: its APIs, mess
 
 ## What Future is
 
-`@nilejs/future` brings Erlang-style actors, supervision, and isolates to TypeScript on Bun (1.4.5+):
+High-performance actor runtime and task primitives for Typescript, inspired by Erlang (Bun 1.4.5+):
 
 - **Worker actors**: `createSupervisor().spawn(callbackOrFile, options?)` - one worker thread per actor, stoppable on demand
-- **Sandboxed WebAssembly isolates**: `createWasm(source, options?)` - JS (default), Python, or compiled `.wasm` binaries with deny-by-default permissions (`@wasmer/sdk` optional peer)
+- **Sandboxed WebAssembly isolates**: `createWasm(source, options?)` - JS (default), Python, or compiled `.wasm` binaries with deny-by-default permissions
 - **OS process VMs**: `createVm(callbackOrFile)` - separate subprocess isolation for untrusted JS
-- **Two-tier messaging**: lightweight JSON messages + zero-copy shared memory (`ctx.write` + `actor.use` / `ctx.use`)
+- **Two-tier messaging**: Tier 1 JSON messages + Tier 2 zero-copy shared memory (`ctx.write` + `actor.use` / `ctx.use`)
 - **Supervision**: `createGroup({ strategy, retry })`, `link`, `monitor`, `DOWN` notifications
-- **Clusters**: `createCluster(config)` over Socket.IO or HTTP, plus cluster `data` references
+- **Clusters**: `createCluster(config)` over `"socket"` or `"http"` transport, plus cluster `data` references
 - **Control & state**: `resources` + `createCapability`, `ctx.task`, `createScheduler`, `createStore` (`ctx.state`)
-- **Functional utilities**: re-exports `slang-ts` (`Ok`, `Err`, `option`, `safeTry`, `matchAll`, `println`, `pipe`, etc.) plus unified `match`
+- **Functional utilities**: re-exported under `@nilejs/future/fp` (and root `@nilejs/future`) - `match`, `matchAll`, `Ok`, `Err`, `option`, `safeTry`, `superPromise`, `superRunner`, `println`, etc.
 
-Import only what you need:
+Import actors from `@nilejs/future` and FP helpers from `@nilejs/future/fp`:
 
 ```ts
-import { createSupervisor, createVm, createWasm, createCluster, match, println } from "@nilejs/future";
+import { createSupervisor, createVm, createWasm, createCluster } from "@nilejs/future";
+import { match, matchAll, Ok, Err, println } from "@nilejs/future/fp";
 ```
 
 ## Core messaging contract
 
-Every messaging call uses `fn(msg, data?, options?)`:
+Three verbs, zero inversion: `receive` (deliver within), `send` (send out to others), and `on` (react to `"msg" | "start" | "exit" | "error"` events).
 
 - `actor.receive(msg, data?)`: deliver INTO an actor -> returns `FutureResult<void>` immediately
-- `actor.subscribe(fn)`: listen to messages the actor sends OUT -> returns unsubscribe function
+- `actor.receive(msg, data, { timeout?, retry?, delay?, defer? })`: deliver with a `SendPolicy` -> returns `Promise<FutureResult<void>>` (stops hung actors on `timeout` and returns `SEND_TIMEOUT`)
+- `actor.on("msg" | "start" | "exit" | "error", fn)`: react to actor events -> returns unsubscribe `() => void`
+- `supervisor.on("msg" | "start" | "exit" | "error", fn)`: react to events from all actors on the supervisor -> returns `() => void`
 - `actor.stop()`: stop immediately and reclaim resources
-- `self.send(msg, data?)`: inside an actor, broadcast OUT to subscribers -> `FutureResult<void>`
-- `ctx.send(msg, data, { to })`: inside an actor, directed delivery to another actor -> `Promise<FutureResult<void>>`
-- `supervisor.send(msg, data, { to })`: main-thread directed delivery -> `Promise<FutureResult<void>>`
+- `self.receive(msg, data?)`: inside an actor, enqueue a message within its own mailbox -> `FutureResult<void>`
+- `self.send(msg, data?)`: inside an actor, broadcast OUT to `on("msg")` listeners -> `FutureResult<void>`
+- `self.send(msg, data, { to, ...policy })` / `ctx.send(msg, data, { to, ...policy })`: inside an actor, directed delivery OUT to another actor -> `Promise<FutureResult<void>>`
+- `supervisor.send(msg, data, { to, ...policy })`: main-thread directed delivery -> `Promise<FutureResult<void>>`
 - `supervisor.fanOut(msg, data, { to, dataFor?, concurrency? })`: reactive multi-target dispatch -> `Promise<FanOutReport>`
 
-`createVm` and `createWasm` expose the exact same handle verbs: `receive`, `subscribe`, `stop`.
-
-There is one way to communicate: messages and reactive replies via `ctx.send("reply-tag", payload, { to: msg.from })` or `self.send(...)`.
+`createVm` and `createWasm` expose the exact same handle: `receive(msg, data?, policy?)`, `on("msg" | "start" | "exit" | "error", fn)`, `stop()`. For lightweight in-process async work without spawning a worker thread, import `superPromise` and `superRunner` from `@nilejs/future/fp`.
 
 ### One actor example
 
 ```ts
-import { createSupervisor, match, println } from "@nilejs/future";
+import { createSupervisor } from "@nilejs/future";
+import { match, println } from "@nilejs/future/fp";
+
+type EmailAlert = { readonly recipient: string; readonly subject: string };
+type EmailSent = { readonly recipient: string };
 
 const supervisor = createSupervisor();
 
-const greeter = supervisor.spawn((self, msg) => {
+const mailer = supervisor.spawn((self, msg) => {
   match(msg, {
-    greet: (m) => {
-      const { name } = m.data as { name: string };
-      self.send("greeted", { text: `hi ${name}` });
+    "emails.alert": (m) => {
+      const alert = m.data as EmailAlert;
+      self.send("emails.sent", { recipient: alert.recipient } satisfies EmailSent);
     },
-    _: (m) => self.send("error", { reason: m.msg }),
+    _: (m) => self.send("emails.error", { reason: m.msg }),
   });
-}, { name: "greeter" });
+}, { name: "mailer" });
 
-greeter.subscribe((msg) => {
+mailer.on("msg", (msg) => {
   match(msg, {
-    greeted: (m) => println((m.data as { text: string }).text),
+    "emails.sent": (m) => {
+      const sent = m.data as EmailSent;
+      println("Delivered to:", sent.recipient);
+    },
     _: (m) => println("unknown:", m.msg),
   });
 });
 
-const ack = greeter.receive("greet", { name: "Ada" });
+const ack = mailer.receive("emails.alert", {
+  recipient: "oncall@acme.dev",
+  subject: "Checkout latency spike",
+} satisfies EmailAlert);
+
 if (ack.isErr) {
   println(ack.category, ack.error);
 }
@@ -70,39 +83,47 @@ if (ack.isErr) {
 ### Reactive request-reply between actors
 
 ```ts
-const responder = supervisor.spawn(async (_self, msg, ctx) => {
-  await ctx.match(msg, {
-    double: async (m) => {
-      const { value } = m.data as { value: number };
-      await ctx.send("doubled", { value: value * 2 }, { to: m.from });
+type OrderPaid = { readonly orderId: string; readonly amountCents: number };
+type InvoiceIssued = { readonly orderId: string; readonly invoiceId: string };
+type CheckoutStart = { readonly to: ActorAddress };
+
+const billing = supervisor.spawn(async (self, msg) => {
+  await match(msg, {
+    "orders.paid": async (m) => {
+      const order = m.data as OrderPaid;
+      await self.send(
+        "invoices.issued",
+        { orderId: order.orderId, invoiceId: `inv_${order.orderId}` } satisfies InvoiceIssued,
+        { to: m.from },
+      );
     },
     _: () => {},
   });
-}, { name: "responder" });
+}, { name: "billing" });
 
-const caller = supervisor.spawn(async (self, msg, ctx) => {
-  await ctx.match(msg, {
-    start: async (m) => {
-      const { to } = m.data as { to: typeof responder.address };
-      await ctx.send("double", { value: 21 }, { to });
+const checkout = supervisor.spawn(async (self, msg) => {
+  await match(msg, {
+    "checkout.start": async (m) => {
+      const { to } = m.data as CheckoutStart;
+      await self.send("orders.paid", { orderId: "ord_1", amountCents: 4900 } satisfies OrderPaid, { to });
     },
-    doubled: (m) => self.send("result", m.data),
+    "invoices.issued": (m) => self.send("checkout.done", m.data),
     _: () => {},
   });
-}, { name: "caller" });
+}, { name: "checkout" });
 
-caller.receive("start", { to: responder.address });
+checkout.receive("checkout.start", { to: billing.address });
 ```
 
 ## Unified `match`
 
-Root `match(value, handlers)` dispatches on all three types without colliding with `slang-ts`:
+`match(value, handlers)` from `@nilejs/future/fp` (and root `@nilejs/future`) dispatches on:
 
 - `Result` (`Ok` / `Err`)
 - `Option` (`Some` / `None`)
 - `Message` (tag keys + required `_` fallback)
 
-Inside serialized actor, VM, and JS WASM callbacks, `match` and `ctx.match` are available automatically.
+Inside serialized actor, VM, and JS WASM callbacks, `match` and `ctx.match` are injected automatically.
 
 ## Error handling (`FutureResult` & `FutureErrorCategory`)
 
@@ -119,18 +140,17 @@ Always check `isOk` / `isErr` (or `match(result, { Ok, Err })`) before reading `
 
 ## Shared memory (Tier 2)
 
-For large local payloads, write once and read with `use()` so boxes are always released even if your reader throws:
+For local payloads >= 64 KB or 1-to-many local reads, write once and read with `use()` so boxes are always released:
 
 ```ts
-// Inside actor
-const written = await ctx.write("report", { rows: [1, 2, 3] }, { share: "owner" });
-// Auto-infers type: Uint8Array -> "binary", string -> "string", else -> "json"
+type ReportPayload = { readonly rows: readonly number[] };
 
-// On subscriber (or inside another authorized actor with ctx.use)
-const rows = actor.use(msg, (reader) => reader.json() as { rows: number[] });
-if (rows.isOk) {
-  println(rows.value.rows);
-}
+// Inside actor
+const written = await ctx.write("reports.ready", { rows: [1, 2, 3] }, { share: "owner" });
+
+// On main thread (or inside another authorized actor with ctx.use)
+const rows = actor.use(msg, (reader) => (reader.json() as ReportPayload).rows);
+// For binary data: reader.raw() is zero-copy inside use(); reader.binary() returns an owned copy.
 ```
 
 Share policies: `"owner"` (default), `"group"`, `"linked"`, or `readonly ActorId[]`.
@@ -164,23 +184,24 @@ const py = createWasm(
 );
 ```
 
-Python guest handlers define `def on_message(self, msg, ctx):` and call `self.send("tag", data)` or `ctx.stop()`.
+Python guest handlers define `def on_message(self, msg, ctx):` and call `self.send("tag", data)`, `self.receive("tag", data)`, or `ctx.stop()`.
 
 ## Clusters, supervision, resources, tasks, scheduling, persistence
 
-- **Clusters**: `createCluster({ name, transport: { type: "socket.io" | "http", listen, peers }, auth: { secret } })` (secret >= 16 bytes). Bind via `createSupervisor({ node, cluster })`.
-- **Supervision**: `supervisor.createGroup({ strategy: "one-for-one" | "one-for-all" | "rest-for-one", retry })`, `actor.link(other)`, `actor.monitor(other)`, `group.stopAll()`, `supervisor.stop(target)`.
-- **Resources & capabilities**: declare `resources` on `createSupervisor`; enable `capabilities: { enforce: true }` and pass `createCapability({ resource, methods, maxUses, expiresAt })` at spawn. Share/transfer/extend via `ctx.capabilities`.
-- **Tasks**: `ctx.task(name, (signal) => ..., { timeout, retry })` settles as a `"task-settled"` message; cancel with `ctx.stopTask(name)`.
+- **Clusters**: `createCluster({ name, transport: { type: "socket" | "http", listen, peers }, auth: { secret } })` (secret >= 16 bytes). Bind via `createSupervisor({ node, cluster })`.
+- **Supervision**: `supervisor.createGroup({ strategy: "one-for-one" | "one-for-all" | "rest-for-one", retry })`, `actor.link(other)`, `actor.monitor(other)`, `actor.on("exit", ...)`, `actor.on("error", ...)`, `group.stopAll()`, `supervisor.stop(target)`.
+- **Resources & capabilities**: declare `resources` on `createSupervisor` (internal `release()` hooks run on `supervisor.shutdown()` after actors stop); enable `capabilities: { enforce: true }` and pass `createCapability({ resource, methods, maxUses, expiresAt })` at spawn. Share/transfer/extend via `ctx.capabilities`.
+- **Tasks**: `ctx.task(name, (signal) => ..., { timeout, retry })` emits `"task-settled"` to `actor.on("msg", ...)` listeners; cancel with `ctx.stopTask(name)`.
 - **Data refs**: `supervisor.data.put(value, { ttlMs })` / `ctx.data.get(ref)` (requires a cluster).
 - **Scheduling**: `createScheduler()` -> `every(ms, fn)`, `at(when, fn)`, `cron(expr, fn, { timezone })`, `stop()`.
 - **Persistence**: `createStore({ path })` -> `createSupervisor({ node, store })` -> `ctx.state.get/set/delete/keys` (returns `FutureResult`).
 
 ## Conventions agents should follow
 
-- Actor and VM callbacks are serialized: never reference outer closure variables inside them. Pass data in messages or use `{ file }`.
+- Inline actor and VM callbacks are serialized: never capture outer scope variables inside them. Pass data in messages or use `{ file }`.
+- Declare named types (`type EmailAlert = ...`) and cast `m.data as EmailAlert` rather than inline object type assertions.
 - Always include a `_` fallback arm when matching `Message` objects.
 - Prefer `actor.use(msg, fn)` / `ctx.use(msg, fn)` over manual `read` + `release`.
 - Branch on `result.category` (UPPER_SNAKE_CASE string), not on `result.error` text.
-- No classes: factories and plain objects only.
+- Keep warm pools of workers/WASM isolates rather than spawning per request.
 - Clean up resources in tests and scripts: `await supervisor.shutdown()`, `await cluster.close()`, `await vm.stop()`, `await wasm.stop()`, `store.close()`, `scheduler.stop()`.

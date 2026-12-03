@@ -58,9 +58,9 @@ FREE -> WRITING -> READY -> FREE
 - **READY:** committed and immutable; `refCount` tracks active readers.
 - **FREE again:** when `refCount` reaches zero or the lease expires, the epoch increments and the box returns to the pool. Stale epochs are rejected on read or release.
 
-## `slang-ts` integration and unified `match`
+## `slang-ts` integration and `@nilejs/future/fp`
 
-Future re-exports [`slang-ts`](https://github.com/Hussseinkizz/slang) utilities (`Ok`, `Err`, `option`, `safeTry`, `matchAll`, `println`, `pipe`, `superPromise`, and more) and ships a unified `match` function at the package root.
+Future re-exports [`slang-ts`](https://github.com/Hussseinkizz/slang) utilities (`Ok`, `Err`, `option`, `safeTry`, `matchAll`, `println`, `pipe`, `superPromise`, and more) plus Future's unified `match` under `@nilejs/future/fp` as well as from the root `@nilejs/future` entry.
 
 `match(value, handlers)` dispatches on:
 

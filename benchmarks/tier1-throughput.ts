@@ -18,7 +18,7 @@ function waitForMessage(
       reject(new Error(`timeout waiting for "${match}"`));
     }, timeoutMs);
 
-    const unsub = actor.subscribe((m) => {
+    const unsub = actor.on("msg", (m) => {
       if (m.msg === match) {
         clearTimeout(timer);
         unsub();
@@ -46,7 +46,7 @@ export async function tier1Throughput(): Promise<BenchResult> {
     // Wait for all 100 ticks + 1 done = 101 messages
     let count = 0;
     const promise = new Promise<void>((resolve) => {
-      const unsub = actor.subscribe((msg) => {
+      const unsub = actor.on("msg", (msg) => {
         if (msg.msg === "tick") count++;
         if (msg.msg === "done") {
           unsub();

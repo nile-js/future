@@ -9,6 +9,7 @@
 
 import { safeTry } from "slang-ts";
 import { actorErr, actorOk } from "../errors";
+import { executeWithSendPolicy } from "../send-policy";
 import { createWasmerBackend } from "./backend";
 import type { WasmBackend, WasmProcessHandle, WasmSandboxHandle } from "./backend";
 import { normalizeGuestPath, resolveFsMounts, seedSandboxMounts, syncMountsBackToHost } from "./fs-sync";
@@ -17,8 +18,14 @@ import { isFileSource, prepareWasmLaunch } from "./prepare";
 import { DEFAULT_WASM_MAX_FRAME_BYTES, decodeGuestLine, encodeHostFrame } from "./protocol";
 import type {
   FutureResult,
+  IsolateErrorEvent,
+  IsolateExitEvent,
+  IsolateStartEvent,
   MainToWasmMessage,
+  SendPolicy,
   Wasm,
+  WasmEventMap,
+  WasmEventName,
   WasmFileSystem,
   WasmMessage,
   WasmOptions,
@@ -75,6 +82,7 @@ export function createWasmWithBackend(params: {
 
   let closed = false;
   let ready = false;
+  let startedAt = 0;
   let closingPromise: Promise<void> | null = null;
   let sandboxHandle: WasmSandboxHandle | null = null;
   let sandboxCreation: Promise<WasmSandboxHandle | null> | null = null;
@@ -84,7 +92,32 @@ export function createWasmWithBackend(params: {
   let stderrBuffer = "";
 
   const subscribers = new Set<(msg: WasmMessage) => void>();
+  const startListeners = new Set<(ev: IsolateStartEvent) => void>();
+  const exitListeners = new Set<(ev: IsolateExitEvent) => void>();
+  const errorListeners = new Set<(ev: IsolateErrorEvent) => void>();
   const pendingOutbound: WasmMessage[] = [];
+  const pendingAcks = new Set<(res: FutureResult<void>) => void>();
+
+  function emitError(error: string): void {
+    const event: IsolateErrorEvent = { id: wasmId, error, timestamp: Date.now() };
+    for (const fn of [...errorListeners]) fn(event);
+  }
+
+  function emitExit(reason: string): void {
+    const event: IsolateExitEvent = { id: wasmId, reason, exitedAt: Date.now() };
+    for (const fn of [...exitListeners]) fn(event);
+    subscribers.clear();
+    startListeners.clear();
+    exitListeners.clear();
+    errorListeners.clear();
+  }
+
+  function resolvePendingAcks(res: FutureResult<void>): void {
+    for (const resolve of [...pendingAcks]) {
+      pendingAcks.delete(resolve);
+      resolve(res);
+    }
+  }
 
   let resolveSandboxReady!: (handle: WasmSandboxHandle) => void;
   let rejectSandboxReady!: (error: Error) => void;
@@ -167,23 +200,28 @@ export function createWasmWithBackend(params: {
         if (frame.type === "READY") {
           if (startupTimer) { clearTimeout(startupTimer); startupTimer = null; }
           ready = true;
+          startedAt = Date.now();
           writeToGuest({ v: 1, type: "INIT", id: wasmId });
+          const startEvent: IsolateStartEvent = { id: wasmId, startedAt };
+          for (const fn of [...startListeners]) fn(startEvent);
           flushPending();
           continue;
         }
         if (frame.type === "SEND") {
           clearMessageTimer();
+          resolvePendingAcks(actorOk());
           const message: WasmMessage = { msg: frame.msg, data: frame.data, from: wasmId };
-          for (const fn of subscribers) fn(message);
+          for (const fn of [...subscribers]) fn(message);
           continue;
         }
         if (frame.type === "ERROR") {
           console.error(`[wasm ${wasmId}] error: ${frame.error}`);
-          await stop();
+          emitError(frame.error);
+          await stopWithReason(`error: ${frame.error}`);
           return;
         }
         if (frame.type === "CLOSED") {
-          await stop();
+          await stopWithReason("closed");
           return;
         }
       }
@@ -284,7 +322,7 @@ export function createWasmWithBackend(params: {
     }
   }
 
-  function receive(msg: string, data?: unknown): FutureResult<void> {
+  function deliverSync(msg: string, data?: unknown): FutureResult<void> {
     if (closed) {
       return actorErr("ISOLATE_CLOSED", `WASM isolate ${wasmId} is stopped`);
     }
@@ -298,18 +336,74 @@ export function createWasmWithBackend(params: {
     return actorOk();
   }
 
-  function subscribe(fn: (msg: WasmMessage) => void): () => void {
-    if (closed) return () => {};
-    subscribers.add(fn);
-    return () => subscribers.delete(fn);
+  function deliverWithAck(msg: string, data: unknown, signal: AbortSignal): Promise<FutureResult<void>> {
+    const delivered = deliverSync(msg, data);
+    if (delivered.isErr) {
+      return Promise.resolve(delivered);
+    }
+    return new Promise<FutureResult<void>>((resolve) => {
+      const onDone = (res: FutureResult<void>) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      };
+      const onAbort = () => {
+        pendingAcks.delete(onDone);
+        resolve(actorErr("SEND_TIMEOUT", `WASM isolate ${wasmId} did not respond in time`));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      pendingAcks.add(onDone);
+    });
   }
 
-  async function stop(): Promise<void> {
+  function receive(msg: string, data?: unknown): FutureResult<void>;
+  function receive(msg: string, data: unknown, options: SendPolicy): Promise<FutureResult<void>>;
+  function receive(msg: string, data?: unknown, options?: SendPolicy): FutureResult<void> | Promise<FutureResult<void>> {
+    if (options === undefined) {
+      return deliverSync(msg, data);
+    }
+    return executeWithSendPolicy({
+      policy: options,
+      attempt: (signal) => (options.timeout !== undefined ? deliverWithAck(msg, data, signal) : deliverSync(msg, data)),
+      onTimeout: () => { void stopWithReason("message_timeout"); },
+      timeoutMessage: `WASM isolate ${wasmId} did not respond within ${options.timeout} ms`,
+    });
+  }
+
+  function on<K extends WasmEventName>(event: K, fn: (payload: WasmEventMap[K]) => void): () => void {
+    if (closed) return () => {};
+    if (event === "msg") {
+      const handler = fn as (payload: WasmMessage) => void;
+      subscribers.add(handler);
+      return () => subscribers.delete(handler);
+    }
+    if (event === "start") {
+      const handler = fn as (payload: IsolateStartEvent) => void;
+      startListeners.add(handler);
+      if (ready) {
+        const snapshot: IsolateStartEvent = { id: wasmId, startedAt };
+        queueMicrotask(() => {
+          if (!closed && startListeners.has(handler)) handler(snapshot);
+        });
+      }
+      return () => startListeners.delete(handler);
+    }
+    if (event === "exit") {
+      const handler = fn as (payload: IsolateExitEvent) => void;
+      exitListeners.add(handler);
+      return () => exitListeners.delete(handler);
+    }
+    const handler = fn as (payload: IsolateErrorEvent) => void;
+    errorListeners.add(handler);
+    return () => errorListeners.delete(handler);
+  }
+
+  async function stopWithReason(reason: string): Promise<void> {
     if (closingPromise) return closingPromise;
     closed = true;
     clearTimers();
-    subscribers.clear();
     pendingOutbound.length = 0;
+    resolvePendingAcks(actorErr("ISOLATE_CLOSED", `WASM isolate ${wasmId} is stopped`));
+    emitExit(reason);
 
     closingPromise = (async () => {
       const proc = processHandle;
@@ -342,13 +436,17 @@ export function createWasmWithBackend(params: {
     return closingPromise;
   }
 
+  async function stop(): Promise<void> {
+    return stopWithReason("stopped");
+  }
+
   void boot();
 
   const handle: Wasm = {
     id: wasmId,
     runtime: launch.runtime,
     receive,
-    subscribe,
+    on,
     stop,
     ...(fsEnabled
       ? {
@@ -374,9 +472,9 @@ const defaultBackend = createWasmerBackend();
  *
  * @example
  * const py = createWasm({ file: "./workers/stats.py" });
- * py.receive((m) => println(m.msg, m.data));
- * py.send({ msg: "stats", data: { values: [10, 20, 30] } });
- * await py.close();
+ * py.on("msg", (m) => println(m.msg, m.data));
+ * py.receive("stats", { values: [10, 20, 30] });
+ * await py.stop();
  */
 export function createWasm(source: WasmSource, options?: WasmOptions): Wasm {
   return createWasmWithBackend({ source, options, backend: defaultBackend });

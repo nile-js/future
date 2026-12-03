@@ -1,93 +1,166 @@
 # Messaging
 
-Send messages in and out of actors, handle immediate delivery results, and build reactive request-reply flows
+Deliver messages into actors with `receive()`, send outputs out with `send()`, react to lifecycle and message events with `on()`, and enforce deadlines with `SendPolicy`
 
-## One call shape
+## Three verbs, zero ambiguity
 
-Every messaging call in Future follows `fn(msg, data?, options?)`:
+Every handle (`actor`, `vm`, `wasm`) and every actor body (`self`) shares the exact same mental model:
+
+- **`receive(msg, data?, policy?)`** delivers a message **within** (into that actor's own mailbox).
+- **`send(msg, data?, options?)`** sends a message **out to others** (to listeners or to a specific `{ to }` target).
+- **`on(event, fn)`** reacts to events (`"msg"`, `"start"`, `"exit"`, `"error"`) and returns an unsubscribe function `() => void`.
 
 | Call | Direction | Returns |
 |---|---|---|
-| `actor.receive(msg, data?)` | Into an actor | `FutureResult<void>` immediately |
-| `self.send(msg, data?)` | Out to subscribers | `FutureResult<void>` immediately |
-| `ctx.send(msg, data, { to })` | Out to one target actor | `Promise<FutureResult<void>>` |
-| `supervisor.send(msg, data, { to })` | From main thread to one actor | `Promise<FutureResult<void>>` |
-| `supervisor.fanOut(msg, data, { to, ... })` | Out to many actors | `Promise<FanOutReport>` |
+| `actor.receive(msg, data?)` | Into an actor (fast path) | `FutureResult<void>` immediately |
+| `actor.receive(msg, data, policy)` | Into an actor with `SendPolicy` (`timeout`, `retry`, `delay`, `defer`) | `Promise<FutureResult<void>>` |
+| `actor.on("msg" \| "start" \| "exit" \| "error", fn)` | React to actor events | Unsubscribe `() => void` |
+| `supervisor.on("msg" \| "start" \| "exit" \| "error", fn)` | React to events from all actors on a supervisor | Unsubscribe `() => void` |
+| `self.receive(msg, data?)` | Inside an actor, enqueue onto its own mailbox | `FutureResult<void>` immediately |
+| `self.send(msg, data?)` | Inside an actor, broadcast out to `on("msg")` listeners | `FutureResult<void>` immediately |
+| `self.send(msg, data, { to, ...policy })` | Inside an actor, directed to one target actor | `Promise<FutureResult<void>>` |
+| `ctx.send(msg, data, { to, ...policy })` | Inside an actor, directed to one target actor | `Promise<FutureResult<void>>` |
+| `supervisor.send(msg, data, { to, ...policy })` | From main thread to one target actor | `Promise<FutureResult<void>>` |
+| `supervisor.fanOut(msg, data, { to, ... })` | Directed across many actors | `Promise<FanOutReport>` |
 | `ctx.write(msg, data, { type?, share? })` | Out via shared memory | `Promise<FutureResult<Lock>>` |
 
-`createVm` and `createWasm` use the exact same handle shape: `receive(msg, data?)` delivers into the isolate, `subscribe(fn)` listens to messages sent out, and `stop()` stops the isolate.
+`createVm` and `createWasm` expose the exact same handle: `receive(msg, data?, policy?)` delivers work in, `on("msg" | "start" | "exit" | "error", fn)` reacts to events, and `stop()` shuts the isolate down.
 
-## Immediate delivery acknowledgments
+## Lifecycle and message events (`on`)
 
-Every `receive` and `send` call returns a `FutureResult<void>` confirming whether delivery succeeded. It confirms delivery to a live actor queue; it does not wait for the actor to finish processing.
+Attach reactive listeners for four events:
+
+| Event | Payload | When it fires |
+|---|---|---|
+| `"msg"` | `Message` (`VmMessage` / `WasmMessage`) | Actor or isolate calls `self.send(...)` or `ctx.write(...)` |
+| `"start"` | `{ id, address?, startedAt }` | Actor or isolate finishes booting (replays once if attached after start while live) |
+| `"error"` | `{ id, address?, error, timestamp }` | Handler throws or isolate reports a runtime error |
+| `"exit"` | `{ id, address?, reason, exitedAt }` | Actor or isolate stops or crashes |
 
 ```typescript
-import { createSupervisor, match, println } from "@nilejs/future";
+import { createSupervisor } from "@nilejs/future";
+import { match, println } from "@nilejs/future/fp";
+
+type EmailAlert = { readonly recipient: string; readonly subject: string };
 
 const supervisor = createSupervisor();
-const worker = supervisor.spawn((self, msg) => {
+const mailer = supervisor.spawn((self, msg) => {
   match(msg, {
-    ping: () => self.send("pong", { ok: true }),
-    _: (m) => self.send("error", { reason: m.msg }),
+    "emails.alert": (m) => {
+      const alert = m.data as EmailAlert;
+      self.send("emails.sent", { recipient: alert.recipient });
+    },
+    _: (m) => self.send("emails.error", { reason: m.msg }),
   });
-}, { name: "worker" });
+}, { name: "mailer" });
 
-const ack = worker.receive("ping");
+mailer.on("start", (ev) => println("Ready:", ev.address.actor));
+mailer.on("msg", (m) => println("Topic:", m.msg, m.data));
+mailer.on("error", (ev) => println("Error:", ev.error));
+mailer.on("exit", (ev) => println("Exited:", ev.reason));
+
+const ack = mailer.receive("emails.alert", {
+  recipient: "oncall@acme.dev",
+  subject: "Queue depth high",
+} satisfies EmailAlert);
+
 if (ack.isErr) {
   println(ack.category, ack.error);
 }
 ```
 
-## Reactive replies with `msg.from`
+## Delivery policies (`SendPolicy`)
 
-Every incoming message carries `msg.from`, the sender's `ActorAddress`. Replies travel through the same messaging layer: send a message back to `{ to: msg.from }`, or broadcast with `self.send` to subscribers.
+Every `receive()` on a handle and every directed `send()` accepts an optional `SendPolicy` inspired by `slang-ts`'s `superPromise`, replacing manual `setTimeout` timers and retry loops:
+
+| Option | Effect |
+|---|---|
+| `timeout` | Maximum milliseconds before timing out. Stops a hung local actor, VM, or WASM isolate automatically and returns `SEND_TIMEOUT` |
+| `retry` | Extra attempts after an initial delivery failure (`retry: 2` runs up to 3 total attempts) |
+| `delay` | Wait in milliseconds before sending and between retries |
+| `defer` | Wait until an `AbortSignal` fires before sending (accepts `createSignal()` or `superPromise().done`) |
 
 ```typescript
-const greeter = supervisor.spawn(async (_self, msg, ctx) => {
-  await ctx.match(msg, {
-    greet: async (m) => {
-      const { name } = m.data as { name: string };
-      await ctx.send("greeted", { text: `hi ${name}` }, { to: m.from });
+import { createSignal } from "@nilejs/future/fp";
+
+// Stop a hung actor automatically if processing exceeds 1 second
+await parser.receive("parser.run", { input }, { timeout: 1000 });
+
+// Retry up to 3 times with 150 ms spacing while a supervised actor restarts
+await supervisor.send("emails.alert", alert, {
+  to: mailer.address,
+  retry: 3,
+  delay: 150,
+});
+
+// Defer delivery until a readiness signal fires
+const ready = createSignal();
+const queued = mailer.receive("emails.digest", digest, { defer: ready, timeout: 2000 });
+ready.fire();
+await queued;
+```
+
+## Reactive replies with `msg.from`
+
+Every incoming message carries `msg.from`, the sender's `ActorAddress`. Replies flow back through the same messaging rail using `self.send("reply.topic", payload, { to: msg.from })` or `ctx.send("reply.topic", payload, { to: msg.from })`:
+
+```typescript
+import type { ActorAddress } from "@nilejs/future";
+
+type OrderPaid = { readonly orderId: string; readonly amountCents: number };
+type InvoiceIssued = { readonly orderId: string; readonly invoiceId: string };
+type CheckoutStart = { readonly to: ActorAddress };
+
+const billing = supervisor.spawn(async (self, msg) => {
+  await match(msg, {
+    "orders.paid": async (m) => {
+      const order = m.data as OrderPaid;
+      await self.send(
+        "invoices.issued",
+        { orderId: order.orderId, invoiceId: `inv_${order.orderId}` } satisfies InvoiceIssued,
+        { to: m.from },
+      );
     },
     _: () => {},
   });
-}, { name: "greeter" });
+}, { name: "billing" });
 
-const caller = supervisor.spawn(async (self, msg, ctx) => {
-  await ctx.match(msg, {
-    start: async (m) => {
-      const { to } = m.data as { to: typeof greeter.address };
-      await ctx.send("greet", { name: "Ada" }, { to });
+const checkout = supervisor.spawn(async (self, msg) => {
+  await match(msg, {
+    "checkout.start": async (m) => {
+      const { to } = m.data as CheckoutStart;
+      await self.send("orders.paid", { orderId: "ord_7", amountCents: 2500 } satisfies OrderPaid, { to });
     },
-    greeted: (m) => self.send("done", m.data),
+    "invoices.issued": (m) => self.send("checkout.done", m.data),
     _: () => {},
   });
-}, { name: "caller" });
+}, { name: "checkout" });
 
-caller.subscribe((m) => {
+checkout.on("msg", (m) => {
   match(m, {
-    done: (reply) => println((reply.data as { text: string }).text),
+    "checkout.done": (reply) => {
+      const issued = reply.data as InvoiceIssued;
+      println("Issued invoice:", issued.invoiceId);
+    },
     _: () => {},
   });
 });
 
-caller.receive("start", { to: greeter.address });
+checkout.receive("checkout.start", { to: billing.address });
 ```
-
-This keeps every actor non-blocking: an actor can keep processing other messages while waiting for a response to arrive in its mailbox.
 
 ## Pattern matching with `match`
 
-`match(value, handlers)` handles all three shapes in one import:
+Import `match` from `@nilejs/future/fp` (or from `@nilejs/future`). One function dispatches on:
 
-- **`Message` objects**: dispatches on `msg.msg`, passes the full `Message` to the matched arm, requires a `_` fallback.
+- **`Message` objects**: dispatches on `msg.msg`, passes the full `Message`, requires a `_` fallback arm.
 - **`Result` (`Ok` / `Err`)**: dispatches on `Ok` and `Err`.
 - **`Option` (`Some` / `None`)**: dispatches on `Some` and `None`.
 
 Inside serialized worker, VM, and JS WASM callbacks, `ctx.match` and bare `match` are injected automatically.
 
 ```typescript
-const sent = await supervisor.send("greet", { name: "Ada" }, { to: greeter });
+const sent = await supervisor.send("emails.alert", alert, { to: mailer });
 
 match(sent, {
   Ok: () => println("Message queued"),
@@ -98,7 +171,7 @@ match(sent, {
 ## Message shape
 
 ```typescript
-type Lock = { readonly boxIndex: number; readonly epoch: number };
+type Lock = { readonly boxIndex: number; readonly epoch: number; readonly byteLength?: number };
 type ActorAddress = { readonly cluster?: string; readonly node: string; readonly actor: string };
 
 type Message = {
@@ -110,7 +183,7 @@ type Message = {
 };
 ```
 
-`from` is always assigned by the runtime. `handle` appears on shared memory messages.
+`from` is always assigned by the runtime. `handle` appears on Tier 2 shared memory messages.
 
 ## Error categories
 
@@ -125,7 +198,7 @@ Every `FutureResult` failure carries a human-readable `.error` string, a stable 
 | `AUTH_FAILED` | Cluster authentication, allowlist, or capability check failed |
 | `CLUSTER_MISMATCH` | Sender and target are in different clusters, or one is local-only |
 | `RATE_LIMITED` | The peer rejected the message for exceeding its rate limit |
-| `SEND_TIMEOUT` | Delivery timed out waiting for the peer to accept the message |
+| `SEND_TIMEOUT` | Processing or delivery timed out |
 | `DATA_NOT_FOUND` | The requested data reference is missing or expired |
 | `STORE_UNAVAILABLE` | No persistence store is configured on the supervisor |
 | `DELIVERY_FAILED` | The payload was invalid, non-serializable, or exceeded size limits |

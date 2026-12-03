@@ -2,13 +2,7 @@
 
 Run sandboxed JavaScript, Python, or compiled WebAssembly binaries with deny-by-default permissions and Future's message layer
 
-Install the optional peer package when using WASM isolates:
-
-```bash
-bun add @wasmer/sdk
-```
-
-`createWasm` uses the same handle shape as actors and `createVm`: `receive(msg, data?)` delivers into the isolate, `subscribe(fn)` listens to messages sent out, and `stop()` shuts the isolate down.
+`createWasm` uses the same handle shape as actors and `createVm`: `send(msg, data?)` delivers into the isolate, `receive(fn)` reactively listens to messages sent out, and `stop()` shuts the isolate down.
 
 ## Quick start
 
@@ -17,20 +11,23 @@ bun add @wasmer/sdk
 Pass a callback using the same `(self, msg, ctx)` shape as an actor:
 
 ```typescript
-import { createWasm, println } from "@nilejs/future";
+import { createWasm } from "@nilejs/future";
+import { println } from "@nilejs/future/fp";
+
+type DoubleInput = { readonly value: number };
 
 const isolate = createWasm((self, msg, ctx) => {
   ctx.match(msg, {
-    double: (m) => {
-      const { value } = m.data as { value: number };
-      self.send("result", { value: value * 2 });
+    "math.double": (m) => {
+      const input = m.data as DoubleInput;
+      self.send("math.result", { value: input.value * 2 });
     },
-    _: (m) => self.send("error", { reason: m.msg }),
+    _: (m) => self.send("math.error", { reason: m.msg }),
   });
 });
 
-isolate.subscribe((m) => println(m.msg, m.data));
-isolate.receive("double", { value: 21 });
+isolate.on("msg", (m) => println(m.msg, m.data));
+isolate.receive("math.double", { value: 21 } satisfies DoubleInput);
 await isolate.stop();
 ```
 
@@ -39,24 +36,25 @@ await isolate.stop();
 Pass inline Python with `runtime: "python"`, or load a `.py` file with `{ file }`:
 
 ```typescript
-import { createWasm, println } from "@nilejs/future";
+import { createWasm } from "@nilejs/future";
+import { println } from "@nilejs/future/fp";
 
 const py = createWasm(
   `
 def on_message(self, msg, ctx):
-    if msg.get("msg") == "stats":
+    if msg.get("msg") == "analytics.score":
         vals = msg["data"]["values"]
-        self.send("result", {"mean": sum(vals) / len(vals)})
+        self.send("analytics.scored", {"mean": sum(vals) / len(vals)})
 `,
   { runtime: "python" },
 );
 
-py.subscribe((m) => println(m.msg, m.data));
-py.receive("stats", { values: [10, 20, 30] });
+py.on("msg", (m) => println(m.msg, m.data));
+py.receive("analytics.score", { values: [10, 20, 30] });
 await py.stop();
 ```
 
-Inside Python, `self.id`, `self.send(msg, data)`, `ctx.is_cancelled`, and `ctx.stop()` mirror the JavaScript surface. Set `entry` to use a handler name other than `on_message`.
+Inside Python, `self.id`, `self.send(msg, data)`, `self.receive(msg, data)`, `ctx.is_cancelled`, and `ctx.stop()` mirror the JavaScript surface. Set `entry` to use a handler name other than `on_message`.
 
 ### Loading from files (`{ file }`)
 
@@ -74,8 +72,8 @@ Pass a `Uint8Array` or `{ file: "./plugin.wasm" }`:
 
 ```typescript
 const bin = createWasm(wasmBytes); // runtime inferred as "binary"
-bin.subscribe((m) => println(m.msg, m.data));
-bin.receive("parse", { input: "..." });
+bin.on("msg", (m) => println(m.msg, m.data));
+bin.receive("parser.run", { input: "..." });
 await bin.stop();
 ```
 
@@ -140,7 +138,7 @@ await py.stop();
 
 ## Error handling
 
-`isolate.receive(msg, data?)` returns a `FutureResult<void>` immediately. Calling `receive` after `stop()` returns an `Err` with category `ISOLATE_CLOSED`.
+`isolate.receive(msg, data?, policy?)` returns a `FutureResult<void>` immediately (or a promise when a `SendPolicy` is supplied). Calling `receive` after `stop()` returns an `Err` with category `ISOLATE_CLOSED`. Listen to `"msg"`, `"start"`, `"exit"`, and `"error"` via `isolate.on(event, fn)`.
 
 ## Constraints
 

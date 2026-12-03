@@ -54,7 +54,7 @@ describe("actor tasks", () => {
       const done = () => {
         if (awaited !== -1 && settled) resolve({ awaited, settled });
       };
-      a.subscribe((msg) => {
+      a.on("msg", (msg) => {
         match(msg, {
           awaited: (m) => { awaited = (m.data as { value: number }).value; done(); },
           "task-settled": (m) => { settled = m.data as SettleData; done(); },
@@ -81,7 +81,7 @@ describe("actor tasks", () => {
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
-      watchSettled(a.subscribe.bind(a), resolve, skipped);
+      watchSettled((fn) => a.on("msg", fn), resolve, skipped);
       a.receive("start");
     });
     expect(settled.name).toBe("failer");
@@ -113,7 +113,7 @@ describe("actor tasks", () => {
       const done = () => {
         if (aborted && settled) resolve({ aborted, settled });
       };
-      a.subscribe((msg) => {
+      a.on("msg", (msg) => {
         match(msg, {
           started: () => a.receive("abort"),
           "abort-result": (m) => { aborted = (m.data as { value: boolean }).value; done(); },
@@ -151,7 +151,7 @@ describe("actor tasks", () => {
     const settled = await new Promise<SettleData[]>((resolve) => {
       const skipped: string[] = [];
       const got: SettleData[] = [];
-      a.subscribe((msg) => {
+      a.on("msg", (msg) => {
         match(msg, {
           started: () => a.receive("again"),
           "task-settled": (m) => {
@@ -183,7 +183,7 @@ describe("actor tasks", () => {
       });
     });
     const skipped: string[] = [];
-    a.subscribe((msg) => {
+    a.on("msg", (msg) => {
       match(msg, {
         started: () => { delivered.push("started"); a.stop(); },
         "task-settled": (m) => delivered.push(`settled:${(m.data as SettleData).name}`),
@@ -218,7 +218,7 @@ describe("actor tasks", () => {
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
-      watchSettled(a.subscribe.bind(a), resolve, skipped);
+      watchSettled((fn) => a.on("msg", fn), resolve, skipped);
       a.receive("start");
     });
     expect(settled.name).toBe("slow");
@@ -241,7 +241,7 @@ describe("worker actor tasks", () => {
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
-      watchSettled(a.subscribe.bind(a), resolve, skipped);
+      watchSettled((fn) => a.on("msg", fn), resolve, skipped);
       a.receive("start");
     });
     expect(settled).toMatchObject({ name: "wjob", ok: true, value: 42 });
@@ -261,7 +261,7 @@ describe("worker actor tasks", () => {
 
     const settled = await new Promise<SettleData>((resolve) => {
       const skipped: string[] = [];
-      watchSettled(a.subscribe.bind(a), resolve, skipped);
+      watchSettled((fn) => a.on("msg", fn), resolve, skipped);
       a.receive("start");
     });
     expect(settled.name).toBe("wfail");
@@ -292,7 +292,7 @@ describe("worker actor tasks", () => {
       const done = () => {
         if (aborted && settled) resolve({ aborted, settled });
       };
-      a.subscribe((msg) => {
+      a.on("msg", (msg) => {
         match(msg, {
           started: () => a.receive("abort"),
           "abort-result": (m) => { aborted = (m.data as { value: boolean }).value; done(); },

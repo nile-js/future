@@ -31,13 +31,13 @@ async function stopAll(...parts: Array<Supervisor | Cluster>): Promise<void> {
 async function socketPair() {
   const b = createCluster({
     name: CLUSTER,
-    transport: { type: "socket.io", listen: { port: 0 } },
+    transport: { type: "socket", listen: { port: 0 } },
     auth: { secret: SECRET },
   });
   const portB = (await b.ready()).port;
   const a = createCluster({
     name: CLUSTER,
-    transport: { type: "socket.io", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
+    transport: { type: "socket", listen: { port: 0 }, peers: { b: `ws://127.0.0.1:${portB}` } },
     auth: { secret: SECRET },
   });
   await a.ready();
@@ -76,7 +76,7 @@ describe("local fan-out", () => {
     const seen: number[] = [];
     const allDone = new Promise<void>((resolve) => {
       for (const t of targets) {
-        t.subscribe((m) => {
+        t.on("msg", (m) => {
           if (m.msg === "done") {
             seen.push((m.data as { shard: number }).shard);
             if (seen.length === 3) resolve();
@@ -160,7 +160,7 @@ describe("worker and remote fan-out", () => {
     }, { name: "caller" });
 
     const result = new Promise<{ fulfilled: number; failed: number }>((resolve) => {
-      caller.subscribe((m) => { if (m.msg === "report") resolve(m.data as { fulfilled: number; failed: number }); });
+      caller.on("msg", (m) => { if (m.msg === "report") resolve(m.data as { fulfilled: number; failed: number }); });
     });
     caller.receive("go", { targets: targets.map((t) => t.address) });
 
@@ -205,12 +205,12 @@ describe("worker and remote fan-out", () => {
   it("cross-cluster entries are recorded per target", async () => {
     const one = createCluster({
       name: "one",
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     const two = createCluster({
       name: "two",
-      transport: { type: "socket.io", listen: { port: 0 } },
+      transport: { type: "socket", listen: { port: 0 } },
       auth: { secret: SECRET },
     });
     await one.ready();
@@ -229,7 +229,7 @@ describe("worker and remote fan-out", () => {
     }, { name: "caller" });
 
     const result = new Promise<{ failed: number; category?: string }>((resolve) => {
-      caller.subscribe((m) => { if (m.msg === "report") resolve(m.data as { failed: number; category?: string }); });
+      caller.on("msg", (m) => { if (m.msg === "report") resolve(m.data as { failed: number; category?: string }); });
     });
     caller.receive("go", { targets: [target.address] });
 

@@ -69,6 +69,12 @@ function createSelf() {
       writeFrame({ type: "SEND", msg: String(msg), ...(data !== undefined ? { data } : {}) });
       return { type: "Ok", value: undefined, isOk: true, isErr: false };
     },
+    receive: (msg, data) => {
+      if (isCancelled) return { type: "Err", error: "WASM isolate is stopped", category: "ISOLATE_CLOSED", isOk: false, isErr: true };
+      const selfMsg = { msg: String(msg), ...(data !== undefined ? { data } : {}), from: wasmId };
+      queue = queue.then(() => handler && !isCancelled ? handler(createSelf(), selfMsg, createCtx()) : undefined);
+      return { type: "Ok", value: undefined, isOk: true, isErr: false };
+    },
   };
 }
 

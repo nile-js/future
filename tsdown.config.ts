@@ -3,6 +3,7 @@ import { defineConfig } from "tsdown";
 export default defineConfig({
   entry: {
     index: "index.ts",
+    fp: "src/fp.ts",
     "worker-bootstrap": "src/future/worker-bootstrap.ts",
     "vm-bootstrap": "src/future/vm-bootstrap.ts",
   },

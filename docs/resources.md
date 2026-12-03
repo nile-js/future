@@ -10,6 +10,8 @@ Actors run in isolated threads and cannot hold database pools or file descriptor
 import { createSupervisor } from "@nilejs/future";
 import { z } from "zod";
 
+type SqlQuery = { readonly sql: string };
+
 const supervisor = createSupervisor({
   resources: {
     database: {
@@ -17,7 +19,7 @@ const supervisor = createSupervisor({
         input: z.object({ sql: z.string() }),
         output: z.array(z.unknown()),
         handler: async (args) => {
-          const { sql } = args as { sql: string };
+          const { sql } = args as SqlQuery;
           return await db.query(sql);
         },
       },
@@ -50,9 +52,14 @@ type ResourceMethodConfig = {
 - Return values are checked against `output` before reaching the actor.
 - Enable [Capabilities](./capabilities.md) (`capabilities: { enforce: true }`) to control which actors may call which resource methods.
 
-## Cleanup hooks
+## Cleanup hooks (`release`)
 
-Define an optional `release` hook on any resource namespace. Calling `await supervisor.shutdown()` runs every `release` hook once and then stops all actors:
+Define an optional `release` hook on any resource namespace to close connections, flush buffers, or free handles. `release` is reserved for internal shutdown cleanup:
+
+- Actors cannot invoke `ctx.resources.<name>.release()`. Attempting to call it as a resource method fails immediately.
+- Individual `actor.stop()` calls do not run `release`, keeping shared pools open for every remaining actor.
+- Calling `await supervisor.shutdown()` stops all active actors first so in-flight work cannot hit a closed handle, then invokes every resource's `release()` hook internally once in registration order.
+- If one `release()` hook throws or rejects, the supervisor contains the failure and still runs `release()` on every remaining resource.
 
 ```typescript
 const supervisor = createSupervisor({
@@ -61,8 +68,9 @@ const supervisor = createSupervisor({
       query: {
         input: z.object({ sql: z.string() }),
         output: z.array(z.unknown()),
-        handler: async (args) => await db.query((args as { sql: string }).sql),
+        handler: async (args) => await db.query((args as SqlQuery).sql),
       },
+      // Called internally by supervisor.shutdown() after all actors stop
       release: async () => {
         await db.close();
         await pool.end();
@@ -73,8 +81,6 @@ const supervisor = createSupervisor({
 
 await supervisor.shutdown();
 ```
-
-`release` runs once at supervisor shutdown; individual actor stops leave shared pools open for remaining actors.
 
 ## See Also
 

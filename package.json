@@ -1,8 +1,14 @@
 {
   "name": "@nilejs/future",
-  "version": "0.0.1",
-  "description": "High-performance actor and task primitives for Typescript, inspired by Erlang",
+  "version": "1.0.0",
+  "description": "High-performance actor runtime and task primitives for Typescript, inspired by Erlang.",
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "bun": ">=1.4.5"
+  },
   "main": "dist/index.js",
   "module": "dist/index.js",
   "exports": {
@@ -10,12 +16,18 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./fp": {
+      "types": "./dist/fp.d.ts",
+      "import": "./dist/fp.js",
+      "default": "./dist/fp.js"
     }
   },
   "types": "dist/index.d.ts",
   "files": [
     "dist",
-    "skill"
+    "skill",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "test": "bun test",
@@ -23,7 +35,8 @@
     "bench": "bun run benchmarks/run.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsdown",
-    "export": "bun run test && bun run typecheck && bun run build"
+    "export": "bun run test && bun run typecheck && bun run build",
+    "prepublishOnly": "bun run export"
   },
   "homepage": "https://github.com/nile-js/future#readme",
   "repository": {
@@ -41,33 +54,29 @@
     "erlang",
     "fault-tolerance",
     "shared-memory",
+    "wasm",
     "agents",
     "typescript",
-    "bun",
-    "nodejs"
+    "bun"
   ],
   "author": "Hussein Kizz",
   "license": "MIT",
   "sideEffects": false,
   "devDependencies": {
     "@types/bun": "^1.3.13",
-    "@wasmer/sdk": "^0.19.1",
     "tsdown": "^0.23.7",
     "typescript": "7.0.2"
   },
   "peerDependencies": {
-    "@wasmer/sdk": "^0.19.1",
     "typescript": "^5.9.3 || ^7.0.2"
   },
   "peerDependenciesMeta": {
-    "@wasmer/sdk": {
-      "optional": true
-    },
     "typescript": {
       "optional": true
     }
   },
   "dependencies": {
+    "@wasmer/sdk": "^0.19.1",
     "node-cron": "^4.6.0",
     "slang-ts": "^0.2.3",
     "socket.io": "^4.8.4",

@@ -50,8 +50,9 @@ function printResults(suiteLabel: string, items: SuiteResult[]) {
   for (const item of items) {
     const r = item.result;
     console.log(`  ${item.name}${item.isBaseline ? "  [no actor system]" : ""}`);
-    console.log(`    typical time:  ${fmtMs(r.typicalMs)}   (half of the runs finished this fast or faster)`);
-    console.log(`    slowest 5%:    ${fmtMs(r.slowest5Ms)}   (the slowest 5% of runs took this long)`);
+    console.log(`    typical time:  ${fmtMs(r.typicalMs)}   (p50)`);
+    console.log(`    slowest 5%:    ${fmtMs(r.slowest5Ms)}   (p95)`);
+    console.log(`    slowest 1%:    ${fmtMs(r.slowest1Ms)}   (p99)`);
     console.log(`    worst:         ${fmtMs(r.worstMs)}   (the single slowest run)`);
     console.log(`    how many/sec:  ${r.howManyPerSec}`);
     console.log(`    memory:        added ${r.memoryAddedMB}MB, peak ${r.peakMemoryMB}MB total`);

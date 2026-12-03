@@ -12,7 +12,7 @@ function writeReadRelease(
 ): Promise<void> {
   return new Promise<void>((resolve) => {
     let done = false;
-    const unsub = actor.subscribe((msg) => {
+    const unsub = actor.on("msg", (msg) => {
       if (msg.msg === "data" && msg.handle && !done) {
         done = true;
         unsub();

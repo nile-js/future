@@ -49,7 +49,8 @@ Every delivered message carries `msg.from`, the sender's address. Reply by sendi
 
 ## Broadcast versus directed delivery
 
-- `self.send(msg, data?)` publishes to the actor's subscribers (progress, status, events).
+- `self.send(msg, data?)` sends messages out to `on("msg", ...)` listeners, or to a specific target when `{ to }` is passed.
+- `self.receive(msg, data?)` enqueues a message within the actor's own mailbox.
 - `ctx.send(msg, data, { to })` delivers to one specific actor body.
 
 ## Supervision by address

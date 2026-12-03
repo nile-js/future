@@ -13,7 +13,7 @@ describe("createVm", () => {
     });
 
     const received = await new Promise<VmMessage>((resolve) => {
-      vm.subscribe((m) => {
+      vm.on("msg", (m) => {
         if (m.msg === "echo") resolve(m);
       });
       const ack = vm.receive("say", { input: "hello vm" });
@@ -36,7 +36,7 @@ describe("createVm", () => {
     });
 
     const results: string[] = [];
-    const unsub = vm.subscribe((m) => {
+    const unsub = vm.on("msg", (m) => {
       results.push(`${m.msg}:${JSON.stringify(m.data)}`);
     });
 
@@ -60,7 +60,7 @@ describe("createVm", () => {
     });
 
     const done = await new Promise<VmMessage>((resolve) => {
-      vm.subscribe((m) => {
+      vm.on("msg", (m) => {
         if (m.msg === "slow-done") resolve(m);
       });
       vm.receive("slow");
@@ -77,7 +77,7 @@ describe("createVm", () => {
 
     let received = false;
     await new Promise<void>((resolve, reject) => {
-      vm.subscribe(() => { received = true; resolve(); });
+      vm.on("msg", () => { received = true; resolve(); });
       vm.receive("ping");
       setTimeout(() => reject(new Error("pong did not arrive")), 5000);
     });
@@ -98,7 +98,7 @@ describe("createVm", () => {
     });
 
     let received = false;
-    vm.subscribe(() => { received = true; });
+    vm.on("msg", () => { received = true; });
     vm.receive("go");
     await wait(300);
 
@@ -112,10 +112,10 @@ describe("createVm", () => {
     const vmB = createVm(async (self) => { self.send("result", { from: "B" }); });
 
     const results: string[] = [];
-    const unsubA = vmA.subscribe((m) => {
+    const unsubA = vmA.on("msg", (m) => {
       if (m.msg === "result") results.push((m.data as { from: string }).from);
     });
-    const unsubB = vmB.subscribe((m) => {
+    const unsubB = vmB.on("msg", (m) => {
       if (m.msg === "result") results.push((m.data as { from: string }).from);
     });
 
@@ -142,7 +142,7 @@ describe("createVm", () => {
     setTimeout(() => { mainTick = true; }, 50);
 
     const pong = new Promise<VmMessage>((resolve) => {
-      healthy.subscribe((m) => {
+      healthy.on("msg", (m) => {
         if (m.msg === "alive") resolve(m);
       });
       hung.receive("go");
@@ -191,10 +191,10 @@ describe("createVm", () => {
     });
 
     const received: string[] = [];
-    vm.subscribe((m) => received.push(m.msg));
+    vm.on("msg", (m) => received.push(m.msg));
 
     const gotFirst = new Promise<void>((resolve) => {
-      vm.subscribe((m) => { if (m.msg === "before-stop") resolve(); });
+      vm.on("msg", (m) => { if (m.msg === "before-stop") resolve(); });
     });
     vm.receive("first");
     await gotFirst;
@@ -215,7 +215,7 @@ describe("createVm", () => {
     });
 
     const received: string[] = [];
-    vm.subscribe((m) => received.push(m.msg));
+    vm.on("msg", (m) => received.push(m.msg));
 
     vm.receive("go");
     await wait(400);
@@ -245,7 +245,7 @@ describe("resourceLimits", () => {
     });
 
     const msg = await new Promise<VmMessage>((resolve) => {
-      actor.subscribe((m) => {
+      actor.on("msg", (m) => {
         if (m.msg === "ok") resolve(m as unknown as VmMessage);
       });
       actor.receive("start");
@@ -268,7 +268,7 @@ describe("resourceLimits", () => {
     });
 
     const msg = await new Promise<VmMessage>((resolve) => {
-      actor.subscribe((m) => {
+      actor.on("msg", (m) => {
         if (m.msg === "ok") resolve(m as unknown as VmMessage);
       });
       actor.receive("start");

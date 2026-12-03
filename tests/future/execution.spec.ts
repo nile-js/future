@@ -42,7 +42,7 @@ describe("actor execution", () => {
     watcher.monitor(victim);
 
     const down = new Promise<Message>((resolve) => {
-      watcher.subscribe((msg) => {
+      watcher.on("msg", (msg) => {
         if (msg.msg === "DOWN") resolve(msg);
       });
     });
@@ -78,7 +78,7 @@ describe("actor execution", () => {
     });
 
     const seen = new Promise<string>((resolve) => {
-      actor.subscribe((msg) => {
+      actor.on("msg", (msg) => {
         if (msg.msg === "did-work") resolve((msg.data as { tag: string }).tag);
       });
     });
@@ -103,7 +103,7 @@ describe("actor execution", () => {
     });
 
     const n = await new Promise<number>((resolve) => {
-      c.subscribe((msg) => {
+      c.on("msg", (msg) => {
         if (msg.msg !== "payload") return;
         const read = c.use(msg, (reader) => (reader.json() as { n: number }).n);
         if (read.isOk) resolve(read.value);
@@ -135,7 +135,7 @@ describe("actor execution", () => {
       self.send("result", { value: r });
     });
     const value = await new Promise<unknown>((resolve) => {
-      a.subscribe((msg) => {
+      a.on("msg", (msg) => {
         if (msg.msg === "result") resolve((msg.data as { value: unknown }).value);
       });
       a.receive("go");
@@ -150,7 +150,7 @@ describe("actor execution", () => {
     const a = sup.spawn((self) => {
       self.send("ran", {});
     });
-    a.subscribe((msg) => {
+    a.on("msg", (msg) => {
       if (msg.msg === "ran") delivered = true;
     });
     const ack = a.receive("go");

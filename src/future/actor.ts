@@ -3,12 +3,15 @@ import { actorFail } from "./errors";
 import type {
   ActorAddress,
   ActorDiagnostics,
+  ActorEventMap,
+  ActorEventName,
   ActorId,
   ActorRef,
   ChainableReader,
   FutureResult,
   Lock,
   Message,
+  SendPolicy,
 } from "./types";
 
 /**
@@ -41,13 +44,14 @@ export function useSharedBox<R>(params: {
 
 /**
  * Factory for `ActorRef` — main-thread handle to a running actor.
- * Mirrors `Vm` and `Wasm` handle verbs (`receive`, `subscribe`, `stop`).
+ * Mirrors `Vm` and `Wasm` handle verbs (`receive`, `on`, `stop`).
  */
 export function createActorRef(options: {
   readonly id: ActorId;
   readonly address: ActorAddress;
   readonly deliverMessage: (msg: string, data?: unknown) => FutureResult<void>;
-  readonly subscribeToMessages: (fn: (msg: Message) => void) => () => void;
+  readonly deliverMessageWithPolicy: (msg: string, data: unknown, policy: SendPolicy) => Promise<FutureResult<void>>;
+  readonly subscribeEvent: <K extends ActorEventName>(event: K, fn: (payload: ActorEventMap[K]) => void) => () => void;
   readonly stopActor: () => void;
   readonly readFromBox: (msg: Message) => ChainableReader | null;
   readonly releaseBox: (handle: Lock) => void;
@@ -59,7 +63,8 @@ export function createActorRef(options: {
     id,
     address,
     deliverMessage,
-    subscribeToMessages,
+    deliverMessageWithPolicy,
+    subscribeEvent,
     stopActor,
     readFromBox,
     releaseBox,
@@ -68,12 +73,17 @@ export function createActorRef(options: {
     monitor,
   } = options;
 
-  const receive = (msg: string, data?: unknown): FutureResult<void> => {
+  function receive(msg: string, data?: unknown): FutureResult<void>;
+  function receive(msg: string, data: unknown, policy: SendPolicy): Promise<FutureResult<void>>;
+  function receive(msg: string, data?: unknown, policy?: SendPolicy): FutureResult<void> | Promise<FutureResult<void>> {
+    if (policy !== undefined) {
+      return deliverMessageWithPolicy(msg, data, policy);
+    }
     return deliverMessage(msg, data);
-  };
+  }
 
-  const subscribe = (fn: (msg: Message) => void): (() => void) => {
-    return subscribeToMessages(fn);
+  const on = <K extends ActorEventName>(event: K, fn: (payload: ActorEventMap[K]) => void): (() => void) => {
+    return subscribeEvent(event, fn);
   };
 
   const read = (msg: Message): ChainableReader | null => {
@@ -99,7 +109,7 @@ export function createActorRef(options: {
     id,
     address,
     receive,
-    subscribe,
+    on,
     stop: stopActor,
     read,
     release,

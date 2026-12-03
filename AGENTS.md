@@ -17,6 +17,7 @@
 - Single responsibility. DI via params (unified context object). Guard clauses early return. Object lookup > switch
 - Contract-based boundaries: types define expected shapes, enforced at module boundaries
 - Prefer `type` over `interface`, ban `enum`. Explicit return types on public functions
+- **Prefer named `type` declarations over inline anonymous object types** in code, tests, and docs (e.g. declare `type EmailAlert = { ... }` and write `m.data as EmailAlert`, not `m.data as { recipient: string }`, unless an inline type avoids ambiguity)
 - Co-locate standalone modules. Abstract only when reused. Extraction before 3 uses = premature
 - No barrel re-exports across domains — circular deps, slow type-checking
 - `safeTry` over try/catch. `.filter().map()` over for loops

@@ -71,13 +71,15 @@ watcher.monitor(worker.address);
 
 `link`, `monitor`, and `supervisor.stop` accept either an `ActorRef` or an `ActorAddress`.
 
-Handle `DOWN` on subscribers:
+Handle `DOWN` with `receive()`:
 
 ```typescript
-watcher.subscribe((msg) => {
+type DownNotice = { readonly address: ActorAddress; readonly reason: string };
+
+watcher.on("msg", (msg) => {
   match(msg, {
     DOWN: (m) => {
-      const { address, reason } = m.data as { address: { node: string; actor: string }; reason: string };
+      const { address, reason } = m.data as DownNotice;
       println(`Actor ${address.node}/${address.actor} stopped: ${reason}`);
     },
     _: (m) => println("unknown message:", m.msg),
@@ -90,10 +92,12 @@ watcher.subscribe((msg) => {
 An actor can spawn child actors with `ctx.spawn(source)` (inline callback or `{ file }`). Children inherit the parent's cluster binding:
 
 ```typescript
+type TaskPayload = { readonly value: number };
+
 const child = await ctx.spawn(async (selfChild, msgChild, ctxChild) => {
   ctxChild.match(msgChild, {
     task: (m) => {
-      const { value } = m.data as { value: number };
+      const { value } = m.data as TaskPayload;
       selfChild.send("done", { value: value * 2 });
     },
     _: (m) => selfChild.send("error", { reason: `unknown message: ${m.msg}` }),
@@ -103,7 +107,7 @@ const child = await ctx.spawn(async (selfChild, msgChild, ctxChild) => {
 child.receive("task", { value: 21 });
 ```
 
-Inside a worker, the returned child handle supports `receive()`, `stop()`, `link()`, and `monitor()`. Calling main-thread-only methods (`subscribe()`, `read()`, `release()`, `use()`) on a worker-held child handle throws.
+Inside a worker, the returned child handle supports `send()`, `stop()`, `link()`, and `monitor()`. Calling main-thread-only methods (`receive()`, `read()`, `release()`, `use()`) on a worker-held child handle throws.
 
 ## Stopping actors
 

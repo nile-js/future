@@ -46,7 +46,7 @@ describe("capability enforcement", () => {
     }, { name: "no-caps" });
 
     const result = new Promise<{ ok: boolean }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
+      actor.on("msg", (m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
     });
     actor.receive("go");
 
@@ -66,7 +66,7 @@ describe("capability enforcement", () => {
     }, { name: "no-caps" });
 
     const result = new Promise<{ ok: boolean; error?: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "result") resolve(m.data as { ok: boolean; error?: string }); });
+      actor.on("msg", (m) => { if (m.msg === "result") resolve(m.data as { ok: boolean; error?: string }); });
     });
     actor.receive("go");
 
@@ -95,7 +95,7 @@ describe("capability enforcement", () => {
     }, { name: "capped", capabilities: [cap] });
 
     const result = new Promise<{ first: { ok: boolean }; second: { ok: boolean } }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "result") resolve(m.data as { first: { ok: boolean }; second: { ok: boolean } }); });
+      actor.on("msg", (m) => { if (m.msg === "result") resolve(m.data as { first: { ok: boolean }; second: { ok: boolean } }); });
     });
     actor.receive("go");
 
@@ -126,7 +126,7 @@ describe("capability enforcement", () => {
     }, { name: "expired", capabilities: [expired] });
 
     const result = new Promise<{ ok: boolean }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
+      actor.on("msg", (m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
     });
     actor.receive("go");
 
@@ -166,13 +166,13 @@ describe("share, transfer, extend", () => {
     }, { name: "owner", capabilities: [cap] });
 
     const shared = new Promise<{ ok: boolean }>((resolve) => {
-      owner.subscribe((m) => { if (m.msg === "shared") resolve(m.data as { ok: boolean }); });
+      owner.on("msg", (m) => { if (m.msg === "shared") resolve(m.data as { ok: boolean }); });
     });
     owner.receive("share", { to: receiver.address, capId: cap.id });
     expect((await shared).ok).toBe(true);
 
     const used = new Promise<{ ok: boolean }>((resolve) => {
-      receiver.subscribe((m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
+      receiver.on("msg", (m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
     });
     receiver.receive("go");
     expect((await used).ok).toBe(true);
@@ -218,19 +218,19 @@ describe("share, transfer, extend", () => {
     }, { name: "owner", capabilities: [cap] });
 
     const transferred = new Promise<{ ok: boolean }>((resolve) => {
-      owner.subscribe((m) => { if (m.msg === "transferred") resolve(m.data as { ok: boolean }); });
+      owner.on("msg", (m) => { if (m.msg === "transferred") resolve(m.data as { ok: boolean }); });
     });
     owner.receive("transfer", { to: receiver.address, capId: cap.id });
     expect((await transferred).ok).toBe(true);
 
     const receiverUse = new Promise<{ ok: boolean }>((resolve) => {
-      receiver.subscribe((m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
+      receiver.on("msg", (m) => { if (m.msg === "result") resolve(m.data as { ok: boolean }); });
     });
     receiver.receive("go");
     expect((await receiverUse).ok).toBe(true);
 
     const ownerUse = new Promise<{ ok: boolean }>((resolve) => {
-      owner.subscribe((m) => { if (m.msg === "owner-use") resolve(m.data as { ok: boolean }); });
+      owner.on("msg", (m) => { if (m.msg === "owner-use") resolve(m.data as { ok: boolean }); });
     });
     owner.receive("use");
     expect((await ownerUse).ok).toBe(false);
@@ -268,7 +268,7 @@ describe("share, transfer, extend", () => {
     }, { name: "budget", capabilities: [cap] });
 
     const next = <T>(name: string) => new Promise<T>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === name) resolve(m.data as T); });
+      actor.on("msg", (m) => { if (m.msg === name) resolve(m.data as T); });
     });
 
     const first = next<{ ok: boolean }>("first");
@@ -310,13 +310,13 @@ describe("share, transfer, extend", () => {
     }, { name: "extender", capabilities: [cap] });
 
     const narrowed = new Promise<{ ok: boolean; methods?: readonly string[] }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "narrowed") resolve(m.data as { ok: boolean; methods?: readonly string[] }); });
+      actor.on("msg", (m) => { if (m.msg === "narrowed") resolve(m.data as { ok: boolean; methods?: readonly string[] }); });
     });
     actor.receive("narrow", { capId: cap.id });
     expect(await narrowed).toEqual({ ok: true, methods: ["query"] });
 
     const widened = new Promise<{ ok: boolean; category?: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "widened") resolve(m.data as { ok: boolean; category?: string }); });
+      actor.on("msg", (m) => { if (m.msg === "widened") resolve(m.data as { ok: boolean; category?: string }); });
     });
     actor.receive("widen", { capId: cap.id });
     expect(await widened).toEqual({ ok: false, category: "AUTH_FAILED" });
@@ -353,7 +353,7 @@ describe("share, transfer, extend", () => {
     }, { name: "holder", capabilities: [closed, open] });
 
     const outcome = (msg: string) => new Promise<{ category: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === msg) resolve(m.data as { category: string }); });
+      actor.on("msg", (m) => { if (m.msg === msg) resolve(m.data as { category: string }); });
     });
     const data = { to: other.address, closedId: closed.id, openId: open.id };
 
@@ -394,13 +394,13 @@ describe("worker capabilities", () => {
     }, { name: "worker-caps", capabilities: [cap] });
 
     const use = new Promise<{ ok: boolean }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "use") resolve(m.data as { ok: boolean }); });
+      actor.on("msg", (m) => { if (m.msg === "use") resolve(m.data as { ok: boolean }); });
     });
     actor.receive("use");
     expect((await use).ok).toBe(true);
 
     const extended = new Promise<{ ok: boolean; methods?: readonly string[] }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "extend") resolve(m.data as { ok: boolean; methods?: readonly string[] }); });
+      actor.on("msg", (m) => { if (m.msg === "extend") resolve(m.data as { ok: boolean; methods?: readonly string[] }); });
     });
     actor.receive("extend", { capabilityId: cap.id });
     expect(await extended).toEqual({ ok: true, methods: ["query"] });

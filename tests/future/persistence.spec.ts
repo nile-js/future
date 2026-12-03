@@ -32,7 +32,7 @@ describe("actor state", () => {
     }, { name: "keeper" });
 
     const result = new Promise<{ set: boolean; got: unknown; keys: readonly string[]; after: unknown }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "state") resolve(m.data as never); });
+      actor.on("msg", (m) => { if (m.msg === "state") resolve(m.data as never); });
     });
     actor.receive("go");
 
@@ -56,7 +56,7 @@ describe("actor state", () => {
     const second = make("two");
 
     const read = (actor: typeof first) => new Promise<unknown>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "value") resolve(m.data); });
+      actor.on("msg", (m) => { if (m.msg === "value") resolve(m.data); });
     });
     const one = read(first);
     const two = read(second);
@@ -84,7 +84,7 @@ describe("actor state", () => {
     }, { name: "worker-state" });
 
     const result = new Promise<{ ok: boolean; value?: unknown; keys: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "state") resolve(m.data as never); });
+      actor.on("msg", (m) => { if (m.msg === "state") resolve(m.data as never); });
     });
     actor.receive("go");
 
@@ -102,7 +102,7 @@ describe("actor state", () => {
     }, { name: "no-store" });
 
     const result = new Promise<{ category: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "state") resolve(m.data as { category: string }); });
+      actor.on("msg", (m) => { if (m.msg === "state") resolve(m.data as { category: string }); });
     });
     actor.receive("go");
 
@@ -121,7 +121,7 @@ describe("actor state", () => {
     }, { name: "bad-state" });
 
     const result = new Promise<{ category: string }>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "state") resolve(m.data as { category: string }); });
+      actor.on("msg", (m) => { if (m.msg === "state") resolve(m.data as { category: string }); });
     });
     actor.receive("go");
 
@@ -145,7 +145,7 @@ describe("recovery", () => {
     }, { name: "counter" });
 
     const saved = new Promise<boolean>((resolve) => {
-      writer.subscribe((m) => { if (m.msg === "saved") resolve((m.data as { ok: boolean }).ok); });
+      writer.on("msg", (m) => { if (m.msg === "saved") resolve((m.data as { ok: boolean }).ok); });
     });
     writer.receive("go");
     expect(await saved).toBe(true);
@@ -161,7 +161,7 @@ describe("recovery", () => {
     }, { name: "counter" });
 
     const restored = new Promise<unknown>((resolve) => {
-      reader.subscribe((m) => { if (m.msg === "restored") resolve((m.data as { value: unknown }).value); });
+      reader.on("msg", (m) => { if (m.msg === "restored") resolve((m.data as { value: unknown }).value); });
     });
     reader.receive("go");
 

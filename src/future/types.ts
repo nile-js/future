@@ -199,8 +199,26 @@ export type StateNamespace = {
 // Messaging options & fan-out
 // ============================================================================
 
+/**
+ * Delivery and execution policy for `send()`, inspired by `slang-ts`'s `superPromise`.
+ */
+export type SendPolicy = {
+  /**
+   * Maximum milliseconds allowed before timing out.
+   * On local actors, VMs, and WASM isolates, stops the hung receiver if it does not
+   * finish processing within `timeout` ms. On remote delivery, fails with `SEND_TIMEOUT`.
+   */
+  readonly timeout?: number;
+  /** Number of retries after an initial delivery failure (`retry: 2` = up to 3 attempts total). */
+  readonly retry?: number;
+  /** Milliseconds to wait before sending and between retry attempts. */
+  readonly delay?: number;
+  /** Wait until this signal fires before sending (accepts `superPromise().done`, `createSignal()`, or any `AbortSignal`). */
+  readonly defer?: AbortSignal;
+};
+
 /** Options for directed sends (`supervisor.send`, `ctx.send`). */
-export type SendOptions = {
+export type SendOptions = SendPolicy & {
   readonly to: ActorRef | ActorAddress;
 };
 
@@ -237,7 +255,7 @@ export type FanOutReport = {
 
 export type ClusterTransportConfig =
   | {
-      readonly type: "socket.io";
+      readonly type: "socket";
       readonly listen?: { readonly port: number; readonly host?: string };
       /** node id -> ws://host:port */
       readonly peers?: Readonly<Record<string, string>>;
@@ -318,7 +336,7 @@ export type ClusterRuntime = Cluster & {
 export type FmtType = "json" | "string" | "binary" | "cbor";
 
 /** Lock on a shared-memory box. Epoch prevents use-after-free on recycled boxes. */
-export type Lock = { readonly boxIndex: number; readonly epoch: number };
+export type Lock = { readonly boxIndex: number; readonly epoch: number; readonly byteLength?: number };
 
 /**
  * Share config — controls which actors can read a written message.
@@ -339,6 +357,7 @@ export type BoxEntry = {
   writer: ActorId | null;
   readers: Set<ActorId>;
   epoch: number;
+  byteLength: number;
 };
 
 /** InboxEntry — per-actor inbox item. Handle lets actor read SAB payload via ctx.read() or ctx.use(). */
@@ -364,12 +383,88 @@ export type Message<D = unknown> = {
   readonly id?: string;
 };
 
+/** Fired when an actor finishes initializing and is ready to process messages. */
+export type ActorStartEvent = {
+  readonly id: ActorId;
+  readonly address: ActorAddress;
+  readonly startedAt: number;
+};
+
+/** Fired when an actor exits or is stopped. */
+export type ActorExitEvent = {
+  readonly id: ActorId;
+  readonly address: ActorAddress;
+  readonly reason: string;
+  readonly exitedAt: number;
+};
+
+/** Fired when an actor encounters a runtime or handler error. */
+export type ActorErrorEvent = {
+  readonly id: ActorId;
+  readonly address: ActorAddress;
+  readonly error: string;
+  readonly timestamp: number;
+};
+
+/** Events exposed via `.on(event, fn)` on `ActorRef` and `Supervisor`. */
+export type ActorEventMap = {
+  readonly msg: Message;
+  readonly start: ActorStartEvent;
+  readonly exit: ActorExitEvent;
+  readonly error: ActorErrorEvent;
+};
+
+export type ActorEventName = keyof ActorEventMap;
+
+/** Fired when a VM or WASM isolate finishes initializing. */
+export type IsolateStartEvent = {
+  readonly id: string;
+  readonly startedAt: number;
+};
+
+/** Fired when a VM or WASM isolate exits or is stopped. */
+export type IsolateExitEvent = {
+  readonly id: string;
+  readonly reason: string;
+  readonly exitedAt: number;
+};
+
+/** Fired when a VM or WASM isolate encounters a runtime or handler error. */
+export type IsolateErrorEvent = {
+  readonly id: string;
+  readonly error: string;
+  readonly timestamp: number;
+};
+
+export type VmEventMap = {
+  readonly msg: VmMessage;
+  readonly start: IsolateStartEvent;
+  readonly exit: IsolateExitEvent;
+  readonly error: IsolateErrorEvent;
+};
+
+export type VmEventName = keyof VmEventMap;
+
+export type WasmEventMap = {
+  readonly msg: WasmMessage;
+  readonly start: IsolateStartEvent;
+  readonly exit: IsolateExitEvent;
+  readonly error: IsolateErrorEvent;
+};
+
+export type WasmEventName = keyof WasmEventMap;
+
 /**
- * ActorSelf — outbound broadcast handle inside an actor.
- * `send` broadcasts a Tier 1 signal to subscribers and immediately returns a `FutureResult`.
+ * ActorSelf — actor-side handle inside a handler callback.
+ * `send` pushes messages OUT (broadcast to `on("msg")` listeners or directed via `{ to }`).
+ * `receive` pushes a message WITHIN this actor's own mailbox.
  */
 export type ActorSelf = {
-  readonly send: (msg: string, data?: unknown) => FutureResult<void>;
+  readonly send: {
+    (msg: string, data?: unknown): FutureResult<void>;
+    (msg: string, data: unknown, options: SendOptions): Promise<FutureResult<void>>;
+  };
+  readonly receive: (msg: string, data?: unknown) => FutureResult<void>;
   readonly id: ActorId;
   readonly address: ActorAddress;
 };
@@ -494,10 +589,13 @@ export type ActorSource = ActorCallback | FileSource;
 export type ActorRef = {
   readonly id: ActorId;
   readonly address: ActorAddress;
-  /** Deliver a message into this actor. Returns an immediate delivery acknowledgment. */
-  readonly receive: (msg: string, data?: unknown) => FutureResult<void>;
-  /** Subscribe to messages this actor sends out. Returns unsubscribe function. */
-  readonly subscribe: (fn: (msg: Message) => void) => () => void;
+  /** Deliver a message INTO this actor. Sync by default; returns a promise when a `SendPolicy` is passed. */
+  readonly receive: {
+    (msg: string, data?: unknown): FutureResult<void>;
+    (msg: string, data: unknown, options: SendPolicy): Promise<FutureResult<void>>;
+  };
+  /** React to actor events (`"msg"`, `"start"`, `"exit"`, `"error"`). Returns an unsubscribe function. */
+  readonly on: <K extends ActorEventName>(event: K, fn: (payload: ActorEventMap[K]) => void) => () => void;
   /** Stop this actor immediately and release its resources. */
   readonly stop: () => void;
   readonly read: (msg: Message) => ChainableReader | null;
@@ -639,7 +737,8 @@ export type Supervisor = {
   /** Stop an actor by instance id or routable address. */
   readonly stop: (target: ActorId | ActorAddress | ActorRef) => void;
   readonly shutdown: () => Promise<void>;
-  readonly subscribe: (fn: (msg: Message) => void) => () => void;
+  /** React to events (`"msg"`, `"start"`, `"exit"`, `"error"`) from any actor on this supervisor. */
+  readonly on: <K extends ActorEventName>(event: K, fn: (payload: ActorEventMap[K]) => void) => () => void;
   readonly getDiagnostics: () => FutureResult<SupervisorDiagnostics>;
 };
 
@@ -690,8 +789,8 @@ export type WorkerSpawnPayload = { readonly type: "SPAWN"; readonly data: unknow
 export type WorkerControlMessage = WorkerInitPayload | WorkerSpawnPayload | { readonly type: "TERMINATE" };
 
 export type WorkerSendMessage = { readonly type: "SEND"; readonly msg: string; readonly data?: unknown };
-export type WriteRequestMessage = { readonly type: "WRITE_REQUEST"; readonly msg: string; readonly fmt: FmtType; readonly data: Uint8Array; readonly share: ShareConfig };
-export type CommitMessage = { readonly type: "COMMIT"; readonly lock: Lock };
+export type WriteRequestMessage = { readonly type: "WRITE_REQUEST"; readonly msg: string; readonly fmt: FmtType; readonly share: ShareConfig };
+export type CommitMessage = { readonly type: "COMMIT"; readonly lock: Lock; readonly byteLength?: number };
 export type ReleaseMessage = { readonly type: "RELEASE"; readonly lock: Lock };
 export type ResourceRequestMessage = { readonly type: "RESOURCE_REQUEST"; readonly id: string; readonly resource: string; readonly method: string; readonly args: unknown };
 export type LinkMessage = { readonly type: "LINK"; readonly address: ActorAddress; readonly fromId?: ActorId };
@@ -710,6 +809,7 @@ export type SendToMessage = {
   readonly to: ActorAddress;
   readonly msg: string;
   readonly data?: unknown;
+  readonly timeoutMs?: number;
 };
 /** @internal Used only by hidden data actor operations. */
 export type RequestToMessage = {
@@ -775,11 +875,13 @@ export type WorkerToMainMessage =
   | WorkerSendMessage | WriteRequestMessage | CommitMessage | ReleaseMessage
   | ResourceRequestMessage | LinkMessage | MonitorMessage | SpawnChildMessage
   | TerminateChildMessage | ChildMessage | WorkerErrorMessage | ResourceReleaseMessage | HeartbeatMessage
-  | SendToMessage | RequestToMessage | ReplyMessage | CapabilityOpMessage | StateOpMessage;
+  | SendToMessage | RequestToMessage | ReplyMessage | CapabilityOpMessage | StateOpMessage
+  | { readonly type: "READY" }
+  | { readonly type: "MSG_DONE"; readonly ackId: string };
 
 export type MainToWorkerMessage =
   | WorkerInitPayload | WorkerSpawnPayload | { readonly type: "TERMINATE" }
-  | { readonly type: "MSG"; readonly data: unknown }
+  | { readonly type: "MSG"; readonly data: unknown; readonly ackId?: string }
   | WriteGrantedMessage | InboxMessage | ResourceResponseMessage | ResourceErrorMessage
   | ChildSpawnedMessage | ChildSpawnErrorMessage | HeartbeatMessage | SendResultMessage
   | RequestResultMessage | CapabilityResultMessage | StateResultMessage;
@@ -790,10 +892,15 @@ export type InternalActorState = {
   readonly worker?: import("node:worker_threads").Worker;
   readonly config: ActorConfig;
   readonly createdAt: number;
+  started: boolean;
+  startedAt?: number;
   heartbeats: number;
   lastHeartbeatAt: number;
   messagesSent: number;
   readonly subscribers: Set<(msg: Message) => void>;
+  readonly startListeners: Set<(ev: ActorStartEvent) => void>;
+  readonly exitListeners: Set<(ev: ActorExitEvent) => void>;
+  readonly errorListeners: Set<(ev: ActorErrorEvent) => void>;
   readonly linkedActors: Set<ActorId>;
   readonly monitoredActors: Set<ActorId>;
   terminated: boolean;
@@ -854,6 +961,7 @@ export type VmId = string;
 export type VmSelf = {
   readonly id: VmId;
   readonly send: (msg: string, data?: unknown) => FutureResult<void>;
+  readonly receive: (msg: string, data?: unknown) => FutureResult<void>;
 };
 
 export type VmContext = {
@@ -874,21 +982,25 @@ export type VmSource = VmCallback | FileSource;
 
 export type Vm = {
   readonly id: VmId;
-  /** Deliver a message into the VM. Immediately returns delivery `FutureResult`. */
-  readonly receive: (msg: string, data?: unknown) => FutureResult<void>;
-  /** Subscribe to messages sent out by the VM. Returns unsubscribe function. */
-  readonly subscribe: (fn: (msg: VmMessage) => void) => () => void;
+  /** Deliver a message INTO the VM. Sync by default; returns a promise when a `SendPolicy` is passed. */
+  readonly receive: {
+    (msg: string, data?: unknown): FutureResult<void>;
+    (msg: string, data: unknown, options: SendPolicy): Promise<FutureResult<void>>;
+  };
+  /** React to VM events (`"msg"`, `"start"`, `"exit"`, `"error"`). Returns an unsubscribe function. */
+  readonly on: <K extends VmEventName>(event: K, fn: (payload: VmEventMap[K]) => void) => () => void;
   /** Stop the subprocess and reclaim OS memory. */
   readonly stop: () => Promise<void>;
 };
 
 export type MainToVmMessage =
   | { readonly type: "INIT"; readonly vmId: VmId; readonly callback?: string; readonly file?: string }
-  | { readonly type: "MSG"; readonly msg: VmMessage }
+  | { readonly type: "MSG"; readonly msg: VmMessage; readonly ackId?: string }
   | { readonly type: "CLOSE" };
 
 export type VmToMainMessage =
   | { readonly type: "SEND"; readonly msg: string; readonly data?: unknown }
+  | { readonly type: "MSG_DONE"; readonly ackId: string }
   | { readonly type: "READY" }
   | { readonly type: "ERROR"; readonly error: string }
   | { readonly type: "CLOSED" };
@@ -903,6 +1015,7 @@ export type WasmRuntime = "js" | "python" | "binary";
 export type WasmSelf = {
   readonly id: WasmId;
   readonly send: (msg: string, data?: unknown) => FutureResult<void>;
+  readonly receive: (msg: string, data?: unknown) => FutureResult<void>;
 };
 
 export type WasmContext = {
@@ -961,10 +1074,13 @@ export type WasmOptions = {
 export type Wasm = {
   readonly id: WasmId;
   readonly runtime: WasmRuntime;
-  /** Deliver a message into the isolate. Immediately returns delivery `FutureResult`. */
-  readonly receive: (msg: string, data?: unknown) => FutureResult<void>;
-  /** Subscribe to messages sent out by the isolate. Returns unsubscribe function. */
-  readonly subscribe: (fn: (msg: WasmMessage) => void) => () => void;
+  /** Deliver a message INTO the isolate. Sync by default; returns a promise when a `SendPolicy` is passed. */
+  readonly receive: {
+    (msg: string, data?: unknown): FutureResult<void>;
+    (msg: string, data: unknown, options: SendPolicy): Promise<FutureResult<void>>;
+  };
+  /** React to isolate events (`"msg"`, `"start"`, `"exit"`, `"error"`). Returns an unsubscribe function. */
+  readonly on: <K extends WasmEventName>(event: K, fn: (payload: WasmEventMap[K]) => void) => () => void;
   /** Stop the isolate and release its sandbox resources. */
   readonly stop: () => Promise<void>;
   /** Virtual sandbox filesystem — present only when `permissions.fs` is enabled. */

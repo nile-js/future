@@ -8,14 +8,19 @@ import { pathToFileURL } from "node:url";
 import { safeTry } from "slang-ts";
 import { actorErr, actorOk } from "./errors";
 import { match } from "./match-msg";
+import { hasDangerousCallbackPattern } from "./source-utils";
 import type { MainToVmMessage, VmCallback, VmContext, VmMessage, VmSelf } from "./types";
 
 Object.assign(globalThis, { match });
 
+type QueuedVmMsg = { readonly msg: VmMessage; readonly ackId?: string };
+
 let vmId = "";
 let callback: VmCallback | undefined;
+let cachedSelf: VmSelf | undefined;
+let cachedCtx: VmContext | undefined;
 let isCancelled = false;
-let preInitQueue: VmMessage[] = [];
+let preInitQueue: QueuedVmMsg[] = [];
 
 function postToMain(msg: unknown): void {
   process.send?.(msg);
@@ -27,6 +32,14 @@ function createVmSelf(): VmSelf {
     send: (msg, data) => {
       if (isCancelled) return actorErr("ISOLATE_CLOSED", `VM ${vmId} is stopped`);
       postToMain({ type: "SEND", msg, data });
+      return actorOk();
+    },
+    receive: (msg, data) => {
+      if (isCancelled) return actorErr("ISOLATE_CLOSED", `VM ${vmId} is stopped`);
+      const selfMsg: VmMessage = { msg, ...(data !== undefined ? { data } : {}), from: vmId };
+      queueMicrotask(() => {
+        if (!isCancelled) void handleMsg(selfMsg);
+      });
       return actorOk();
     },
   };
@@ -44,10 +57,10 @@ function createVmContext(): VmContext {
   };
 }
 
-const dangerous = [/\brequire\s*\(/, /\bprocess\b/, /\bglobalThis\b/, /\bimport\s*\(/, /\beval\s*\(/, /\bFunction\s*\(/];
-
 async function handleInit(msg: { vmId: string; callback?: string; file?: string }): Promise<void> {
   vmId = msg.vmId;
+  cachedSelf = createVmSelf();
+  cachedCtx = createVmContext();
 
   if (msg.file) {
     const loaded = await safeTry(async () => {
@@ -68,7 +81,7 @@ async function handleInit(msg: { vmId: string; callback?: string; file?: string 
     }
     callback = loaded.value as VmCallback;
   } else if (msg.callback) {
-    if (dangerous.some((p) => p.test(msg.callback!))) {
+    if (hasDangerousCallbackPattern(msg.callback)) {
       postToMain({ type: "ERROR", error: "Callback contains potentially dangerous code patterns" });
       process.exit(1);
       return;
@@ -92,20 +105,22 @@ async function handleInit(msg: { vmId: string; callback?: string; file?: string 
   const queued = preInitQueue;
   preInitQueue = [];
   for (const item of queued) {
-    await handleMsg(item);
+    await handleMsg(item.msg, item.ackId);
   }
 }
 
-async function handleMsg(raw: VmMessage): Promise<void> {
+async function handleMsg(raw: VmMessage, ackId?: string): Promise<void> {
   if (isCancelled) return;
   if (!callback) {
-    preInitQueue.push(raw);
+    preInitQueue.push({ msg: raw, ackId });
     return;
   }
-  const self = createVmSelf();
-  const ctx = createVmContext();
-  const result = await safeTry(() => callback!(self, raw, ctx));
-  if (result.isErr) postToMain({ type: "ERROR", error: result.error });
+  try {
+    const result = await safeTry(() => callback!(cachedSelf!, raw, cachedCtx!));
+    if (result.isErr) postToMain({ type: "ERROR", error: result.error });
+  } finally {
+    if (ackId) postToMain({ type: "MSG_DONE", ackId });
+  }
 }
 
 function handleClose(): void {
@@ -118,7 +133,7 @@ process.on("message", (raw: unknown) => {
   const msg = raw as MainToVmMessage;
   switch (msg.type) {
     case "INIT": void handleInit(msg); break;
-    case "MSG": void handleMsg(msg.msg); break;
+    case "MSG": void handleMsg(msg.msg, msg.ackId); break;
     case "CLOSE": handleClose(); break;
   }
 });

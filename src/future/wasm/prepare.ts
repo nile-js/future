@@ -7,19 +7,12 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { extname, resolve } from "node:path";
+import { isFileSource } from "../source-utils";
 import { buildJsGuestBootstrap } from "./js-guest";
 import { buildPythonGuestBootstrap } from "./python-guest";
-import type { FileSource, WasmOptions, WasmRuntime, WasmSource } from "../types";
+import type { WasmOptions, WasmRuntime, WasmSource } from "../types";
 
-/** Type guard for `{ file: string }` handler inputs. */
-export function isFileSource(value: unknown): value is FileSource {
-  return (
-    typeof value === "object"
-    && value !== null
-    && "file" in value
-    && typeof (value as FileSource).file === "string"
-  );
-}
+export { isFileSource };
 
 /** Normalized sandbox launch inputs resolved from any `WasmSource`. */
 export type PreparedWasmLaunch = {

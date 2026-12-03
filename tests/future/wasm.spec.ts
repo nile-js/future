@@ -171,7 +171,7 @@ describe("createWasm (lifecycle & permissions)", () => {
     });
 
     const received: WasmMessage[] = [];
-    w.subscribe((m) => received.push(m));
+    w.on("msg", (m) => received.push(m));
 
     expect(w.receive("one", { n: 1 }).isOk).toBe(true);
     expect(w.receive("two", { n: 2 }).isOk).toBe(true);
@@ -313,7 +313,7 @@ describe("createWasm (real WASM sandboxes)", () => {
 
         const doubled = await new Promise<WasmMessage>((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error("js wasm timeout")), 25_000);
-          w.subscribe((m) => {
+          w.on("msg", (m) => {
             if (m.msg === "result") {
               clearTimeout(timer);
               resolve(m);
@@ -356,7 +356,7 @@ def on_message(self, msg, ctx):
 
         const res = await new Promise<WasmMessage>((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error("python wasm timeout")), 25_000);
-          py.subscribe((m) => {
+          py.on("msg", (m) => {
             if (m.msg === "result") {
               clearTimeout(timer);
               resolve(m);
@@ -423,7 +423,7 @@ def on_message(self, msg, ctx):
 
         const res = await new Promise<WasmMessage>((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error("python file wasm timeout")), 25_000);
-          py.subscribe((m) => {
+          py.on("msg", (m) => {
             if (m.msg === "done") {
               clearTimeout(timer);
               resolve(m);
@@ -499,7 +499,7 @@ def on_message(self, msg, ctx):
 
         const res = await new Promise<WasmMessage>((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error("js file wasm timeout")), 25_000);
-          w.subscribe((m) => {
+          w.on("msg", (m) => {
             if (m.msg === "reply") {
               clearTimeout(timer);
               resolve(m);
@@ -533,7 +533,7 @@ def on_message(self, msg, ctx):
 
         const res = await new Promise<WasmMessage>((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error("binary wasm timeout")), 15_000);
-          bin.subscribe((m) => {
+          bin.on("msg", (m) => {
             if (m.msg === "from-binary") {
               clearTimeout(timer);
               resolve(m);

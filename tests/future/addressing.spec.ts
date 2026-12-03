@@ -82,7 +82,7 @@ describe("actor addresses", () => {
     const actor = sup.spawn((self) => { self.send("addr", { address: self.address }); }, { name: "selfish" });
 
     const got = await new Promise<Message>((resolve) => {
-      actor.subscribe((m) => { if (m.msg === "addr") resolve(m); });
+      actor.on("msg", (m) => { if (m.msg === "addr") resolve(m); });
       actor.receive("go");
     });
 
@@ -114,7 +114,7 @@ describe("directed sends", () => {
     }, { name: "sender" });
 
     const received = new Promise<Message>((resolve) => {
-      receiver.subscribe((m) => { if (m.msg === "received") resolve(m); });
+      receiver.on("msg", (m) => { if (m.msg === "received") resolve(m); });
     });
 
     sender.receive("go", { to: receiver.address });
@@ -137,7 +137,7 @@ describe("directed sends", () => {
     }, { name: "inbox" });
 
     const received = new Promise<Message>((resolve) => {
-      receiver.subscribe((m) => { if (m.msg === "got") resolve(m); });
+      receiver.on("msg", (m) => { if (m.msg === "got") resolve(m); });
     });
 
     const sent = await sup.send("hello", { x: 1 }, { to: receiver.address });
@@ -172,10 +172,10 @@ describe("directed sends", () => {
     }, { name: "local-sender" });
 
     const sent = new Promise<boolean>((resolve) => {
-      sender.subscribe((m) => { if (m.msg === "sent") resolve((m.data as { ok: boolean }).ok); });
+      sender.on("msg", (m) => { if (m.msg === "sent") resolve((m.data as { ok: boolean }).ok); });
     });
     const received = new Promise<Message>((resolve) => {
-      receiver.subscribe((m) => { if (m.msg === "pong") resolve(m); });
+      receiver.on("msg", (m) => { if (m.msg === "pong") resolve(m); });
     });
 
     sender.receive("go", { to: receiver.address });
@@ -210,12 +210,12 @@ describe("directed sends", () => {
     }, { name: "worker-sender" });
 
     const sent = new Promise<{ ok: boolean; category?: string }>((resolve) => {
-      sender.subscribe((m) => {
+      sender.on("msg", (m) => {
         if (m.msg === "sent") resolve(m.data as { ok: boolean; category?: string });
       });
     });
     const received = new Promise<Message>((resolve) => {
-      receiver.subscribe((m) => { if (m.msg === "pong") resolve(m); });
+      receiver.on("msg", (m) => { if (m.msg === "pong") resolve(m); });
     });
 
     sender.receive("go", { to: receiver.address });
@@ -281,7 +281,7 @@ describe("address lifecycle", () => {
     const oldId = actor.id;
 
     const alive: Array<{ id: string; from: ActorAddress }> = [];
-    sup.subscribe((m) => {
+    sup.on("msg", (m) => {
       if (m.msg === "alive") {
         alive.push({ id: (m.data as { id: string }).id, from: m.from });
       }
@@ -323,7 +323,7 @@ describe("address lifecycle", () => {
     }, { name: "writer" });
 
     const received = new Promise<Message>((resolve) => {
-      reader.subscribe((m) => { if (m.msg === "read") resolve(m); });
+      reader.on("msg", (m) => { if (m.msg === "read") resolve(m); });
     });
 
     writer.receive("write", { readerId: reader.id });
@@ -342,7 +342,7 @@ describe("address lifecycle", () => {
     const watcher = sup.spawn(() => {}, { name: "watcher" });
 
     const down = new Promise<Message>((resolve) => {
-      watcher.subscribe((m) => { if (m.msg === "DOWN") resolve(m); });
+      watcher.on("msg", (m) => { if (m.msg === "DOWN") resolve(m); });
     });
 
     watcher.monitor(target.address);

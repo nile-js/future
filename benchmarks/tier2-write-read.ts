@@ -19,7 +19,7 @@ function waitForHandleMessage(
       reject(new Error(`timeout waiting for "${match}"`));
     }, timeoutMs);
 
-    const unsub = actor.subscribe((m) => {
+    const unsub = actor.on("msg", (m) => {
       if (m.msg === match && m.handle) {
         clearTimeout(timer);
         unsub();
@@ -37,14 +37,18 @@ export async function tier2WriteRead(payloadSize: number): Promise<BenchResult> 
     timeouts: { defaultLeaseMs: 5000 },
   });
 
-  const data = "x".repeat(payloadSize);
-  const actor = sup.spawn(async (_self, msg, ctx) => {
-    await ctx.write("result", { text: (msg.data as { input: string }).input });
+  const actor = sup.spawn(async (self, msg, ctx) => {
+    const sz = (msg.data as { size: number }).size;
+    const holder = self as unknown as { _payload?: { text: string } };
+    if (!holder._payload || holder._payload.text.length !== sz) {
+      holder._payload = { text: "x".repeat(sz) };
+    }
+    await ctx.write("result", holder._payload);
   });
 
   const result = await bench(`tier2: write+read ${payloadSize}B`, async () => {
     const promise = waitForHandleMessage(actor, "result");
-    actor.receive("work", { input: data });
+    actor.receive("work", { size: payloadSize });
     const msg = await promise;
 
     actor.use(msg, (reader) => reader.json());
