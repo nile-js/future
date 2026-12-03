@@ -35,8 +35,7 @@ describe("tier 1 messaging", () => {
     });
 
     actor.on("msg", (msg) => messages.push(msg));
-    actor.receive("start");
-    await wait(100);
+    await actor.receive("start", undefined, { timeout: 2000 });
 
     expect(messages.length).toBeGreaterThanOrEqual(1);
     const m = messages.find((x) => x.msg === "progress");
@@ -53,8 +52,7 @@ describe("tier 1 messaging", () => {
     });
 
     actor.on("msg", (msg) => messages.push(msg));
-    actor.receive("start");
-    await wait(100);
+    await actor.receive("start", undefined, { timeout: 2000 });
 
     const m = messages.find((x) => x.msg === "test");
     expect(m).toBeDefined();
@@ -71,8 +69,7 @@ describe("tier 1 messaging", () => {
 
     actor.on("msg", (msg) => msgs1.push(msg));
     actor.on("msg", (msg) => msgs2.push(msg));
-    actor.receive("start");
-    await wait(100);
+    await actor.receive("start", undefined, { timeout: 2000 });
 
     expect(msgs1.length).toBeGreaterThanOrEqual(1);
     expect(msgs2.length).toBeGreaterThanOrEqual(1);
@@ -87,26 +84,23 @@ describe("tier 1 messaging", () => {
     });
 
     const unsub = actor.on("msg", (msg) => messages.push(msg));
-    actor.receive("first");
-    await wait(100);
+    await actor.receive("first", undefined, { timeout: 2000 });
     unsub();
 
-    actor.receive("second");
-    await wait(100);
+    await actor.receive("second", undefined, { timeout: 2000 });
 
     expect(messages).toHaveLength(1);
     expect(messages[0]!.msg).toBe("msg1");
   });
 
-  it("supervisor.receive receives actor messages", async () => {
+  it("supervisor.on('msg') receives actor messages", async () => {
     const messages: Message[] = [];
-    sup.on("msg", (msg) => messages.push(msg as Message));
+    sup.on("msg", (msg) => messages.push(msg));
 
     const actor = sup.spawn(async (self) => {
       self.send("broadcast");
     });
-    actor.receive("start");
-    await wait(600);
+    await actor.receive("start", undefined, { timeout: 2000 });
 
     expect(messages.some((m) => m.msg === "broadcast")).toBe(true);
   });
@@ -464,8 +458,7 @@ describe("diagnostics", () => {
 
   it("actor.getDiagnostics returns per-actor metrics", async () => {
     const actor = sup.spawn(async (self) => { self.send("x"); });
-    actor.receive("start");
-    await wait(100);
+    await actor.receive("start", undefined, { timeout: 2000 });
 
     const diag = actor.getDiagnostics();
     expect(diag.isOk).toBe(true);

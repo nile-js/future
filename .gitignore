@@ -39,6 +39,12 @@ backup
 trash
 #demo
 
-# agent workspace
+# agent workspace & local-only internal files
 .backup/
 .commandcode/
+docs/internal/
+opencode.json
+AGENTS.md
+SKILLS/
+pnpm-lock.yaml
+pnpm-workspace.yaml
