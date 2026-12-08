@@ -29,9 +29,11 @@ export function actorErr(category: FutureErrorCategory, message: string): Future
   return actorFail<void>(category, message);
 }
 
-/** Create a successful void Result (delivery/control acknowledgment). */
+const CACHED_OK_VOID: FutureResult<void> = Object.freeze(Ok(undefined) as FutureResult<void>);
+
+/** Return a successful void Result (delivery/control acknowledgment). */
 export function actorOk(): FutureResult<void> {
-  return Ok(undefined) as FutureResult<void>;
+  return CACHED_OK_VOID;
 }
 
 /** Extract a structured `FutureError` from any failed `FutureResult`. */

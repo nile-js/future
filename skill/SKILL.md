@@ -95,9 +95,9 @@ const billing = supervisor.spawn(async (self, msg) => {
     "orders.paid": async (m) => {
       const order = m.data as OrderPaid;
       await self.send(
+        m.from,
         "invoices.issued",
         { orderId: order.orderId, invoiceId: `inv_${order.orderId}` } satisfies InvoiceIssued,
-        { to: m.from },
       );
     },
     _: () => {},
@@ -108,7 +108,7 @@ const checkout = supervisor.spawn(async (self, msg) => {
   await match(msg, {
     "checkout.start": async (m) => {
       const { to } = m.data as CheckoutStart;
-      await self.send("orders.paid", { orderId: "ord_1", amountCents: 4900 } satisfies OrderPaid, { to });
+      await self.send(to, "orders.paid", { orderId: "ord_1", amountCents: 4900 } satisfies OrderPaid);
     },
     "invoices.issued": (m) => self.send("checkout.done", m.data),
     _: () => {},

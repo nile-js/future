@@ -106,8 +106,8 @@ export function createMessageChannel(worker: import("node:worker_threads").Worke
   function handleMessage(raw: unknown): void {
     const msg = raw as WorkerToMainMessage;
 
-    // Check if any pending request matches this response
-    if (typeof msg === "object" && msg !== null && "id" in msg) {
+    // Check if any pending request matches this response (skip reflection on hot path when empty)
+    if (pending.size > 0 && typeof msg === "object" && msg !== null && "id" in msg) {
       const id = (msg as { id: unknown }).id;
       if (typeof id === "string" && pending.has(id)) {
         const req = pending.get(id)!;

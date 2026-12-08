@@ -51,6 +51,7 @@ import type {
   FanOutOptions,
   FanOutPolicy,
   FanOutReport,
+  FastCommitMessage,
   FmtType,
   FutureError,
   FutureResult,
@@ -132,6 +133,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   const maxActors = resolveMaxActors(config.maxActors);
   const memoryConfig = config.memory ?? { poolSize: 8, boxSize: "1mb" };
   const memoryPool = createMemoryPool({ poolSize: memoryConfig.poolSize, boxSize: memoryConfig.boxSize });
+  // Companion lock-free slot table: 3 x Int32 per box ([state: 0=FREE 1=WORKER_WRITING 2=SUPERVISOR, epoch, ownerNumId]).
+  // Keeps `memoryPool.sab` 100% pure data while collapsing uncontended Tier 2 writes from 4 hops to 2.
+  const slotSab = new SharedArrayBuffer(memoryConfig.poolSize * 12);
+  const slotView = new Int32Array(slotSab);
+  let activeBoxCount = 0;
+  let actorNumCounter = 0;
   const resourceManager = createResourceManager(config.resources);
   const pubSub = createPubSub();
   const supervisorStartListeners = new Set<(ev: ActorStartEvent) => void>();
@@ -542,6 +549,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   // ============================================================================
 
   function checkLeases(): void {
+    if (activeBoxCount === 0) return;
     const now = Date.now();
     for (let i = 0; i < memoryConfig.poolSize; i++) {
       const entry = boxEntries[i]!;
@@ -572,6 +580,9 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
   function resetBoxEntry(boxIndex: number): void {
     const entry = boxEntries[boxIndex]!;
+    if (entry.state !== "FREE") {
+      activeBoxCount = Math.max(0, activeBoxCount - 1);
+    }
     entry.state = "FREE";
     entry.from = "";
     entry.msg = "";
@@ -581,8 +592,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     entry.expiresAt = 0;
     entry.writer = null;
     entry.readers.clear();
-    entry.epoch++;
+    entry.epoch = Atomics.add(slotView, boxIndex * 3 + 1, 1) + 1;
     entry.byteLength = 0;
+    Atomics.store(slotView, boxIndex * 3 + 2, 0);
+    // Keep slot reserved at 2 while waiters are queued so serveWriteQueue() preserves strict FIFO fairness.
+    Atomics.store(slotView, boxIndex * 3, writeQueue.length === 0 ? 0 : 2);
   }
 
   // ============================================================================
@@ -591,12 +605,26 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
   function serveWriteQueue(): void {
     while (writeQueue.length > 0) {
-      const freeIndex = boxEntries.findIndex((e) => e.state === "FREE");
+      let freeIndex = -1;
+      for (let i = 0; i < memoryConfig.poolSize; i++) {
+        if (boxEntries[i]!.state !== "FREE") continue;
+        const cur = Atomics.load(slotView, i * 3);
+        if (cur === 2 || (cur === 0 && Atomics.compareExchange(slotView, i * 3, 0, 2) === 0)) {
+          freeIndex = i;
+          break;
+        }
+      }
       if (freeIndex === -1) break;
 
       const req = writeQueue.shift()!;
       const actorState = actors.get(req.actorId);
-      if (!actorState || actorState.terminated) continue;
+      if (!actorState || actorState.terminated) {
+        if (writeQueue.length === 0) Atomics.store(slotView, freeIndex * 3, 0);
+        continue;
+      }
+
+      const epoch = Atomics.add(slotView, freeIndex * 3 + 1, 1) + 1;
+      Atomics.store(slotView, freeIndex * 3 + 2, actorState.numericId ?? 0);
 
       const entry = boxEntries[freeIndex]!;
       entry.state = "WRITING";
@@ -605,7 +633,8 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       entry.type = req.fmt;
       entry.share = req.share;
       entry.writer = req.actorId;
-      entry.epoch++;
+      entry.epoch = epoch;
+      activeBoxCount++;
 
       const leaseMs = actorTimeouts[actorState.config.name ?? ""] ?? defaultLeaseMs;
       entry.expiresAt = Date.now() + leaseMs;
@@ -613,8 +642,17 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       diagCollector.recordWriteQueueWait(Date.now() - req.enqueuedAt);
       diagCollector.recordWriteQueueDepth(writeQueue.length);
 
-      const lock: Lock = { boxIndex: freeIndex, epoch: entry.epoch };
+      const lock: Lock = { boxIndex: freeIndex, epoch };
       req.resolve(lock);
+    }
+
+    // Release any slot left reserved at state 2 if terminated waiters drained the queue
+    if (writeQueue.length === 0) {
+      for (let i = 0; i < memoryConfig.poolSize; i++) {
+        if (boxEntries[i]!.state === "FREE" && Atomics.load(slotView, i * 3) === 2) {
+          Atomics.store(slotView, i * 3, 0);
+        }
+      }
     }
   }
 
@@ -937,7 +975,9 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     for (const fn of state.subscribers) {
       fn(message);
     }
-    pubSub.publish(message);
+    if (pubSub.subscriberCount() > 0) {
+      pubSub.publish(message);
+    }
   }
 
   function handleHeartbeat(actorId: ActorId): void {
@@ -968,8 +1008,18 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     const state = actors.get(actorId);
     if (!state || state.terminated) return null;
 
-    const freeIndex = boxEntries.findIndex((e) => e.state === "FREE");
+    let freeIndex = -1;
+    for (let i = 0; i < memoryConfig.poolSize; i++) {
+      if (boxEntries[i]!.state !== "FREE") continue;
+      if (Atomics.compareExchange(slotView, i * 3, 0, 2) === 0) {
+        freeIndex = i;
+        break;
+      }
+    }
     if (freeIndex === -1) return null;
+
+    const epoch = Atomics.add(slotView, freeIndex * 3 + 1, 1) + 1;
+    Atomics.store(slotView, freeIndex * 3 + 2, state.numericId ?? 0);
 
     const entry = boxEntries[freeIndex]!;
     entry.state = "WRITING";
@@ -978,12 +1028,38 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     entry.type = req.fmt;
     entry.share = req.share;
     entry.writer = actorId;
-    entry.epoch++;
+    entry.epoch = epoch;
+    activeBoxCount++;
 
     const leaseMs = actorTimeouts[state.config.name ?? ""] ?? defaultLeaseMs;
     entry.expiresAt = Date.now() + leaseMs;
 
-    return { boxIndex: freeIndex, epoch: entry.epoch };
+    return { boxIndex: freeIndex, epoch };
+  }
+
+  function handleFastCommit(actorId: ActorId, m: FastCommitMessage): void {
+    const boxIndex = m.lock.boxIndex;
+    const entry = boxEntries[boxIndex];
+    if (!entry) return;
+
+    const state = actors.get(actorId);
+    if (!state || state.terminated) {
+      Atomics.store(slotView, boxIndex * 3 + 2, 0);
+      Atomics.store(slotView, boxIndex * 3, writeQueue.length === 0 ? 0 : 2);
+      serveWriteQueue();
+      return;
+    }
+
+    entry.state = "WRITING";
+    entry.from = actorId;
+    entry.msg = m.msg;
+    entry.type = m.fmt;
+    entry.share = m.share ?? "owner";
+    entry.writer = actorId;
+    entry.epoch = m.lock.epoch;
+    activeBoxCount++;
+
+    handleCommit(actorId, m.lock, m.lock.byteLength);
   }
 
   function handleWriteRequest(
@@ -1081,7 +1157,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     }
 
     // Deliver to main-thread actor and supervisor subscribers directly (no worker channel needed)
-    if (mainThreadReader) {
+    if (mainThreadReader && (state.subscribers.size > 0 || pubSub.subscriberCount() > 0)) {
       const message: Message = {
         msg: entry.msg,
         type: entry.type,
@@ -1091,7 +1167,9 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       for (const fn of state.subscribers) {
         fn(message);
       }
-      pubSub.publish(message);
+      if (pubSub.subscriberCount() > 0) {
+        pubSub.publish(message);
+      }
       diagCollector.recordAuthorizationEvent(true);
     }
 
@@ -1202,6 +1280,9 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     COMMIT: (actorId, msg) => {
       const m = msg as CommitMessage;
       handleCommit(actorId, m.lock, m.byteLength);
+    },
+    FAST_COMMIT: (actorId, msg) => {
+      handleFastCommit(actorId, msg as FastCommitMessage);
     },
     RELEASE: (actorId, msg) => handleRelease(actorId, (msg as ReleaseMessage).lock),
     RESOURCE_REQUEST: (actorId, msg, channel) =>
@@ -1487,10 +1568,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     bindCluster(options?.cluster);
 
     const actorId = generateId("actor");
+    const numericId = ++actorNumCounter;
     const address = registerAddress(actorId, options);
     registerCapabilities(actorId, options?.capabilities);
     const worker = new Worker(workerPath, {
-      workerData: { sab: memoryPool.sab },
+      workerData: { sab: memoryPool.sab, slotSab },
       execArgv: sanitizeNodeExecArgv(process.execArgv),
       resourceLimits: {
         maxOldGenerationSizeMb: config.resourceLimits?.maxOldGenerationSizeMb ?? 128,
@@ -1522,6 +1604,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         ...(options?.internal ? { dataCache: dataCachePolicy ?? {} } : {}),
       },
       actorId,
+      actorNumId: numericId,
       address,
       cluster: options?.cluster?.name,
       dataActor: options?.internal ? undefined : ensureDataActor()?.address,
@@ -1532,6 +1615,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
     const state: InternalActorState = {
       id: actorId,
+      numericId,
       address,
       worker,
       config: options ?? {},
@@ -1766,8 +1850,16 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       }
     }
 
-    // Force-release all boxes where this actor is writer or reader
+    // Force-release all boxes where this actor is writer or reader (including mid-fast-write crashes)
     for (let i = 0; i < memoryConfig.poolSize; i++) {
+      if (
+        Atomics.load(slotView, i * 3) === 1
+        && Atomics.load(slotView, i * 3 + 2) === state.numericId
+        && Atomics.compareExchange(slotView, i * 3, 1, 2) === 1
+      ) {
+        resetBoxEntry(i);
+        continue;
+      }
       const entry = boxEntries[i]!;
       if (entry.writer === actorId) {
         resetBoxEntry(i);

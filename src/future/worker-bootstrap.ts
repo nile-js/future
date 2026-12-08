@@ -51,6 +51,7 @@ type PendingEntry = {
 // --- Mutable state ---
 
 let actorId: string;
+let actorNumId = 0;
 let actorAddress: ActorAddress;
 let clusterName: string | undefined;
 let dataActorAddress: ActorAddress | undefined;
@@ -60,6 +61,10 @@ let cachedCtx: ActorContext | undefined;
 let config: WorkerInitPayload["config"];
 let isCancelled = false;
 let sab: SharedArrayBuffer;
+let sabBytes: Uint8Array;
+let slotView: Int32Array | null = null;
+let writeCursor = 0;
+const sharedEncoder = new TextEncoder();
 
 const pendingResourceRequests = new Map<string, PendingEntry>();
 let pendingWrite: { resolve: (lock: Lock) => void; reject: (error: string) => void } | null = null;
@@ -360,8 +365,8 @@ function createActorContext(): ActorContext {
     const offset = msg.handle.boxIndex * boxSize;
     const knownLen = msg.handle.byteLength;
     const rawView = knownLen !== undefined
-      ? new Uint8Array(sab, offset, Math.min(knownLen, boxSize))
-      : new Uint8Array(sab, offset, boxSize);
+      ? sabBytes.subarray(offset, offset + Math.min(knownLen, boxSize))
+      : sabBytes.subarray(offset, offset + boxSize);
     const textBytes = (): Uint8Array => {
       if (knownLen !== undefined) return rawView;
       let end = rawView.length;
@@ -375,6 +380,25 @@ function createActorContext(): ActorContext {
       cbor: () => { throw new Error("CBOR not implemented"); },
       raw: () => rawView,
     };
+  };
+
+  const writePayloadIntoBox = (
+    boxIndex: number,
+    sourceStr: string | undefined,
+    sourceBytes: Uint8Array | undefined,
+  ): number => {
+    const boxSize = Number(config.memory.boxSize);
+    const offset = boxIndex * boxSize;
+    if (sourceBytes !== undefined) {
+      const writeLen = Math.min(sourceBytes.length, boxSize);
+      sabBytes.set(sourceBytes.subarray(0, writeLen), offset);
+      return writeLen;
+    }
+    const { written } = sharedEncoder.encodeInto(
+      sourceStr!,
+      sabBytes.subarray(offset, offset + boxSize),
+    );
+    return written;
   };
 
   const releaseBox = (handle: Lock): void => {
@@ -393,8 +417,12 @@ function createActorContext(): ActorContext {
     },
     get isCancelled() { return isCancelled; },
 
-    /** Acquire box -> encode -> copy -> commit. Auto-infers type and encodes plain values. */
-    write: (msg: string, rawData: unknown, options?: WriteOptions) => new Promise<FutureResult<Lock>>((resolve) => {
+    /**
+     * Write a Tier 2 shared-memory payload.
+     * Fast path claims a FREE slot atomically (2 hops total, zero intermediate buffer);
+     * falls back to the supervisor FIFO write queue when every slot is busy.
+     */
+    write: (msg: string, rawData: unknown, options?: WriteOptions): Promise<FutureResult<Lock>> => {
       const inferredType: FmtType = options?.type ?? (
         rawData instanceof Uint8Array
           ? "binary"
@@ -404,34 +432,58 @@ function createActorContext(): ActorContext {
       );
       const share = options?.share ?? "owner";
 
-      let bytes: Uint8Array;
-      const encoded = safeTry((): Uint8Array => {
-        if (rawData instanceof Uint8Array) return rawData;
-        if (inferredType === "string") return fmt.string.encode(String(rawData));
-        if (inferredType === "cbor") return fmt.cbor.encode(rawData);
-        return fmt.json.encode(rawData);
+      let sourceStr: string | undefined;
+      let sourceBytes: Uint8Array | undefined;
+      const prepared = safeTry((): void => {
+        if (rawData instanceof Uint8Array) {
+          sourceBytes = rawData;
+        } else if (inferredType === "string") {
+          sourceStr = String(rawData);
+        } else if (inferredType === "cbor") {
+          sourceBytes = fmt.cbor.encode(rawData);
+        } else {
+          const json = JSON.stringify(rawData);
+          if (json === undefined) throw new Error("Value is not JSON-serializable");
+          sourceStr = json;
+        }
       });
-      if (encoded.isErr) {
-        resolve(actorFail<Lock>("INVALID_INPUT", `Could not encode payload for write: ${encoded.error}`));
-        return;
+      if (prepared.isErr) {
+        return Promise.resolve(actorFail<Lock>("INVALID_INPUT", `Could not encode payload for write: ${prepared.error}`));
       }
-      bytes = encoded.value;
 
-      pendingWrite = {
-        resolve: (lock) => {
-          const boxSize = Number(config.memory.boxSize);
-          const offset = lock.boxIndex * boxSize;
-          const writeLen = Math.min(bytes.length, boxSize);
-          const view = new Uint8Array(sab, offset, writeLen);
-          view.set(bytes.subarray(0, writeLen));
-          const committed: Lock = { boxIndex: lock.boxIndex, epoch: lock.epoch, byteLength: writeLen };
-          postToMain({ type: "COMMIT", lock: committed, byteLength: writeLen });
-          resolve(Ok(committed) as FutureResult<Lock>);
-        },
-        reject: (err) => resolve(actorFail<Lock>("POOL_EXHAUSTED", err)),
-      };
-      postToMain({ type: "WRITE_REQUEST", msg, fmt: inferredType, share });
-    }),
+      // Fast path: atomically claim a FREE slot and write directly into the SAB (2 hops)
+      if (slotView !== null) {
+        const poolSize = config.memory.poolSize;
+        const start = writeCursor++ % poolSize;
+        for (let k = 0; k < poolSize; k++) {
+          const idx = (start + k) % poolSize;
+          const base = idx * 3;
+          if (Atomics.compareExchange(slotView, base, 0, 1) === 0) {
+            Atomics.store(slotView, base + 2, actorNumId);
+            const epoch = Atomics.add(slotView, base + 1, 1) + 1;
+            const writeLen = writePayloadIntoBox(idx, sourceStr, sourceBytes);
+            Atomics.store(slotView, base, 2);
+            const committed: Lock = { boxIndex: idx, epoch, byteLength: writeLen };
+            postToMain({ type: "FAST_COMMIT", lock: committed, msg, fmt: inferredType, share });
+            return Promise.resolve(Ok(committed) as FutureResult<Lock>);
+          }
+        }
+      }
+
+      // Slow path: pool is full — enqueue on supervisor FIFO write queue
+      return new Promise<FutureResult<Lock>>((resolve) => {
+        pendingWrite = {
+          resolve: (lock) => {
+            const writeLen = writePayloadIntoBox(lock.boxIndex, sourceStr, sourceBytes);
+            const committed: Lock = { boxIndex: lock.boxIndex, epoch: lock.epoch, byteLength: writeLen };
+            postToMain({ type: "COMMIT", lock: committed, byteLength: writeLen });
+            resolve(Ok(committed) as FutureResult<Lock>);
+          },
+          reject: (err) => resolve(actorFail<Lock>("POOL_EXHAUSTED", err)),
+        };
+        postToMain({ type: "WRITE_REQUEST", msg, fmt: inferredType, share });
+      });
+    },
 
     read: readFromSab,
     release: releaseBox,
@@ -701,11 +753,15 @@ function rejectAllPending(reason: string): void {
 
 async function handleInit(msg: WorkerInitPayload): Promise<void> {
   actorId = msg.actorId;
+  actorNumId = msg.actorNumId ?? 0;
   actorAddress = msg.address;
   clusterName = msg.cluster;
   dataActorAddress = msg.dataActor;
   config = msg.config;
-  sab = (workerData as { sab: SharedArrayBuffer }).sab;
+  const initData = workerData as { readonly sab: SharedArrayBuffer; readonly slotSab?: SharedArrayBuffer };
+  sab = initData.sab;
+  sabBytes = new Uint8Array(sab);
+  slotView = initData.slotSab ? new Int32Array(initData.slotSab) : null;
 
   if (msg.config.dataCache) {
     const { createDataCache } = await import("./data-cache");
@@ -805,14 +861,28 @@ function handleIncomingMsg(data: unknown, ackId?: string): void {
   else preInitQueue.push({ data, ackId });
 }
 
-async function deliverToCallback(data: unknown, ackId?: string): Promise<void> {
+function deliverToCallback(data: unknown, ackId?: string): void {
   if (!callback) return;
   try {
-    const result = await safeTry(() => callback!(cachedSelf!, data as Message, cachedCtx!));
-    if (result.isErr) postToMain({ type: "ERROR", error: formatIsolatedRuntimeError(result.error) });
-  } finally {
-    if (ackId) postToMain({ type: "MSG_DONE", ackId });
+    const ret = callback(cachedSelf!, data as Message, cachedCtx!);
+    if (ret instanceof Promise) {
+      void ret.then(
+        () => {
+          if (ackId) postToMain({ type: "MSG_DONE", ackId });
+        },
+        (err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          postToMain({ type: "ERROR", error: formatIsolatedRuntimeError(message) });
+          if (ackId) postToMain({ type: "MSG_DONE", ackId });
+        },
+      );
+      return;
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    postToMain({ type: "ERROR", error: formatIsolatedRuntimeError(message) });
   }
+  if (ackId) postToMain({ type: "MSG_DONE", ackId });
 }
 
 function handleResourceResponse(id: string, result: unknown): void {

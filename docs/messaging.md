@@ -164,7 +164,7 @@ Import `match` from `@nilejs/future/fp` (or from `@nilejs/future`). One function
 Inside serialized worker, VM, and JS WASM callbacks, `ctx.match` and bare `match` are injected automatically.
 
 ```typescript
-const sent = await supervisor.send("emails.alert", alert, { to: mailer });
+const sent = await supervisor.send(mailer, "emails.alert", alert);
 
 match(sent, {
   Ok: () => println("Message queued"),

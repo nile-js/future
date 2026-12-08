@@ -30,6 +30,7 @@ Adds full Node.js 22.5+ and 24+ runtime support alongside Bun 1.4.5+, standalone
   - `resources` support plain-function method shorthands (`get: (args) => ...`) and optional Zod `input` / `output` schemas.
   - `scheduler.every("5s", fn)` accepts human duration strings (`ms`, `s`, `m`, `h`, `d`) alongside millisecond numbers.
   - Uniform `await actor.stop()` returns `Promise<void>` across all actors and isolates, and `supervisor.use(msg, fn)` reads Tier 2 shared memory boxes directly from `supervisor.on("msg", ...)`.
+- **Performance (Tier 2 fast path & hot-path optimizations):** added a companion lock-free slot table (`slotSab`) collapsing uncontended Tier 2 `ctx.write()` calls from 4 thread hops to 2, zero-allocation `TextEncoder.encodeInto` directly into the shared buffer, O(1) idle lease-check bailout, cached `actorOk()`, and a sync fast path for non-async handlers. Tier 2 latency dropped 33% to 65% (`64 B` down to `80 us` p50, `1 MB` raw zero-copy down to `180 us` p50 / `5,375 ops/sec`), and Node.js v24 `4 KB` JSON dropped 49% (`108 us` p50).
 - **Dependencies & security:** upgraded `zod` to `^4.6.7`, pinned transitive `ws` to `>=8.23.1`, and updated `tsdown` and `@types/bun` to clear both high-severity advisories (`bun audit`: 0 vulnerabilities).
 
 ### Contributors

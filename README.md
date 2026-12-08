@@ -7,7 +7,7 @@ High-performance actor runtime and task primitives for Typescript, inspired by E
 ```bash
 bun add @nilejs/future
 # or
-npm install @nilejs/future
+pnpm add @nilejs/future
 ```
 
 One install pulls in everything required to run actors, isolates, pools, clusters, scheduling, and persistence. Runs on Bun 1.4.5+ and Node.js 22.5+ (Node.js 24+ recommended), with TypeScript 5.9.3 or newer.
@@ -312,7 +312,7 @@ Know these boundaries upfront before designing your actors:
 An actor receives memos via `receive()`, pushes outputs out with `self.send()`, and notifies callers through `on("msg" | "start" | "exit" | "error", fn)`. Every fallible call returns a `FutureResult<T>` with a stable `.category` and plain-English `.error`.
 
 ```typescript
-import { createSupervisor } from "@nilejs/future";
+import { createActor } from "@nilejs/future";
 import { match, println } from "@nilejs/future/fp";
 
 /** Incoming topic payload for `"emails.alert"`. */
@@ -320,10 +320,8 @@ type EmailAlert = { readonly recipient: string; readonly subject: string };
 /** Outbound confirmation payload for `"emails.sent"`. */
 type EmailSent = { readonly recipient: string; readonly deliveredAt: number };
 
-const supervisor = createSupervisor();
-
-// Hire an isolated worker actor named "mailer"
-const mailer = supervisor.spawn((self, msg) => {
+// Run an isolated actor named "mailer" without creating a supervisor manually
+const mailer = createActor((self, msg) => {
   match(msg, {
     "emails.alert": (m) => {
       const alert = m.data as EmailAlert;
@@ -346,9 +344,10 @@ const ack = mailer.receive("emails.alert", {
 } satisfies EmailAlert);
 
 if (ack.isErr) println(ack.category, ack.error);
+await mailer.stop();
 ```
 
-Full messaging and reactive reply patterns live in [docs/messaging.md](./docs/messaging.md).
+Use `createSupervisor()` when coordinating multiple actors with restart teams, shared services, durable state, or clusters. Full messaging and reactive reply patterns live in [docs/messaging.md](./docs/messaging.md).
 
 ## Delivery policies
 
@@ -443,7 +442,7 @@ exporter.receive("reports.generate");
 | Workload | Best rail | Rationale |
 |---|---|---|
 | Signals and commands under 64 KB | **Tier 1** (`receive`, `send`) | Lowest latency around 61 us p50 and routes across cluster nodes |
-| Local payloads 64 KB and above | **Tier 2** (`ctx.write` + `use()`) | Avoids copying overhead; at 1 MB `use().raw()` is 7.6x faster than Tier 1 |
+| Local payloads 64 KB and above | **Tier 2** (`ctx.write` + `use()`) | Avoids copying overhead; at 1 MB `use().raw()` is 11.9x faster than Tier 1 (`180 us` p50, `5,375 ops/sec`) |
 | One writer to many local readers | **Tier 2** (`share: "group"` + `ctx.use()`) | Written once, read concurrently; 9.5x faster than Tier 1 across 4 readers |
 | Large JSON values across machines | **Data References** (`data.put` / `data.get`) | Shared memory stays local; references pass a tiny pointer across nodes |
 
@@ -519,7 +518,7 @@ Running 32 concurrent workers uses 112 MB RSS total and releases every OS thread
 | Worker Tier 1 burst of 1,000 signals | 4.83 ms | 4.65 ms | 7.42 ms | 207,000 msgs/sec |
 | `createVm` warm round trip | 51 us | 41 us | 252 us | 19,519 ops/sec |
 | Tier 1 `self.send` 1 MB binary, 1 to 1 | 2.25 ms | 2.14 ms | 3.18 ms | 445 ops/sec |
-| **Tier 2 `ctx.write` + `use().raw()` 1 MB binary, 1 to 1** | **309 us** | **283 us** | **565 us** | **3,235 ops/sec** |
+| **Tier 2 `ctx.write` + `use().raw()` 1 MB binary, 1 to 1** | **186 us** | **180 us** | **750 us** | **5,375 ops/sec** |
 | Tier 1 `fanOut` 1 MB binary, 1 writer to 4 readers | 7.09 ms | 6.72 ms | 12.68 ms | 141 ops/sec |
 | **Tier 2 `share: "group"` 1 MB binary, 1 writer to 4 readers** | **826 us** | **708 us** | **1.99 ms** | **1,210 ops/sec** |
 | Ephemeral spawn per job, 24 jobs at 4 concurrent | 419 ms | 416 ms | 437 ms | 2 batches/sec |
@@ -538,7 +537,7 @@ Running 32 concurrent workers uses 112 MB RSS total and releases every OS thread
 - **Untrusted plugins or Python workloads:** Keep `createIsolate(source, { type: "wasm", pool: true })` sandboxes warm and reuse them across messages.
 - **Strict OS memory limits for untrusted JavaScript:** Use `createIsolate(source, { type: "vm" })` (or `createVm`) for an OS process boundary.
 - **Multi-node agent swarms and frequent fan-out:** Use `socket` transport (5.9x higher fan-out throughput than `http`). Use `http` for simple one-shot cross-node sends.
-- **Durable workflows:** Pair `createStore({ path })` with named actors so saved state resumes across restarts.
+- **Durable workflows:** Pair `createStore("./future.db")` with named actors so saved state resumes across restarts.
 
 ## API at a glance
 

@@ -34,7 +34,7 @@ When every box in the pool is busy, new writes wait in order until a box becomes
 
 ## Reading safely with `use()`
 
-Prefer `actor.use(msg, fn)`, `ctx.use(msg, fn)`, or `group.use(msg, fn)`. The callback receives a `ChainableReader`, and the handle is released automatically when your callback returns or throws:
+Prefer `supervisor.use(msg, fn)`, `actor.use(msg, fn)`, `ctx.use(msg, fn)`, or `group.use(msg, fn)`. The callback receives a `ChainableReader`, and the handle is released automatically when your callback returns or throws:
 
 ```typescript
 type ReportData = { readonly rows: number };

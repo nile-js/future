@@ -900,6 +900,8 @@ export type WorkerInitPayload = {
     readonly dataCache?: { readonly maxEntries?: number; readonly ttlMs?: number; readonly maxBytes?: number };
   };
   readonly actorId: ActorId;
+  /** Numeric actor id stored in the SAB slot table for crash-safe fast-path write recovery. */
+  readonly actorNumId?: number;
   readonly address: ActorAddress;
   readonly cluster?: string;
   readonly dataActor?: ActorAddress;
@@ -910,6 +912,13 @@ export type WorkerControlMessage = WorkerInitPayload | WorkerSpawnPayload | { re
 export type WorkerSendMessage = { readonly type: "SEND"; readonly msg: string; readonly data?: unknown };
 export type WriteRequestMessage = { readonly type: "WRITE_REQUEST"; readonly msg: string; readonly fmt: FmtType; readonly share: ShareConfig };
 export type CommitMessage = { readonly type: "COMMIT"; readonly lock: Lock; readonly byteLength?: number };
+export type FastCommitMessage = {
+  readonly type: "FAST_COMMIT";
+  readonly lock: Lock;
+  readonly msg: string;
+  readonly fmt: FmtType;
+  readonly share: ShareConfig;
+};
 export type ReleaseMessage = { readonly type: "RELEASE"; readonly lock: Lock };
 export type ResourceRequestMessage = { readonly type: "RESOURCE_REQUEST"; readonly id: string; readonly resource: string; readonly method: string; readonly args: unknown };
 export type LinkMessage = { readonly type: "LINK"; readonly address: ActorAddress; readonly fromId?: ActorId };
@@ -991,7 +1000,7 @@ export type ChildSpawnErrorMessage = { readonly type: "CHILD_SPAWN_ERROR"; reado
 export type SendResultMessage = { readonly type: "SEND_RESULT"; readonly requestId: string; readonly error?: FutureError };
 
 export type WorkerToMainMessage =
-  | WorkerSendMessage | WriteRequestMessage | CommitMessage | ReleaseMessage
+  | WorkerSendMessage | WriteRequestMessage | CommitMessage | FastCommitMessage | ReleaseMessage
   | ResourceRequestMessage | LinkMessage | MonitorMessage | SpawnChildMessage
   | TerminateChildMessage | ChildMessage | WorkerErrorMessage | ResourceReleaseMessage | HeartbeatMessage
   | SendToMessage | RequestToMessage | ReplyMessage | CapabilityOpMessage | StateOpMessage
@@ -1007,6 +1016,7 @@ export type MainToWorkerMessage =
 
 export type InternalActorState = {
   readonly id: ActorId;
+  readonly numericId?: number;
   readonly address: ActorAddress;
   readonly worker?: import("node:worker_threads").Worker;
   readonly config: ActorConfig;

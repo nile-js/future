@@ -40,7 +40,7 @@ One supervisor node allows `2`, `4`, `8`, `16`, or `32` user actors, defaulting 
 
 ## Memory pool and state machine
 
-Each supervisor allocates a fixed-size pool of `SharedArrayBuffer` data boxes for Tier 2 payloads. The buffer stores raw bytes only; the supervisor tracks metadata in plain `BoxEntry[]` objects on the main thread with no CAS operations or atomic lock contention:
+Each supervisor allocates a fixed-size pool of `SharedArrayBuffer` data boxes for Tier 2 payloads. The data buffer stores raw bytes only; a compact companion slot table (`12 bytes` per box) allows uncontended writes to claim a free box atomically in 2 hops and encode directly into the buffer, falling back to the supervisor's FIFO queue when every box is busy. Metadata (`BoxEntry[]`, leases, reader counts, and access control) lives on the main thread:
 
 ```typescript
 type BoxEntry = {

@@ -508,6 +508,7 @@ describe("supervisor & cluster routing to pooled actors", () => {
       expect(remoteRes.isOk).toBe(true);
 
       await bothHandled;
+      await new Promise((r) => setTimeout(r, 20));
       expect(handled.sort((a, b) => a - b)).toEqual([1, 2]);
       expect(mailer.stats().completed).toBe(2);
     } finally {

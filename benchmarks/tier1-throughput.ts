@@ -42,23 +42,23 @@ export async function tier1Throughput(): Promise<BenchResult> {
     self.send("done");
   });
 
+  let resolveDone: (() => void) | null = null;
+  const unsub = actor.on("msg", (msg) => {
+    if (msg.msg === "done" && resolveDone) {
+      const done = resolveDone;
+      resolveDone = null;
+      done();
+    }
+  });
+
   const result = await bench("tier1: 100 signals dispatched", async () => {
-    // Wait for all 100 ticks + 1 done = 101 messages
-    let count = 0;
-    const promise = new Promise<void>((resolve) => {
-      const unsub = actor.on("msg", (msg) => {
-        if (msg.msg === "tick") count++;
-        if (msg.msg === "done") {
-          unsub();
-          resolve();
-        }
-      });
+    await new Promise<void>((resolve) => {
+      resolveDone = resolve;
+      actor.receive("start");
     });
+  }, { warmup: 20, iterations: 100, rounds: 3 });
 
-    actor.receive("start");
-    await promise;
-  }, { warmup: 5, iterations: 10, rounds: 5 });
-
+  unsub();
   await sup.shutdown();
   return result;
 }

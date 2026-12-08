@@ -788,9 +788,26 @@ describe("lease expiry kills WRITING actor", () => {
   afterEach(async () => { await sup.shutdown(); });
 
   it("actor holding WRITING box past lease gets terminated", async () => {
-    // Sync callback: sends WRITE_REQUEST then blocks, preventing COMMIT.
-    // Must run in a worker: Atomics.wait blocks the thread for 10s, which
-    // would freeze the main thread (and the whole suite) in-process.
+    // Fill the pool so the slow writer enters the queued WRITE_REQUEST -> WRITE_GRANTED path,
+    // then release 1 box while the writer is blocked in Atomics.wait (prevents COMMIT).
+    const holder = sup.spawn(async (self, msg, ctx) => {
+      if (msg.msg === "fill") {
+        await ctx.write("hold-1", { i: 1 }, { share: "owner" });
+        await ctx.write("hold-2", { i: 2 }, { share: "owner" });
+        await ctx.write("hold-3", { i: 3 }, { share: "owner" });
+        self.send("filled");
+      }
+    });
+
+    let firstHeld: Message | undefined;
+    await new Promise<void>((resolve) => {
+      holder.on("msg", (msg) => {
+        if (msg.msg === "hold-1" && msg.handle) firstHeld = msg;
+        if (msg.msg === "filled") resolve();
+      });
+      holder.receive("fill");
+    });
+
     const writer = sup.spawn((self, _msg, ctx) => {
       ctx.write("long-write", { slow: true }, { share: "owner" });
       self.send("write-requested");
@@ -804,6 +821,9 @@ describe("lease expiry kills WRITING actor", () => {
       });
       writer.receive("write");
     });
+
+    // Release 1 box so supervisor grants WRITE_GRANTED to the blocked writer (box enters WRITING)
+    holder.use(firstHeld!, (r) => r.json());
 
     await wait(100);
 
@@ -1376,9 +1396,26 @@ describe("per-actor timeout overrides", () => {
       timeouts: { defaultLeaseMs: 5000, actorTimeouts: { "fast-actor": 200 } },
     });
 
-    // Actor that writes but never commits (blocks worker). A worker is
-    // required: Atomics.wait blocks the thread for 10s. In-process execution
-    // would freeze the main thread and the whole suite.
+    // Fill the pool first so slowWriter enters WRITE_REQUEST -> WRITE_GRANTED (WRITING state)
+    const holder = sup.spawn(async (self, msg, ctx) => {
+      if (msg.msg === "fill") {
+        await ctx.write("hold-1", { i: 1 }, { share: "owner" });
+        await ctx.write("hold-2", { i: 2 }, { share: "owner" });
+        await ctx.write("hold-3", { i: 3 }, { share: "owner" });
+        self.send("filled");
+      }
+    });
+
+    let firstHeld: Message | undefined;
+    await new Promise<void>((resolve) => {
+      holder.on("msg", (msg) => {
+        if (msg.msg === "hold-1" && msg.handle) firstHeld = msg;
+        if (msg.msg === "filled") resolve();
+      });
+      holder.receive("fill");
+    });
+
+    // Actor that requests a box then blocks before COMMIT.
     const slowWriter = sup.spawn(
       (self, _msg, ctx) => {
         ctx.write("slow", { slow: true }, { share: "owner" });
@@ -1396,7 +1433,10 @@ describe("per-actor timeout overrides", () => {
       slowWriter.receive("write");
     });
 
-    await wait(100);
+    // Release 1 box so slowWriter gets WRITE_GRANTED and holds WRITING past its 200ms custom lease
+    holder.use(firstHeld!, (r) => r.json());
+
+    await wait(50);
 
     // Actor should still be alive (lease hasn't expired yet)
     const diagBefore = slowWriter.getDiagnostics();

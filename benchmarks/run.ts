@@ -8,7 +8,24 @@ import { tier2WriteRead } from "./tier2-write-read";
 import { actorSpawnLatency } from "./actor-spawn-latency";
 import { poolContention } from "./memory-pool";
 import { rawWorkerRoundTrip } from "./supervisor-overhead";
-import { averageRuns, type BenchResult } from "./harness";
+import { createActor } from "../src/future/create-actor";
+import { averageRuns, bench, type BenchResult } from "./harness";
+
+async function actorPoolBatch(): Promise<BenchResult> {
+  const pool = createActor((self, msg) => {
+    const payload = msg.data as { readonly n: number };
+    self.send("done", { n: payload.n * 2 });
+  }, { pool: 4 });
+
+  const result = await bench("createActor({ pool: 4 }): 24 jobs", async () => {
+    await Promise.all(
+      Array.from({ length: 24 }, (_, i) => pool.receive("job", { n: i }, { timeout: 5000 })),
+    );
+  }, { warmup: 10, iterations: 50, rounds: 3 });
+
+  await pool.stop();
+  return result;
+}
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -32,8 +49,10 @@ async function runOneSuite(): Promise<SuiteResult[]> {
   for (const size of [64, 256, 1024, 4096]) {
     await runBench(`shared memory write+read ${size}B`, () => tier2WriteRead(size));
   }
+  await runBench("shared memory write+read 1MB raw (0-copy)", () => tier2WriteRead(1024 * 1024, true));
 
   await runBench("create actor + first signal", actorSpawnLatency);
+  await runBench("createActor({ pool: 4 }): 24 jobs", actorPoolBatch);
   await runBench("memory pool: 6 write+read+release", poolContention);
 
   return out;

@@ -63,7 +63,7 @@ Store a large JSON payload once on the cluster node and send only its reference:
 ```typescript
 const put = await supervisor.data.put({ report: "..." });
 if (put.isOk) {
-  await supervisor.send("use-report", { ref: put.value }, { to: remoteActor });
+  await supervisor.send(remoteActor, "use-report", { ref: put.value });
 }
 ```
 

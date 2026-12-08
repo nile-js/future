@@ -19,7 +19,7 @@ if (put.isErr) {
 Inside an actor body, use `ctx.data` with the same `put`, `get`, and `delete` methods. Pass the returned `DataRef` inside any message:
 
 ```typescript
-await supervisor.send("use-report", { ref: put.value }, { to: remoteActor });
+await supervisor.send(remoteActor, "use-report", { ref: put.value });
 ```
 
 ```typescript
@@ -54,8 +54,9 @@ Configure cache bounds in your cluster policies:
 ```typescript
 const compute = createCluster({
   name: "compute",
-  transport: { type: "socket", listen: { port: 4700 } },
-  auth: { secret: clusterSecret },
+  transport: "socket",
+  listen: { port: 4700 },
+  secret: clusterSecret,
   policies: {
     dataCache: {
       maxEntries: 1000,
