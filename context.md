@@ -239,15 +239,18 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **`matchAll(value, ...)`**: primitives only (strings/numbers/booleans/symbols/atoms) — dispatches on `valueOf()`. Message objects THROW ("Unsupported match all value type"). Never use on messages; use `match`.
 
 ## Testing
-- **Use `bun test`**. Bun has native TypeScript support in worker threads.
-- Tests in `tests/future/*.spec.ts` for future features.
+- **Use `bun test`** for the full TypeScript test suite (Bun has native TypeScript support in worker threads) and **`bun run test:node`** (`node tests/node-compat.mjs`) for the built-bundle Node.js 22.5+ / 24+ end-to-end compatibility suite.
+- Tests in `tests/future/*.spec.ts` for future features (`actor-pool-isolate.spec.ts` covers `createActor`, `createIsolate`, stringified sources, and `pool`).
 - Tests in `tests/*.spec.ts` for slang-ts utilities (re-exported).
-- **546 tests pass, 0 fail** (33 files: future incl. dx-ergonomics + wasm-protocol + wasm + file-source + execution + tasks + addressing + transport + fan-out + capabilities + data + scheduler + persistence + caps, docs-verify, vm suite, slang-ts). Run on Bun 1.4.5 / TypeScript 7.0.2 / tsdown 0.23.7 / slang-ts 0.2.3 / socket.io 4.8.4 / node-cron 4.6.0 / optional `@wasmer/sdk` 0.19.1. All tests use `bun:test` (vitest removed).
+- **566 Bun tests pass, 0 fail** (34 files) + **5/5 Node.js v24 compatibility checks pass with clean exit code 0**.
 
 ## Runtime Requirement
-- **Bun v1.4+ only** (tested on 1.4.5). Node.js is not supported.
-- Actor and VM bootstraps resolve `.ts` from source and `.js` from the built package.
-- If Node.js support is needed, it requires a pre-compiled worker bootstrap or `tsx` loader — not currently implemented.
+- **Bun 1.4.5+ AND Node.js 22.5+ (Node.js 24+ recommended)**.
+- Actor and VM bootstraps resolve `.ts` from source in development and `.js` from `dist/` in the built package.
+- `createStore` uses lazy `createRequire` to load `bun:sqlite` on Bun and built-in `node:sqlite` (`DatabaseSync`) on Node.js 22.5+.
+- `createVm` / `createIsolate({ type: "vm" })` uses `Bun.spawn` on Bun and `node:child_process` `fork()` on Node.js (with `sanitizeNodeExecArgv` stripping eval flags from `process.execArgv`).
+- `"http"` cluster transport uses standard `node:http` `createServer` in both runtimes.
+- GitHub Actions CI (`.github/workflows/ci.yml`, originally contributed by `@GaspardKirira`) runs typecheck, build, `bun test`, and `bun run test:node` on Node 24.
 
 ## Documentation Status
 - `README.md` — Approachable overview with `slang-ts`-style "Choose by what you want to solve" table, one actor, isolation levels, messaging/shared memory, unified `match`/errors, clusters, supervision, resources/capabilities, API at a glance, constraints, docs index, agent skill
@@ -292,6 +295,13 @@ const inboxes: Map<ActorId, InboxEntry[]>;
 - **Build warning on TypeScript 7.0**: tsdown reports the `tsgo` declaration generator as deprecated and asks for TypeScript 7.1. Upgrade when 7.1 is published; the build still succeeds on 7.0.2.
 
 ## Recent Changes
+- **`v1.1.0` (Node.js 22.5+/24+ support, `createActor`, `createIsolate`, unified `pool` option, target-first `send`/`fanOut`, security deps):**
+  - Dual-runtime support for Node.js 22.5+/24+ and Bun 1.4.5+: `node:sqlite` (`DatabaseSync`) + `bun:sqlite` in `store.ts`; `node:child_process` `fork()` + `sanitizeNodeExecArgv` in `vm.ts` / `source-utils.ts`; `node:http` `createServer` for `"http"` cluster transport + socket/connection draining on `close()`; fixed zombie-worker-after-shutdown race in `supervisor.ts` / `group-manager.ts` (`shuttingDown` + `destroyAll()` + `channel.dispose()` + `worker.unref()`); added `"node:sqlite"` to `tsdown.config.ts` `neverBundle`; added permanent `tests/node-compat.mjs` (`test:node`) and wired Node 24 into `.github/workflows/ci.yml`.
+  - Unified actor & isolate DX: added standalone `createActor(source, options?)` (`src/future/create-actor.ts`, zero manual supervisor needed) and unified `createIsolate(source, { type?: "wasm" | "vm", ... })` (`src/future/isolate.ts`, keeping `createWasm` and `createVm` exported). Extended `ActorSource` and `VmSource` to accept stringified handler source alongside callbacks and `{ file }`. Enriched unbound outer-variable `ReferenceError` messages with an actionable hint (`formatIsolatedRuntimeError`).
+  - Target-first `send(target, msg, data?, policy?)` and `fanOut(targets, msg, data?, options?)` across `supervisor`, `ctx`, and `self` (with full backwards compat for `(msg, data, { to })`), flat `createCluster({ name, transport: "socket" | "http", listen, peers, secret })`, automatic cluster inheritance for remote `{ node, actor }` addresses on clustered supervisors/actors, `createStore("./path")` string shorthand, uniform `await actor.stop(): Promise<void>`, plain-function & optional-schema `resources`, `supervisor.use(msg, fn)` (with `handleCommit` publishing to `pubSub`), and human durations on `scheduler.every("5s", fn)`.
+  - Self-healing `pool` option (`src/future/pool-runner.ts`): `pool?: boolean | number | PoolConfig` (`true` = persistent sidecar size 1, `N` = warm pool, `{ size, maxQueue, timeout, recycleAfter }`) uniformly across `createActor`, `supervisor.spawn`, `group.spawn`, `createIsolate`, `createVm`, and `createWasm`. Added `stats()` and `"busy" | "idle" | "queue"` events on `ActorRef`, `Vm`, and `Wasm`, bounded FIFO backpressure (`POOL_EXHAUSTED`), hung/crashed slot auto-replacement with rapid-boot crash-loop protection, and automatic load-balancing when local/remote `send` targets a named pooled actor.
+  - Upgraded `zod` to `^4.6.7`, pinned transitive `ws` to `>=8.23.1`, updated `tsdown` (`^0.23.9`) and `@types/bun` (`^1.4.5`) -> `bun audit` 0 vulnerabilities.
+  - Credited `@GaspardKirira` via cherry-picked PR #5 CI commit (`82d73a6`) + `CHANGELOG.md` and `README.md` Contributors section.
 - Performance, Tier 2 zero-copy & security refinements (driven by full benchmark + claim audit):
   - Extracted zero-dependency `src/future/source-utils.ts` (`isFileSource` + `hasDangerousCallbackPattern`), removing `wasm/prepare` (~31ms) and static `data-cache` imports from `worker-bootstrap.ts`. Worker spawn p50 dropped **56.3ms → 31.4ms (-44%)** and per-actor RSS dropped **4.28MB → 3.50MB (-18%)**.
   - Fixed Tier 2 `WRITE_REQUEST` double-copy bug (no longer sends `data: Uint8Array` over `postMessage` before writing to SAB) and added exact `byteLength` tracking on `Lock`, `CommitMessage`, and `BoxEntry`. Eliminates stale trailing bytes on recycled boxes and cuts 4 MB zero-copy `raw()` latency **8.3x p50 / 36x p99** (`4.36ms → 525us`, `25.5ms → 705us`) and 1→4 1 MB group share **6.0x** (`4.27ms → 708us`, **9.5x faster than Tier 1 fanOut**). `raw()` returns a true zero-copy SAB `subarray` view; `binary()` returns an exact-length detached copy safe to return out of `use()`.

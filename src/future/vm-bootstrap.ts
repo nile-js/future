@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { safeTry } from "slang-ts";
 import { actorErr, actorOk } from "./errors";
 import { match } from "./match-msg";
-import { hasDangerousCallbackPattern } from "./source-utils";
+import { formatIsolatedRuntimeError, hasDangerousCallbackPattern } from "./source-utils";
 import type { MainToVmMessage, VmCallback, VmContext, VmMessage, VmSelf } from "./types";
 
 Object.assign(globalThis, { match });
@@ -117,7 +117,7 @@ async function handleMsg(raw: VmMessage, ackId?: string): Promise<void> {
   }
   try {
     const result = await safeTry(() => callback!(cachedSelf!, raw, cachedCtx!));
-    if (result.isErr) postToMain({ type: "ERROR", error: result.error });
+    if (result.isErr) postToMain({ type: "ERROR", error: formatIsolatedRuntimeError(result.error) });
   } finally {
     if (ackId) postToMain({ type: "MSG_DONE", ackId });
   }

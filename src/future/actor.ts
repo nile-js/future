@@ -11,6 +11,7 @@ import type {
   FutureResult,
   Lock,
   Message,
+  PoolStats,
   SendPolicy,
 } from "./types";
 
@@ -52,7 +53,8 @@ export function createActorRef(options: {
   readonly deliverMessage: (msg: string, data?: unknown) => FutureResult<void>;
   readonly deliverMessageWithPolicy: (msg: string, data: unknown, policy: SendPolicy) => Promise<FutureResult<void>>;
   readonly subscribeEvent: <K extends ActorEventName>(event: K, fn: (payload: ActorEventMap[K]) => void) => () => void;
-  readonly stopActor: () => void;
+  readonly getStats?: () => PoolStats;
+  readonly stopActor: () => void | Promise<void>;
   readonly readFromBox: (msg: Message) => ChainableReader | null;
   readonly releaseBox: (handle: Lock) => void;
   readonly getDiagnostics: () => FutureResult<ActorDiagnostics>;
@@ -65,6 +67,7 @@ export function createActorRef(options: {
     deliverMessage,
     deliverMessageWithPolicy,
     subscribeEvent,
+    getStats,
     stopActor,
     readFromBox,
     releaseBox,
@@ -105,12 +108,18 @@ export function createActorRef(options: {
     monitor(other);
   };
 
+  const stats = (): PoolStats =>
+    getStats ? getStats() : { size: 1, busy: 0, idle: 1, queued: 0, completed: 0, replaced: 0 };
+
+  const stop = (): Promise<void> => Promise.resolve(stopActor());
+
   return Object.freeze({
     id,
     address,
     receive,
     on,
-    stop: stopActor,
+    stats,
+    stop,
     read,
     release,
     use,

@@ -4,31 +4,33 @@ Deliver messages into actors with `receive()`, send outputs out with `send()`, r
 
 ## Three verbs, zero ambiguity
 
-Every handle (`actor`, `vm`, `wasm`) and every actor body (`self`) shares the exact same mental model:
+Every handle (`actor`, `isolate`, `vm`, `wasm`) and every actor body (`self`) shares the exact same mental model:
 
 - **`receive(msg, data?, policy?)`** delivers a message **within** (into that actor's own mailbox).
 - **`send(msg, data?, options?)`** sends a message **out to others** (to listeners or to a specific `{ to }` target).
-- **`on(event, fn)`** reacts to events (`"msg"`, `"start"`, `"exit"`, `"error"`) and returns an unsubscribe function `() => void`.
+- **`on(event, fn)`** reacts to events (`"msg"`, `"start"`, `"exit"`, `"error"`, `"busy"`, `"idle"`, `"queue"`) and returns an unsubscribe function `() => void`.
 
 | Call | Direction | Returns |
 |---|---|---|
 | `actor.receive(msg, data?)` | Into an actor (fast path) | `FutureResult<void>` immediately |
 | `actor.receive(msg, data, policy)` | Into an actor with `SendPolicy` (`timeout`, `retry`, `delay`, `defer`) | `Promise<FutureResult<void>>` |
-| `actor.on("msg" \| "start" \| "exit" \| "error", fn)` | React to actor events | Unsubscribe `() => void` |
+| `actor.on("msg" \| "start" \| "exit" \| "error" \| "busy" \| "idle" \| "queue", fn)` | React to actor and pool events | Unsubscribe `() => void` |
+| `actor.stats()` | Read live slot, queue, completion, and replacement counts | `PoolStats` |
 | `supervisor.on("msg" \| "start" \| "exit" \| "error", fn)` | React to events from all actors on a supervisor | Unsubscribe `() => void` |
 | `self.receive(msg, data?)` | Inside an actor, enqueue onto its own mailbox | `FutureResult<void>` immediately |
 | `self.send(msg, data?)` | Inside an actor, broadcast out to `on("msg")` listeners | `FutureResult<void>` immediately |
-| `self.send(msg, data, { to, ...policy })` | Inside an actor, directed to one target actor | `Promise<FutureResult<void>>` |
-| `ctx.send(msg, data, { to, ...policy })` | Inside an actor, directed to one target actor | `Promise<FutureResult<void>>` |
-| `supervisor.send(msg, data, { to, ...policy })` | From main thread to one target actor | `Promise<FutureResult<void>>` |
-| `supervisor.fanOut(msg, data, { to, ... })` | Directed across many actors | `Promise<FanOutReport>` |
+| `self.send(target, msg, data?, policy?)` | Inside an actor, directed to one target actor | `Promise<FutureResult<void>>` |
+| `ctx.send(target, msg, data?, policy?)` | Inside an actor, directed to one target actor | `Promise<FutureResult<void>>` |
+| `supervisor.send(target, msg, data?, policy?)` | From main thread to one target actor | `Promise<FutureResult<void>>` |
+| `supervisor.fanOut(targets, msg, data?, options?)` | Directed across many actors | `Promise<FanOutReport>` |
+| `supervisor.use(msg, fn)` | Scoped Tier 2 read from `supervisor.on("msg", ...)` | `FutureResult<R>` |
 | `ctx.write(msg, data, { type?, share? })` | Out via shared memory | `Promise<FutureResult<Lock>>` |
 
-`createVm` and `createWasm` expose the exact same handle: `receive(msg, data?, policy?)` delivers work in, `on("msg" | "start" | "exit" | "error", fn)` reacts to events, and `stop()` shuts the isolate down.
+`createActor`, `createIsolate`, `createVm`, and `createWasm` expose the exact same handle: `receive(msg, data?, policy?)` delivers work in, `on("msg" | "start" | "exit" | "error" | "busy" | "idle" | "queue", fn)` reacts to events, `stats()` inspects capacity and queue depth, and `stop()` shuts the actor or isolate down.
 
-## Lifecycle and message events (`on`)
+## Lifecycle, message, and pool events (`on`)
 
-Attach reactive listeners for four events:
+Attach reactive listeners for seven events:
 
 | Event | Payload | When it fires |
 |---|---|---|
@@ -36,6 +38,9 @@ Attach reactive listeners for four events:
 | `"start"` | `{ id, address?, startedAt }` | Actor or isolate finishes booting (replays once if attached after start while live) |
 | `"error"` | `{ id, address?, error, timestamp }` | Handler throws or isolate reports a runtime error |
 | `"exit"` | `{ id, address?, reason, exitedAt }` | Actor or isolate stops or crashes |
+| `"busy"` | `PoolStateEvent` (`{ size, busy, idle, queued, maxQueue?, completed, replaced, timestamp }`) | All pool slots become active |
+| `"idle"` | `PoolStateEvent` | Every slot becomes free and the queue drains to zero |
+| `"queue"` | `PoolStateEvent` | Pool queue depth changes as jobs enqueue or start |
 
 ```typescript
 import { createSupervisor } from "@nilejs/future";
@@ -87,8 +92,7 @@ import { createSignal } from "@nilejs/future/fp";
 await parser.receive("parser.run", { input }, { timeout: 1000 });
 
 // Retry up to 3 times with 150 ms spacing while a supervised actor restarts
-await supervisor.send("emails.alert", alert, {
-  to: mailer.address,
+await supervisor.send(mailer, "emails.alert", alert, {
   retry: 3,
   delay: 150,
 });
@@ -102,7 +106,7 @@ await queued;
 
 ## Reactive replies with `msg.from`
 
-Every incoming message carries `msg.from`, the sender's `ActorAddress`. Replies flow back through the same messaging rail using `self.send("reply.topic", payload, { to: msg.from })` or `ctx.send("reply.topic", payload, { to: msg.from })`:
+Every incoming message carries `msg.from`, the sender's `ActorAddress`. Replies flow back through the same messaging rail using `self.send(msg.from, "reply.topic", payload)` or `ctx.send(msg.from, "reply.topic", payload)`:
 
 ```typescript
 import type { ActorAddress } from "@nilejs/future";
@@ -116,9 +120,9 @@ const billing = supervisor.spawn(async (self, msg) => {
     "orders.paid": async (m) => {
       const order = m.data as OrderPaid;
       await self.send(
+        m.from,
         "invoices.issued",
         { orderId: order.orderId, invoiceId: `inv_${order.orderId}` } satisfies InvoiceIssued,
-        { to: m.from },
       );
     },
     _: () => {},
@@ -129,7 +133,7 @@ const checkout = supervisor.spawn(async (self, msg) => {
   await match(msg, {
     "checkout.start": async (m) => {
       const { to } = m.data as CheckoutStart;
-      await self.send("orders.paid", { orderId: "ord_7", amountCents: 2500 } satisfies OrderPaid, { to });
+      await self.send(to, "orders.paid", { orderId: "ord_7", amountCents: 2500 } satisfies OrderPaid);
     },
     "invoices.issued": (m) => self.send("checkout.done", m.data),
     _: () => {},

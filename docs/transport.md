@@ -11,12 +11,10 @@ import { createCluster, createSupervisor } from "@nilejs/future";
 
 const compute = createCluster({
   name: "compute",
-  transport: {
-    type: "socket",
-    listen: { port: 4700 },
-    peers: { "node-b": "ws://10.0.0.2:4701" },
-  },
-  auth: { secret: clusterSecret },
+  transport: "socket",
+  listen: { port: 4700 },
+  peers: { "node-b": "ws://10.0.0.2:4701" },
+  secret: clusterSecret,
   policies: {
     maxMessageBytes: 1_048_576,
     rateLimit: { perSecond: 200, burst: 400 },
@@ -27,7 +25,7 @@ const compute = createCluster({
 const supervisor = createSupervisor({ node: "node-a", cluster: compute });
 ```
 
-For HTTP transport, set `type: "http"` and use `http://` peer URLs.
+For HTTP transport, set `transport: "http"` and use `http://` peer URLs. Structured `{ transport: { type, listen, peers }, auth: { secret } }` config is also accepted.
 
 Call `await compute.ready()` when using `port: 0` or when you need to wait until the listener is bound before dialing peers.
 
@@ -44,18 +42,19 @@ Child actors inherit their parent's cluster. Actors in different clusters cannot
 
 ## Sending across nodes
 
-`send`, `fanOut`, and reactive replies work identically locally and across nodes:
+`send`, `fanOut`, and reactive replies work identically locally and across nodes. When sending to a remote `{ node, actor }` address from a clustered supervisor or actor, the bound cluster name is inherited automatically:
 
 ```typescript
 const echo = supervisor.spawn(handler, { name: "echo" });
 
-const sent = await supervisor.send("ping", { n: 1 }, { to: echo });
+const sent = await supervisor.send(echo, "ping", { n: 1 });
+const remote = await supervisor.send({ node: "node-b", actor: "echo" }, "ping", { n: 2 });
 if (sent.isErr) {
   println(sent.category, sent.error);
 }
 ```
 
-Inside an actor body, reply to remote senders with `ctx.send("pong", data, { to: msg.from })`. Over `socket` transport, replies can travel back over the inbound connection even when the responding node has no `peers` entry for the caller.
+Inside an actor body, reply to remote senders with `self.send(msg.from, "pong", data)` or `ctx.send(msg.from, "pong", data)`. Over `socket` transport, replies can travel back over the inbound connection even when the responding node has no `peers` entry for the caller.
 
 ## Data references
 

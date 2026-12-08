@@ -4,11 +4,10 @@ Dispatch one message across many actors with bounded concurrency and per-target 
 
 ## Running a fan-out
 
-Use `supervisor.fanOut(msg, data, options)` from the main thread, or `ctx.fanOut(msg, data, options)` inside an actor:
+Use `supervisor.fanOut(targets, msg, data?, options?)` from the main thread, or `ctx.fanOut(targets, msg, data?, options?)` inside an actor:
 
 ```typescript
-const report = await supervisor.fanOut("work", undefined, {
-  to: workers,
+const report = await supervisor.fanOut(workers, "work", undefined, {
   dataFor: (_target, index) => ({ shard: index }),
   concurrency: 4,
 });
@@ -21,15 +20,14 @@ report.results;   // one entry per target, in input order
 If every target receives the same payload, pass it as `data` and omit `dataFor`:
 
 ```typescript
-const report = await supervisor.fanOut("refresh", { version: 3 }, {
-  to: workers,
+const report = await supervisor.fanOut(workers, "refresh", { version: 3 }, {
   concurrency: 2,
 });
 ```
 
 ## Collecting results reactively
 
-Each target receives the message with `msg.from` set to the originator. Workers send results back with `ctx.send("work-done", payload, { to: msg.from })` or publish to subscribers with `self.send("work-done", payload)`.
+Each target receives the message with `msg.from` set to the originator. Workers send results back with `self.send(msg.from, "work-done", payload)` or publish to subscribers with `self.send("work-done", payload)`.
 
 ## Report shape
 

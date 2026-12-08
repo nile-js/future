@@ -4,12 +4,12 @@ Keep durable actor state in a local database so named actors resume where they l
 
 ## Setup
 
-Create a store and pass it to `createSupervisor`:
+Create a store and pass it to `createSupervisor`. `createStore` uses built-in `bun:sqlite` on Bun and built-in `node:sqlite` (`DatabaseSync`) on Node.js 22.5+, requiring no native compilation:
 
 ```typescript
 import { createStore, createSupervisor } from "@nilejs/future";
 
-const store = createStore({ path: "./future.db" });
+const store = createStore("./future.db");
 const supervisor = createSupervisor({ node: "a", store });
 ```
 

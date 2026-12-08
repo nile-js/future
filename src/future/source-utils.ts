@@ -39,3 +39,35 @@ const DANGEROUS_CALLBACK_PATTERNS: readonly RegExp[] = [
 export function hasDangerousCallbackPattern(callbackSource: string): boolean {
   return DANGEROUS_CALLBACK_PATTERNS.some((pattern) => pattern.test(callbackSource));
 }
+
+/**
+ * Enrich `ReferenceError: X is not defined` inside isolated inline actors/VMs
+ * with an actionable hint so developers immediately see how to pass data/services.
+ */
+export function formatIsolatedRuntimeError(error: string): string {
+  if (/(?:ReferenceError:\s+)?(?:Can't find variable:\s+\S+|.+\s+is not defined)/.test(error)) {
+    return `${error} (inline actors run in an isolated context and cannot capture outer variables; pass data in receive(), load a { file }, or expose host services via supervisor resources)`;
+  }
+  return error;
+}
+
+/**
+ * Filter out Node.js eval/input-type flags so child worker threads and forked
+ * VM subprocesses boot their own entry module cleanly when host runs via `-e`.
+ */
+export function sanitizeNodeExecArgv(execArgv: readonly string[]): string[] {
+  const skipValueFlags = new Set(["--input-type", "-e", "--eval", "-p", "--print"]);
+  const out: string[] = [];
+  for (let i = 0; i < execArgv.length; i++) {
+    const arg = execArgv[i]!;
+    if (arg.startsWith("--input-type=") || arg.startsWith("--eval=") || arg.startsWith("--print=")) {
+      continue;
+    }
+    if (skipValueFlags.has(arg)) {
+      i++;
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}

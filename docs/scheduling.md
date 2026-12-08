@@ -11,11 +11,11 @@ import { createScheduler } from "@nilejs/future";
 
 const scheduler = createScheduler();
 
-scheduler.every(60_000, () => supervisor.send("tick", undefined, { to: worker }));
-scheduler.at(Date.now() + 5_000, () => supervisor.send("once", undefined, { to: worker }));
+scheduler.every("1m", () => supervisor.send(worker, "tick"));
+scheduler.at(Date.now() + 5_000, () => supervisor.send(worker, "once"));
 ```
 
-- `every(ms, handler)` schedules the next run after each handler completes.
+- `every(interval, handler)` accepts milliseconds or a human duration string (`"500ms"`, `"5s"`, `"1m"`, `"1h"`, `"1d"`) and schedules the next run after each handler completes.
 - `at(when, handler)` runs once; a past timestamp runs on the next tick.
 
 Both return a job handle with `id` and `cancel()`.
@@ -26,7 +26,7 @@ Both return a job handle with `id` and `cancel()`.
 const job = scheduler.cron(
   "0 9 * * MON",
   () => {
-    supervisor.send("weekly-report", undefined, { to: worker });
+    supervisor.send(worker, "weekly-report");
   },
   { timezone: "America/New_York" },
 );

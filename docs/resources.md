@@ -38,18 +38,18 @@ const reader = supervisor.spawn(async (self, _msg, ctx) => {
 
 ## Boundary validation
 
-Every resource method declares input and output validation schemas:
+Resource methods can be either a plain function shorthand (`get: (args) => ...`) or a structured config with optional Zod `input` and `output` schemas:
 
 ```typescript
 type ResourceMethodConfig = {
-  readonly input: ZodTypeAny;
-  readonly output: ZodTypeAny;
+  readonly input?: ZodType;
+  readonly output?: ZodType;
   readonly handler: (args: unknown) => unknown | Promise<unknown>;
 };
 ```
 
-- Invalid arguments are rejected before your handler runs.
-- Return values are checked against `output` before reaching the actor.
+- When `input` is declared, invalid arguments are rejected before your handler runs.
+- When `output` is declared, return values are checked before reaching the actor.
 - Enable [Capabilities](./capabilities.md) (`capabilities: { enforce: true }`) to control which actors may call which resource methods.
 
 ## Cleanup hooks (`release`)

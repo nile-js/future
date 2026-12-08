@@ -18,20 +18,35 @@ export function createResourceManager(resources: ResourcesConfig | undefined): {
     const resourceConfig = config[resource];
     if (!resourceConfig) throw new Error(`Resource not found: ${resource}`);
 
+    if (method === "release") throw new Error("Cannot call release as method");
+
     const entry = resourceConfig[method];
     if (!entry) throw new Error(`Method not found: ${resource}.${method}`);
-    if (typeof entry === "function") throw new Error("Cannot call release as method");
 
-    const inputResult = entry.input.safeParse(args);
-    if (!inputResult.success) throw new Error(inputResult.error.message);
+    // Shorthand plain function handler (no schema validation)
+    if (typeof entry === "function") {
+      const fnResult = await safeTry(() => (entry as (input: unknown) => unknown | Promise<unknown>)(args));
+      if (fnResult.isErr) throw new Error(fnResult.error);
+      return fnResult.value;
+    }
 
-    const handlerResult = await safeTry(() => entry.handler(inputResult.data));
+    let validatedInput: unknown = args;
+    if (entry.input) {
+      const inputResult = entry.input.safeParse(args);
+      if (!inputResult.success) throw new Error(inputResult.error.message);
+      validatedInput = inputResult.data;
+    }
+
+    const handlerResult = await safeTry(() => entry.handler(validatedInput));
     if (handlerResult.isErr) throw new Error(handlerResult.error);
 
-    const outputResult = entry.output.safeParse(handlerResult.value);
-    if (!outputResult.success) throw new Error(outputResult.error.message);
+    if (entry.output) {
+      const outputResult = entry.output.safeParse(handlerResult.value);
+      if (!outputResult.success) throw new Error(outputResult.error.message);
+      return outputResult.data;
+    }
 
-    return outputResult.data;
+    return handlerResult.value;
   };
 
   const releaseAll = async (): Promise<void> => {

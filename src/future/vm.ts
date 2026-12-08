@@ -1,34 +1,34 @@
+import { fork } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { actorErr, actorOk } from "./errors";
+import { createPoolRunner, resolvePoolConfig } from "./pool-runner";
+import type { PoolSlotHandle } from "./pool-runner";
 import { executeWithSendPolicy } from "./send-policy";
-import { isFileSource } from "./source-utils";
+import { isFileSource, sanitizeNodeExecArgv } from "./source-utils";
 import type {
   FutureResult,
   IsolateErrorEvent,
   IsolateExitEvent,
   IsolateStartEvent,
   MainToVmMessage,
+  PoolStats,
   SendPolicy,
   Vm,
   VmEventMap,
   VmEventName,
   VmMessage,
+  VmOptions,
   VmSource,
   VmToMainMessage,
 } from "./types";
 
-/**
- * createVm — isolated OS subprocess for untrusted code.
- *
- * Uses the same handle verbs as `ActorRef` and `createWasm`:
- * `receive(msg, data?, policy?)` delivers into the VM,
- * `on("msg" | "start" | "exit" | "error", fn)` reacts to events,
- * and `stop()` stops the subprocess.
- *
- * Accepts an inline callback (default) or `{ file: "./handler.ts" }`.
- */
-export function createVm(source: VmSource): Vm {
+type SingleVmInternal = Vm & {
+  readonly runJob: (msg: string, data: unknown, timeoutMs?: number) => Promise<FutureResult<void>>;
+};
+
+function createSingleVm(source: VmSource): SingleVmInternal {
   const resolvedFile = isFileSource(source) ? resolve(source.file) : undefined;
   if (resolvedFile && !existsSync(resolvedFile)) {
     throw new Error(`VM source file not found: ${resolvedFile}`);
@@ -36,11 +36,12 @@ export function createVm(source: VmSource): Vm {
 
   const vmId = generateId("vm");
   const bootstrapExtension = import.meta.url.endsWith(".ts") ? "ts" : "js";
-  const vmBootstrapPath = new URL(`./vm-bootstrap.${bootstrapExtension}`, import.meta.url).pathname;
+  const vmBootstrapPath = fileURLToPath(new URL(`./vm-bootstrap.${bootstrapExtension}`, import.meta.url));
 
   let closed = false;
   let started = false;
   let startedAt = 0;
+  let completed = 0;
 
   const msgListeners = new Set<(msg: VmMessage) => void>();
   const startListeners = new Set<(ev: IsolateStartEvent) => void>();
@@ -69,22 +70,59 @@ export function createVm(source: VmSource): Vm {
     }
   }
 
-  const child = Bun.spawn({
-    cmd: ["bun", vmBootstrapPath],
-    ipc: (message) => handleVmMessage(message),
-    serialization: "json",
-    onExit: (code, signal) => {
-      if (!closed) {
-        const reason = `subprocess_exit(code=${code ?? "null"},signal=${signal ?? "null"})`;
-        console.error(
-          `[vm ${vmId}] subprocess exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}); vm stopped`,
-        );
-        closed = true;
-        failPendingAcks(`VM ${vmId} stopped`);
-        emitExit(reason);
-      }
-    },
-  });
+  type SubprocessHandle = {
+    readonly send: (msg: MainToVmMessage) => void;
+    readonly kill: () => void;
+  };
+
+  function handleUnexpectedExit(
+    code: number | null | undefined,
+    signal: NodeJS.Signals | number | null | undefined,
+  ): void {
+    if (!closed) {
+      const reason = `subprocess_exit(code=${code ?? "null"},signal=${signal ?? "null"})`;
+      console.error(
+        `[vm ${vmId}] subprocess exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}); vm stopped`,
+      );
+      closed = true;
+      failPendingAcks(`VM ${vmId} stopped`);
+      emitExit(reason);
+    }
+  }
+
+  function spawnVmProcess(): SubprocessHandle {
+    const isBun = typeof (globalThis as { readonly Bun?: unknown }).Bun !== "undefined";
+    if (isBun) {
+      const proc = Bun.spawn({
+        cmd: ["bun", vmBootstrapPath],
+        ipc: (message) => handleVmMessage(message),
+        serialization: "json",
+        onExit: (_proc, code, signal) => handleUnexpectedExit(code, signal),
+      });
+      return {
+        send: (msg) => proc.send(msg),
+        kill: () => proc.kill(),
+      };
+    }
+
+    const proc = fork(vmBootstrapPath, [], {
+      execArgv: sanitizeNodeExecArgv(process.execArgv),
+      serialization: "json",
+    });
+    proc.on("message", (message) => handleVmMessage(message));
+    proc.on("exit", (code, signal) => handleUnexpectedExit(code, signal));
+    return {
+      send: (msg) => {
+        if (proc.connected) proc.send(msg);
+      },
+      kill: () => {
+        if (proc.connected) proc.disconnect();
+        proc.kill();
+      },
+    };
+  }
+
+  const child = spawnVmProcess();
 
   function handleVmMessage(raw: unknown): void {
     const msg = raw as VmToMainMessage;
@@ -107,6 +145,7 @@ export function createVm(source: VmSource): Vm {
         const resolve = pendingAcks.get(msg.ackId);
         if (resolve) {
           pendingAcks.delete(msg.ackId);
+          completed++;
           resolve(actorOk());
         }
         break;
@@ -139,7 +178,7 @@ export function createVm(source: VmSource): Vm {
     return actorOk();
   }
 
-  function deliverWithAck(msg: string, data: unknown, signal: AbortSignal): Promise<FutureResult<void>> {
+  function deliverWithAck(msg: string, data: unknown, signal?: AbortSignal): Promise<FutureResult<void>> {
     if (closed) {
       return Promise.resolve(actorErr("ISOLATE_CLOSED", `VM ${vmId} is stopped`));
     }
@@ -149,13 +188,25 @@ export function createVm(source: VmSource): Vm {
         pendingAcks.delete(ackId);
         resolve(actorErr("SEND_TIMEOUT", `VM ${vmId} did not finish processing in time`));
       };
-      signal.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
       pendingAcks.set(ackId, (res) => {
-        signal.removeEventListener("abort", onAbort);
+        signal?.removeEventListener("abort", onAbort);
         resolve(res);
       });
       const envelope: VmMessage = { msg, ...(data !== undefined ? { data } : {}), from: "host" };
       child.send({ type: "MSG", msg: envelope, ackId } satisfies MainToVmMessage);
+    });
+  }
+
+  function runJob(msg: string, data: unknown, timeoutMs?: number): Promise<FutureResult<void>> {
+    if (timeoutMs === undefined) {
+      return deliverWithAck(msg, data);
+    }
+    return executeWithSendPolicy({
+      policy: { timeout: timeoutMs },
+      attempt: (signal) => deliverWithAck(msg, data, signal),
+      onTimeout: () => { void stopWithReason("message_timeout"); },
+      timeoutMessage: `VM ${vmId} did not finish processing within ${timeoutMs} ms`,
     });
   }
 
@@ -196,9 +247,18 @@ export function createVm(source: VmSource): Vm {
       exitListeners.add(handler);
       return () => exitListeners.delete(handler);
     }
-    const handler = fn as (payload: IsolateErrorEvent) => void;
-    errorListeners.add(handler);
-    return () => errorListeners.delete(handler);
+    if (event === "error") {
+      const handler = fn as (payload: IsolateErrorEvent) => void;
+      errorListeners.add(handler);
+      return () => errorListeners.delete(handler);
+    }
+    // Singletons do not queue; busy/idle/queue events activate with `{ pool }`
+    return () => {};
+  }
+
+  function stats(): PoolStats {
+    const isBusy = pendingAcks.size > 0 ? 1 : 0;
+    return { size: 1, busy: isBusy, idle: 1 - isBusy, queued: 0, completed, replaced: 0 };
   }
 
   async function stopWithReason(reason: string): Promise<void> {
@@ -214,12 +274,67 @@ export function createVm(source: VmSource): Vm {
     return stopWithReason("stopped");
   }
 
+  const callbackSource = resolvedFile
+    ? undefined
+    : typeof source === "string"
+      ? source
+      : (source as Exclude<VmSource, { file: string } | string>).toString();
+
   const initMsg: MainToVmMessage = resolvedFile
     ? { type: "INIT", vmId, file: resolvedFile }
-    : { type: "INIT", vmId, callback: (source as Exclude<VmSource, { file: string }>).toString() };
+    : { type: "INIT", vmId, callback: callbackSource };
   child.send(initMsg);
 
-  return Object.freeze({ id: vmId, receive, on, stop });
+  return Object.freeze({ id: vmId, receive, on, stats, stop, runJob });
+}
+
+/**
+ * createVm — isolated OS subprocess for untrusted code.
+ *
+ * Accepts an inline callback (default), stringified handler source, or `{ file }`.
+ * Pass `{ pool: true | number | PoolConfig }` for a persistent queued sidecar or warm VM pool.
+ */
+export function createVm(source: VmSource, options?: VmOptions): Vm {
+  if (!options?.pool) {
+    const single = createSingleVm(source);
+    return Object.freeze({
+      id: single.id,
+      receive: single.receive,
+      on: single.on,
+      stats: single.stats,
+      stop: single.stop,
+    });
+  }
+
+  const poolConfig = resolvePoolConfig(options.pool);
+  const poolId = generateId("vm-pool");
+
+  const runner = createPoolRunner<VmMessage, IsolateStartEvent, IsolateExitEvent, IsolateErrorEvent>({
+    config: poolConfig,
+    closedCategory: "ISOLATE_CLOSED",
+    closedMessage: `VM pool ${poolId} is stopped`,
+    spawnSlot: (): PoolSlotHandle<VmMessage, IsolateStartEvent, IsolateExitEvent, IsolateErrorEvent> => {
+      const slot = createSingleVm(source);
+      return {
+        runJob: (msg, data, timeoutMs) => slot.runJob(msg, data, timeoutMs),
+        onMsg: (fn) => slot.on("msg", fn),
+        onStart: (fn) => slot.on("start", fn),
+        onExit: (fn) => slot.on("exit", fn),
+        onError: (fn) => slot.on("error", fn),
+        stop: () => slot.stop(),
+      };
+    },
+    makeExitEvent: (reason) => ({ id: poolId, reason, exitedAt: Date.now() }),
+  });
+
+  return Object.freeze({
+    id: poolId,
+    receive: runner.receive,
+    on: <K extends VmEventName>(event: K, fn: (payload: VmEventMap[K]) => void) =>
+      runner.on(event, fn as (payload: unknown) => void),
+    stats: runner.stats,
+    stop: runner.stop,
+  });
 }
 
 let idCounter = 0;

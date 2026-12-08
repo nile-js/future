@@ -36,6 +36,7 @@ export function createGroupManager(options: {
   readonly handleActorFailure: (actorId: ActorId, reason: string) => Promise<void>;
   readonly getGroupForActor: (actorId: ActorId) => GroupState | undefined;
   readonly destroyGroup: (groupId: string) => void;
+  readonly destroyAll: () => void;
 } {
   const groups = new Map<string, GroupState>();
   const actorToGroup = new Map<ActorId, string>();
@@ -120,6 +121,9 @@ export function createGroupManager(options: {
       // Let event loop clear before re-spawn
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
+      // Abort restart if the group or supervisor was shut down while waiting
+      if (!groups.has(groupId)) return;
+
       // Re-spawn with stored callback + config
       const spawnResult = await safeTry(() =>
         options.spawnActor(stored.callback, stored.config),
@@ -181,11 +185,17 @@ export function createGroupManager(options: {
     groups.delete(groupId);
   }
 
+  function destroyAll(): void {
+    groups.clear();
+    actorToGroup.clear();
+  }
+
   return {
     createGroup,
     registerActor,
     handleActorFailure,
     getGroupForActor,
     destroyGroup,
+    destroyAll,
   };
 }

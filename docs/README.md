@@ -4,9 +4,9 @@ Everything you can do with `@nilejs/future`. Each topic links to its full guide 
 
 ## Concepts
 
-- [Architecture](./architecture.md): Worker threads, WASM isolates, VM processes, actor caps, and the shared memory pool
+- [Architecture](./architecture.md): Standalone actors, supervised actors, unified isolates (WASM and VM), pools, actor caps, and the shared memory pool
 - [Addressing](./addressing.md): Stable actor addresses, directed sends, and supervision by address
-- [Messaging](./messaging.md): `send` and `receive` calls, immediate results, reactive replies, `@nilejs/future/fp`, and error categories
+- [Messaging](./messaging.md): `send` and `receive` calls, pool events, immediate results, reactive replies, `@nilejs/future/fp`, and error categories
 
 ## Guides
 
@@ -25,7 +25,7 @@ Everything you can do with `@nilejs/future`. Each topic links to its full guide 
 ## Reference
 
 - [Diagnostics](./diagnostics.md): Configuration options, sampling, and metric shapes
-- [ADR-006: Bun-Only Runtime](./ADR-006-bun-only-runtime.md): Why Future targets Bun
+- [ADR-006: Runtime Support](./ADR-006-bun-only-runtime.md): Historical Bun-only decision (superseded in 1.1.0 with dual Bun 1.4.5+ and Node.js 22.5+ support)
 
 ## Agent skill
 

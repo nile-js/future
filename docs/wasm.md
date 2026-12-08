@@ -2,7 +2,7 @@
 
 Run sandboxed JavaScript, Python, or compiled WebAssembly binaries with deny-by-default permissions and Future's message layer
 
-`createWasm` uses the same handle shape as actors and `createVm`: `send(msg, data?)` delivers into the isolate, `receive(fn)` reactively listens to messages sent out, and `stop()` shuts the isolate down.
+`createIsolate(source, { type: "wasm", ... })` (and `createWasm(source, options)`) uses the same handle shape as actors and OS process VMs: `receive(msg, data?, policy?)` delivers work into the isolate, `on("msg" | "start" | "exit" | "error" | "busy" | "idle" | "queue", fn)` reacts to outputs and pool state, `stats()` inspects live capacity, and `stop()` shuts the isolate down. Pass `pool: true`, `pool: N`, or `pool: { size, maxQueue, timeout, recycleAfter }` to run a persistent sidecar or self-healing warm pool of sandboxes.
 
 ## Quick start
 
@@ -128,6 +128,7 @@ await py.stop();
 
 | Option | Purpose |
 |---|---|
+| `pool` | `true` (persistent sidecar), `N` (warm pool of `N`), or `{ size, maxQueue, timeout, recycleAfter }` |
 | `files` | Virtual in-memory files mounted under `/workspace` at startup |
 | `packages` | Extra packages loaded into the sandbox environment |
 | `command` / `args` | Override the executable command and arguments |

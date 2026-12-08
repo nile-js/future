@@ -6,14 +6,16 @@ High-performance actor runtime and task primitives for Typescript, inspired by E
 
 ```bash
 bun add @nilejs/future
+# or
+npm install @nilejs/future
 ```
 
-One install pulls in everything required to run worker actors, VMs, clusters, scheduling, persistence, and WebAssembly isolates. Requires Bun 1.4.5 or newer and TypeScript 5.9.3 or newer.
+One install pulls in everything required to run actors, isolates, pools, clusters, scheduling, and persistence. Runs on Bun 1.4.5+ and Node.js 22.5+ (Node.js 24+ recommended), with TypeScript 5.9.3 or newer.
 
 Functional and async helpers from `slang-ts` such as `match`, `Ok`, `Err`, `safeTry`, `superPromise`, and `superRunner` are re-exported under `@nilejs/future/fp` as well as from the root package:
 
 ```typescript
-import { createSupervisor } from "@nilejs/future";
+import { createActor, createIsolate, createSupervisor } from "@nilejs/future";
 import { match, Ok, Err, safeTry, superPromise, superRunner } from "@nilejs/future/fp";
 ```
 
@@ -39,18 +41,16 @@ Future runs every actor in its own isolated worker thread with its own heap and 
 
 ```typescript
 // Solution: enforce a 1 second execution timeout directly on receive()
-import { createSupervisor } from "@nilejs/future";
+import { createActor } from "@nilejs/future";
 
-const supervisor = createSupervisor();
-
-// Runs on a dedicated worker thread, separate from your main event loop
-const parser = supervisor.spawn(() => {
+// Runs in its own isolated thread, separate from your main event loop
+const parser = createActor(() => {
   while (true) {
     // Hung work stays isolated here
   }
 });
 
-// Stops the hung worker automatically after 1 second and returns SEND_TIMEOUT
+// Stops the hung actor automatically after 1 second and returns SEND_TIMEOUT
 const ack = await parser.receive("parser.run", { input: "..." }, { timeout: 1000 });
 ```
 
@@ -64,17 +64,18 @@ const plugin = new Function("input", userCode);
 plugin(payload); // Runs with full access to host globals and memory
 ```
 
-Future gives you locked-down WebAssembly sandboxes via `createWasm` for JavaScript, Python, or compiled `.wasm` binaries, plus dedicated OS processes via `createVm`. Network, filesystem, and environment access start denied by default.
+Future gives you locked-down sandboxes via `createIsolate(source, { type: "wasm" | "vm" })` (or directly via `createWasm` and `createVm`). WebAssembly isolates run JavaScript, Python, or compiled `.wasm` binaries with network, filesystem, and host environment denied by default. OS process VMs (`type: "vm"`) run untrusted JavaScript in a dedicated subprocess.
 
 ```typescript
 // Solution: isolate Python or JS inside a locked-down WASM sandbox
-import { createWasm } from "@nilejs/future";
+import { createIsolate } from "@nilejs/future";
 import { println } from "@nilejs/future/fp";
 
 type ScoreResult = { readonly mean: number };
 
 // Load handler from a file with network and filesystem explicitly disabled
-const scorer = createWasm({ file: "./workers/anomaly-score.py" }, {
+const scorer = createIsolate({ file: "./workers/anomaly-score.py" }, {
+  type: "wasm",
   permissions: { network: false, fs: false, env: { MODE: "strict" } },
 });
 
@@ -165,19 +166,16 @@ import { createCluster, createSupervisor } from "@nilejs/future";
 
 const swarm = createCluster({
   name: "agent-swarm",
-  transport: {
-    type: "socket",
-    listen: { port: 4700 },
-    peers: { "node-b": "ws://10.0.0.2:4701" },
-  },
-  auth: { secret: clusterSecret },
+  transport: "socket",
+  listen: { port: 4700 },
+  peers: { "node-b": "ws://10.0.0.2:4701" },
+  secret: clusterSecret,
 });
 
 // Bind the cluster once; local and remote actors now share one routing surface
 const supervisor = createSupervisor({ node: "node-a", cluster: swarm });
 
-await supervisor.fanOut("agents.research", { prompt: "Audit Q4 filings" }, {
-  to: [localAgent, remoteAgentB],
+await supervisor.fanOut([localAgent, remoteAgentB], "agents.research", { prompt: "Audit Q4 filings" }, {
   concurrency: 4,
 });
 ```
@@ -203,19 +201,49 @@ Picture a well-run office:
 
 ### Three verbs, zero ambiguity
 
-Every handle (`actor`, `vm`, `wasm`) and every actor body (`self`) shares the exact same direction:
+Every handle (`actor`, `isolate`, `vm`, `wasm`) and every actor body (`self`) shares the exact same direction:
 
 - **`receive(msg, data?, policy?)`** delivers a memo **within** into an actor's own inbox (`actor.receive(...)` from outside, `self.receive(...)` to queue follow-up work for yourself inside).
-- **`send(msg, data?, options?)`** sends a memo **out to others** (`self.send(...)` out to listeners or another `{ to }` actor, `ctx.send(...)` / `supervisor.send(...)` to a specific `{ to }` target).
-- **`on(event, fn)`** reacts to lifecycle and message events (`"msg"`, `"start"`, `"exit"`, `"error"`) and returns an unsubscribe function.
+- **`send(target, msg, data?, policy?)` / `self.send(msg, data?)`** sends a memo **out to others**. Pass an actor handle or address first for directed delivery (`supervisor.send(mailer, "emails.alert", alert)`, `self.send(msg.from, "reply", data)`), or a topic string on `self.send("emails.sent", data)` to broadcast to `on("msg")` listeners. Remote `{ node, actor }` addresses inherit the supervisor's bound cluster automatically.
+- **`on(event, fn)`** reacts to lifecycle, message, and pool events (`"msg"`, `"start"`, `"exit"`, `"error"`, `"busy"`, `"idle"`, `"queue"`) and returns an unsubscribe function.
 
-### Isolation levels: Workers, WASM, and VMs
+### Actors, Isolates, and Pools
 
-All three isolation levels share the exact same `receive`, `on`, and `stop` handle, and all three accept inline code or `{ file: "./handler.ts" }`:
+All runtimes share the exact same `receive`, `on`, `stats`, and `stop` handle, and all accept an inline callback, a stringified handler, or `{ file: "./handler.ts" }`:
 
-- **Worker (`supervisor.spawn`):** a dedicated thread inside your Bun process. Starts in roughly 31 ms, uses around 3.5 MB memory per actor, and supports supervision teams and zero-copy shared memory. Your default choice.
-- **WASM (`createWasm`):** a locked-down WebAssembly sandbox for JavaScript, Python, or compiled `.wasm` binaries. Network, filesystem, and host environment start disabled.
-- **VM (`createVm`):** a separate OS subprocess. Best when untrusted JavaScript needs a strict OS memory ceiling.
+- **Standalone Actor (`createActor`):** one isolated actor thread with zero supervisor boilerplate. Add `{ pool: true }` for a persistent background sidecar or `{ pool: 4 }` for a warm self-healing pool.
+- **Supervised Actor (`supervisor.spawn`):** an actor managed by a coordinator for supervision teams, shared resources, durable state, zero-copy shared memory, and cluster routing. Also accepts `{ pool }`.
+- **Unified Isolate (`createIsolate`):** locked-down WebAssembly (`type: "wasm"`, default, via `createWasm`) for JS, Python, or `.wasm` binaries, or a dedicated OS subprocess (`type: "vm"`, via `createVm`) for strict OS memory ceilings. Also accepts `{ pool }`.
+
+### Persistent sidecars and warm pools (`pool`)
+
+Pass `pool` to `createActor`, `supervisor.spawn`, `group.spawn`, `createIsolate`, `createVm`, or `createWasm`:
+
+- `pool: true`: persistent single-instance sidecar (`size: 1`) with bounded FIFO queueing and auto-healing on crash or timeout.
+- `pool: 4`: warm pool of 4 instances load-balanced automatically.
+- `pool: { size, maxQueue, timeout, recycleAfter }`: full control over queue backpressure (`POOL_EXHAUSTED`), default per-job timeout, and automatic rotation after `N` jobs.
+
+```typescript
+import { createActor } from "@nilejs/future";
+import { println } from "@nilejs/future/fp";
+
+type ThumbJob = { readonly imageId: string };
+
+const thumbs = createActor(
+  async (self, msg) => {
+    const job = msg.data as ThumbJob;
+    self.send("thumbs.done", { imageId: job.imageId });
+  },
+  { pool: { size: 4, maxQueue: 200, timeout: 5000 } },
+);
+
+thumbs.on("busy", (s) => println("All slots busy, queued:", s.queued));
+thumbs.on("idle", (s) => println("Pool idle, completed:", s.completed));
+thumbs.on("queue", (s) => println("Queue depth:", s.queued));
+
+await thumbs.receive("thumbs.resize", { imageId: "img_1" } satisfies ThumbJob, { timeout: 5000 });
+println(thumbs.stats()); // { size: 4, busy: 0, idle: 4, queued: 0, maxQueue: 200, completed: 1, replaced: 0 }
+```
 
 ### Pattern matching
 
@@ -248,10 +276,10 @@ println(label);
 
 Know these boundaries upfront before designing your actors:
 
-- **No outer-scope capture:** inline actor and VM handlers run in separate threads or processes and cannot read outer variables. Pass data in messages, expose host services through `ctx.resources`, or load a module with `{ file }`.
+- **No outer-scope capture:** inline actor and isolate handlers run in separate threads or processes and cannot read outer variables. Pass data in messages, expose host services through `ctx.resources`, or load a module with `{ file }`.
 - **Cloneable payloads:** Tier 1 messages must be structured-cloneable; remote cluster messages serialize as JSON.
 - **Local-only shared memory:** Tier 2 shared memory boxes stay inside one runtime; use Data References (`data.put` / `data.get`) for large JSON values across a cluster.
-- **Hard memory ceilings:** Bun 1.4 does not enforce per-worker heap caps inside worker threads; use `createWasm` or `createVm` when a hard memory boundary is required.
+- **Hard memory ceilings:** Node.js worker threads enforce `resourceLimits`, while Bun 1.4 does not enforce per-worker heap caps; use `createIsolate(source, { type: "wasm" })` or `createIsolate(source, { type: "vm" })` when a strict cross-runtime memory boundary is required.
 - **WASM sandbox paths:** WASM isolates relay messages as JSON and anchor virtual sandbox files inside `/workspace`.
 - **Supervisor-scoped restarts:** supervision teams and `DOWN` notifications operate within one supervisor node.
 
@@ -259,22 +287,24 @@ Know these boundaries upfront before designing your actors:
 
 | If you want to... | Use | Module guide |
 |---|---|---|
-| Run isolated work you can stop at any time | `createSupervisor().spawn(handler)` | [Architecture](./docs/architecture.md) |
+| Run one isolated actor without a supervisor | `createActor(source, options?)` | [Architecture](./docs/architecture.md) |
+| Run a persistent background sidecar or warm pool | `createActor(source, { pool: true \| N \| config })` or `{ pool }` on `spawn` / `createIsolate` | [Architecture](./docs/architecture.md) |
+| Coordinate supervised actors with groups and resources | `createSupervisor().spawn(source, options?)` | [Supervision](./docs/supervision.md) |
 | Deliver messages with timeout, retry, delay, or defer | `actor.receive(msg, data, policy)` and `actor.on(event, fn)` | [Messaging](./docs/messaging.md) |
-| Deliver to a specific actor by handle or address | `self.send("topic", data, { to })` or `supervisor.send(...)` | [Addressing](./docs/addressing.md) |
-| Dispatch work across many actors with bounded concurrency | `supervisor.fanOut("topic", data, { to, dataFor, concurrency })` | [Fan-out](./docs/fan-out.md) |
-| Share large buffers or payloads locally with zero copy | `ctx.write("topic", data, { share })` and `actor.use(msg, fn)` | [Shared Memory](./docs/shared-memory.md) |
+| Deliver to a specific actor by handle or address | `supervisor.send(mailer, "topic", data)` or `self.send(msg.from, "reply", data)` | [Addressing](./docs/addressing.md) |
+| Dispatch work across many actors with bounded concurrency | `supervisor.fanOut([a, b], "topic", data, { concurrency })` | [Fan-out](./docs/fan-out.md) |
+| Share large buffers or payloads locally with zero copy | `ctx.write("topic", data, { share })` and `supervisor.use(msg, fn)` / `actor.use(msg, fn)` | [Shared Memory](./docs/shared-memory.md) |
 | Match `Message`, `Result`, or `Option` with one function | `match(value, handlers)` from `@nilejs/future/fp` | [Messaging](./docs/messaging.md) |
 | Run lightweight in-process async tasks with retries | `superPromise` and `superRunner` from `@nilejs/future/fp` | [Tasks](./docs/tasks.md) |
-| Isolate untrusted JS, Python, or `.wasm` with opt-in permissions | `createWasm(source, options)` | [WASM Isolates](./docs/wasm.md) |
-| Run untrusted JS in a dedicated OS process | `createVm(source)` | [Architecture](./docs/architecture.md) |
+| Isolate untrusted JS, Python, or `.wasm` with opt-in permissions | `createIsolate(source, { type: "wasm", ... })` or `createWasm(source, options)` | [WASM Isolates](./docs/wasm.md) |
+| Run untrusted JS in a dedicated OS process | `createIsolate(source, { type: "vm" })` or `createVm(source)` | [Architecture](./docs/architecture.md) |
 | Connect actors across machines over `socket` or `http` | `createCluster(config)` | [Clusters & Transport](./docs/transport.md) |
 | Pass large JSON values across a cluster by reference | `supervisor.data.put(value)` and `ctx.data.get(ref)` | [Data References](./docs/data.md) |
 | Restart crashed actors automatically with backoff | `supervisor.createGroup({ strategy, retry })` | [Supervision](./docs/supervision.md) |
 | Restrict which host services an actor may call | `resources` and `createCapability(...)` | [Resources](./docs/resources.md) & [Capabilities](./docs/capabilities.md) |
 | Run named async computations owned by an actor | `ctx.task(name, executor, options)` | [Tasks](./docs/tasks.md) |
 | Run periodic, delayed, or cron work | `createScheduler()` | [Scheduling](./docs/scheduling.md) |
-| Keep durable actor state across restarts | `createStore({ path })` and `ctx.state` | [Persistence](./docs/persistence.md) |
+| Keep durable actor state across restarts | `createStore("./future.db")` and `ctx.state` | [Persistence](./docs/persistence.md) |
 | Monitor runtime latency, memory pool, and actor counts | `diagnostics` and `getDiagnostics()` | [Diagnostics](./docs/diagnostics.md) |
 
 ## Your first actor
@@ -331,7 +361,7 @@ import { createSignal } from "@nilejs/future/fp";
 await parser.receive("parser.run", { input }, { timeout: 1000 });
 
 // Retry up to 3 times with 150 ms spacing while a named actor restarts
-await supervisor.send("emails.alert", alert, { to: mailer.address, retry: 3, delay: 150 });
+await supervisor.send(mailer, "emails.alert", alert, { retry: 3, delay: 150 });
 
 // Wait until a readiness signal fires before delivering
 const ready = createSignal();
@@ -463,7 +493,7 @@ const loaded = await dashboard.start();
 if (loaded.isOk) println(loaded.value); // { profile: "Ada", unreadAlerts: 4 }
 ```
 
-Use `superPromise` and `superRunner` for cooperative in-process I/O, and reach for Future actors (`spawn`, `createWasm`, `createVm`) when you need thread isolation, hard termination of CPU hangs, supervision teams, or multi-node clusters.
+Use `superPromise` and `superRunner` for cooperative in-process I/O, and reach for Future actors (`createActor`, `supervisor.spawn`, `createIsolate`) when you need thread isolation, hard termination of CPU hangs, warm pools, supervision teams, or multi-node clusters.
 
 ## Performance benchmarks and recommendations
 
@@ -503,44 +533,49 @@ Running 32 concurrent workers uses 112 MB RSS total and releases every OS thread
 
 ### Recommendations by scenario
 
-- **High-frequency short jobs:** Keep a warm pool of long-lived worker actors sized to your CPU cores (317x faster and 43x less CPU than spawning per job).
+- **High-frequency short jobs:** Keep a warm pool of long-lived actors with `{ pool: 4 }` sized to your CPU cores (317x faster and 43x less CPU than spawning per job).
 - **Large local payloads at 64 KB and above:** Use Tier 2 `ctx.write` with `use(msg, (r) => r.raw())`, and size `memory.poolSize` to at least your peak concurrent writers.
-- **Untrusted plugins or Python workloads:** Keep `createWasm` isolates warm and reuse them across messages.
-- **Strict OS memory limits for untrusted JavaScript:** Use `createVm` for an OS process boundary.
+- **Untrusted plugins or Python workloads:** Keep `createIsolate(source, { type: "wasm", pool: true })` sandboxes warm and reuse them across messages.
+- **Strict OS memory limits for untrusted JavaScript:** Use `createIsolate(source, { type: "vm" })` (or `createVm`) for an OS process boundary.
 - **Multi-node agent swarms and frequent fan-out:** Use `socket` transport (5.9x higher fan-out throughput than `http`). Use `http` for simple one-shot cross-node sends.
 - **Durable workflows:** Pair `createStore({ path })` with named actors so saved state resumes across restarts.
 
 ## API at a glance
 
 ```typescript
+// Standalone actor (or persistent sidecar / warm pool)
+const actor = createActor(source, { name, pool, memory, limits });
+
 // Supervisor (coordinator)
 const supervisor = createSupervisor(config);
-const actor = supervisor.spawn(callbackOrFile, { name, cluster, capabilities });
+const managed = supervisor.spawn(source, { name, pool, cluster, capabilities });
 const group = supervisor.createGroup({ strategy, retry, cluster });
-await supervisor.send(msg, data, { to, timeout, retry, delay, defer });
-await supervisor.fanOut(msg, data, { to, dataFor, concurrency });
+await supervisor.send(managed, msg, data, { timeout, retry, delay, defer });
+await supervisor.fanOut([a, b], msg, data, { dataFor, concurrency });
 supervisor.on("msg" | "start" | "exit" | "error", handler);
+supervisor.use(msg, fn);                    // scoped Tier 2 read + automatic release
 await supervisor.data.put(value, { ttlMs });
 supervisor.stop(actorOrAddress);
 await supervisor.shutdown();
 
-// ActorRef (worker handle)
+// ActorRef (actor handle)
 actor.address;
 actor.receive(msg, data?);                  // IN -> sync FutureResult<void>
 await actor.receive(msg, data, policy);     // IN -> Promise<FutureResult<void>> with SendPolicy
-actor.on("msg" | "start" | "exit" | "error", handler); // react -> returns unsubscribe()
+actor.on("msg" | "start" | "exit" | "error" | "busy" | "idle" | "queue", handler);
+actor.stats();                              // { size, busy, idle, queued, maxQueue?, completed, replaced }
 actor.use(msg, fn);                         // scoped Tier 2 read + automatic release
 actor.link(other);
 actor.monitor(other);
 actor.getDiagnostics();
-actor.stop();
+await actor.stop();
 
 // Inside an actor (self, msg, ctx)
 self.send(msg, data?);                      // OUT -> broadcast to on("msg") listeners
-await self.send(msg, data, { to, ...policy }); // OUT -> directed to another actor
+await self.send(target, msg, data?, policy?); // OUT -> directed to another actor
 self.receive(msg, data?);                   // WITHIN -> enqueue on own mailbox
-await ctx.send(msg, data, { to, ...policy });
-await ctx.fanOut(msg, data, { to, dataFor, concurrency });
+await ctx.send(target, msg, data?, policy?);
+await ctx.fanOut([a, b], msg, data?, { dataFor, concurrency });
 await ctx.write(msg, data, { type, share });
 ctx.use(msg, fn);
 ctx.resources.mailer.deliver(args);
@@ -549,16 +584,17 @@ ctx.task(name, executor, options);
 ctx.stopTask(name);
 ctx.state.get(key);
 ctx.data.get(ref);
-await ctx.spawn(callbackOrFile);
+await ctx.spawn(source);
 ctx.match(value, handlers);
 ctx.stop();
 
-// Isolates (VM and WASM)
-const vm = createVm(callbackOrFile);
-const wasm = createWasm(source, { runtime, permissions, files, timeoutMs });
+// Isolates (WASM and VM)
+const wasm = createIsolate(source, { type: "wasm", runtime, permissions, files, pool, timeoutMs });
+const vm = createIsolate(source, { type: "vm", pool }); // or createVm(source, { pool })
 wasm.receive(msg, data?);                   // IN -> sync FutureResult<void>
 await wasm.receive(msg, data, policy);      // IN -> Promise<FutureResult<void>> with SendPolicy
-wasm.on("msg" | "start" | "exit" | "error", handler);
+wasm.on("msg" | "start" | "exit" | "error" | "busy" | "idle" | "queue", handler);
+wasm.stats();
 await wasm.stop();
 ```
 
@@ -568,7 +604,7 @@ For supply-chain security auditing, every runtime dependency installed alongside
 
 | Package | Role in `@nilejs/future` |
 |---|---|
-| `@wasmer/sdk` | Executes sandboxed WebAssembly runtimes inside `createWasm` |
+| `@wasmer/sdk` | Executes sandboxed WebAssembly runtimes inside `createIsolate` / `createWasm` |
 | `slang-ts` | Provides `Result`, `Option`, `safeTry`, `matchAll`, `superPromise`, and `superRunner` |
 | `zod` | Validates resource boundary inputs, outputs, and remote cluster frames |
 | `socket.io` & `socket.io-client` | Persistent WebSocket engine powering the `socket` cluster transport |
@@ -581,6 +617,10 @@ Browse the full index in [docs/README.md](./docs/README.md).
 ## Agent skill
 
 This package ships an AI coding agent skill at `skill/SKILL.md` (`node_modules/@nilejs/future/skill/SKILL.md`).
+
+## Contributors
+
+Thanks to everyone contributing to `@nilejs/future`, including [@GaspardKirira](https://github.com/GaspardKirira) for setting up GitHub Actions CI.
 
 ## License
 

@@ -23,21 +23,21 @@ Routing and supervision calls accept either an `ActorRef` handle or an `ActorAdd
 
 ## Directed sending
 
-Use `fn(msg, data, { to })` from the supervisor or inside an actor:
+Pass the target actor handle or address first with `send(target, msg, data?, policy?)`:
 
 ```typescript
 const greeter = supervisor.spawn(handler, { name: "greeter" });
 
-const sent = await supervisor.send("greet", { text: "hi" }, { to: greeter });
+const sent = await supervisor.send(greeter, "greet", { text: "hi" });
 if (sent.isErr) {
   println(sent.category, sent.error);
 }
 ```
 
-Inside an actor body, use `ctx.send`:
+Inside an actor body, use `self.send` or `ctx.send`:
 
 ```typescript
-const sent = await ctx.send("ping", { n: 1 }, { to: other });
+const sent = await self.send(other, "ping", { n: 1 });
 ```
 
 `send` returns `Promise<FutureResult<void>>`:
@@ -45,21 +45,21 @@ const sent = await ctx.send("ping", { n: 1 }, { to: other });
 - `Ok` confirms the message entered a live actor queue.
 - `Err` carries a human-readable `.error` and a stable `.category`.
 
-Every delivered message carries `msg.from`, the sender's address. Reply by sending back to `{ to: msg.from }`. See [Messaging](./messaging.md).
+Every delivered message carries `msg.from`, the sender's address. Reply by sending back to `msg.from` (`self.send(msg.from, "reply", payload)`). When sending to a remote `{ node, actor }` address from a clustered supervisor or actor, the bound cluster name is inherited automatically. See [Messaging](./messaging.md).
 
 ## Broadcast versus directed delivery
 
-- `self.send(msg, data?)` sends messages out to `on("msg", ...)` listeners, or to a specific target when `{ to }` is passed.
+- `self.send(msg, data?)` broadcasts messages out to `on("msg", ...)` listeners.
+- `self.send(target, msg, data?, policy?)` / `ctx.send(target, msg, data?, policy?)` delivers to one specific actor.
 - `self.receive(msg, data?)` enqueues a message within the actor's own mailbox.
-- `ctx.send(msg, data, { to })` delivers to one specific actor body.
 
-## Supervision by address
+## Supervision by address or handle
 
-`link`, `monitor`, and `supervisor.stop` accept either an actor handle or an address:
+`link`, `monitor`, and `supervisor.stop` accept an actor handle directly (preferred locally) or a serializable `ActorAddress`:
 
 ```typescript
-watcher.monitor(target.address);
-supervisor.stop(target.address);
+watcher.monitor(target);
+supervisor.stop(target);
 ```
 
 ## Error categories

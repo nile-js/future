@@ -16,11 +16,11 @@ import { actorErr, actorFail, actorOk, toFutureError } from "./errors";
 import { runFanOut } from "./fan-out";
 import { createFormatUtils } from "./fmt-utils";
 import { executeWithSendPolicy, hasSendPolicy } from "./send-policy";
-import { hasDangerousCallbackPattern, isFileSource } from "./source-utils";
+import { formatIsolatedRuntimeError, hasDangerousCallbackPattern, isFileSource } from "./source-utils";
 import type {
-  ActorAddress, ActorCallback, ActorContext, ActorRef, ActorSelf, ActorSource,
+  ActorAddress, ActorCallback, ActorContext, ActorRef, ActorSelf, ActorSource, ActorTarget,
   Capability, CapabilityConstraints, CapabilityResultMessage, ChainableReader,
-  ChildSpawnErrorMessage, ChildSpawnedMessage, DataRef, FanOutOptions, FanOutReport,
+  ChildSpawnErrorMessage, ChildSpawnedMessage, DataRef, FanOutOptions, FanOutPolicy, FanOutReport,
   FmtType, FutureError, FutureResult, InboxMessage, Lock, Message,
   RequestResultMessage, SendOptions, SendPolicy, SendResultMessage, StateResultMessage,
   WorkerInitPayload, WorkerSpawnPayload, WriteGrantedMessage, WriteOptions,
@@ -116,21 +116,38 @@ function postToMain(msg: Record<string, unknown>): void {
 // --- ActorSelf ---
 
 /** ActorRef and ActorAddress both name an actor; supervision APIs take either. */
-const toAddress = (target: ActorRef | ActorAddress): ActorAddress =>
+const isActorTarget = (value: unknown): value is ActorTarget =>
+  typeof value === "object"
+  && value !== null
+  && ("address" in value || ("node" in value && "actor" in value));
+
+const toAddress = (target: ActorTarget): ActorAddress =>
   "address" in target ? target.address : target;
 
 function createActorSelf(): ActorSelf {
+  function send(target: ActorTarget, msg: string, data?: unknown, policy?: SendPolicy): Promise<FutureResult<void>>;
   function send(msg: string, data?: unknown): FutureResult<void>;
   function send(msg: string, data: unknown, options: SendOptions): Promise<FutureResult<void>>;
-  function send(msg: string, data?: unknown, options?: SendOptions): FutureResult<void> | Promise<FutureResult<void>> {
-    if (options !== undefined) {
+  function send(
+    first: ActorTarget | string,
+    second?: unknown,
+    third?: unknown,
+    fourth?: SendPolicy,
+  ): FutureResult<void> | Promise<FutureResult<void>> {
+    if (isActorTarget(first)) {
       if (!cachedCtx) {
         return Promise.resolve(actorErr("ACTOR_STOPPED", `Actor ${actorId} is not ready`));
       }
-      return cachedCtx.send(msg, data, options);
+      return cachedCtx.send(first, String(second), third, fourth);
+    }
+    if (third !== undefined) {
+      if (!cachedCtx) {
+        return Promise.resolve(actorErr("ACTOR_STOPPED", `Actor ${actorId} is not ready`));
+      }
+      return cachedCtx.send(first, second, third as SendOptions);
     }
     if (isCancelled) return actorErr("ACTOR_STOPPED", `Actor ${actorId} is stopped`);
-    postToMain({ type: "SEND", msg, data });
+    postToMain({ type: "SEND", msg: first, data: second });
     return actorOk();
   }
 
@@ -297,24 +314,45 @@ function createActorContext(): ActorContext {
     }
   });
 
-  const sendDirected = (
-    msg: string,
-    data: unknown,
-    options: SendOptions,
-  ): Promise<FutureResult<void>> => {
-    if (!options?.to) {
-      return Promise.resolve(actorErr("INVALID_INPUT", "send() requires options.to"));
+  function sendDirected(target: ActorTarget, msg: string, data?: unknown, policy?: SendPolicy): Promise<FutureResult<void>>;
+  function sendDirected(msg: string, data: unknown, options: SendOptions): Promise<FutureResult<void>>;
+  function sendDirected(
+    first: ActorTarget | string,
+    second: unknown,
+    third?: unknown,
+    fourth?: SendPolicy,
+  ): Promise<FutureResult<void>> {
+    let targetInput: ActorTarget | undefined;
+    let msg: string;
+    let data: unknown;
+    let policy: SendPolicy | undefined;
+
+    if (isActorTarget(first)) {
+      targetInput = first;
+      msg = String(second);
+      data = third;
+      policy = fourth;
+    } else {
+      const options = third as SendOptions | undefined;
+      if (!options?.to) {
+        return Promise.resolve(actorErr("INVALID_INPUT", "send() requires a target actor or options.to"));
+      }
+      targetInput = options.to;
+      msg = first;
+      data = second;
+      policy = options;
     }
-    const target = toAddress(options.to);
-    if (!hasSendPolicy(options)) {
+
+    const target = toAddress(targetInput);
+    if (!policy || !hasSendPolicy(policy)) {
       return sendDirectedOnce(target, msg, data);
     }
     return executeWithSendPolicy({
-      policy: options,
-      attempt: () => sendDirectedOnce(target, msg, data, options.timeout),
+      policy,
+      attempt: () => sendDirectedOnce(target, msg, data, policy.timeout),
       timeoutMessage: `Timed out sending to ${target.node}/${target.actor}`,
     });
-  };
+  }
 
   const readFromSab = (msg: Message): ChainableReader | null => {
     if (!msg.handle) return null;
@@ -524,12 +562,29 @@ function createActorContext(): ActorContext {
       },
     },
 
-    fanOut: (msg: string, data: unknown, options: FanOutOptions): Promise<FanOutReport> =>
-      runFanOut({
-        data,
+    fanOut: ((
+      first: readonly ActorTarget[] | string,
+      second: unknown,
+      third?: unknown,
+      fourth?: FanOutPolicy,
+    ): Promise<FanOutReport> => {
+      if (Array.isArray(first)) {
+        const msg = String(second);
+        const options: FanOutOptions = { ...(fourth ?? {}), to: first };
+        return runFanOut({
+          data: third,
+          options,
+          send: (target, payload) => sendDirected(target, msg, payload),
+        });
+      }
+      const msg = first as string;
+      const options = third as FanOutOptions;
+      return runFanOut({
+        data: second,
         options,
-        send: (target, payload) => sendDirected(msg, payload, { to: target }),
-      }),
+        send: (target, payload) => sendDirected(target, msg, payload),
+      });
+    }) as ActorContext["fanOut"],
 
     spawn: (childSource: ActorSource): Promise<ActorRef> =>
       new Promise<ActorRef>((resolve, reject) => {
@@ -598,7 +653,11 @@ function createChildActorRef(childId: string, address: ActorAddress): ActorRef {
     address,
     receive,
     on: throwCtx,
-    stop: () => postToMain({ type: "TERMINATE_CHILD", childId }),
+    stats: () => ({ size: 1, busy: 0, idle: 1, queued: 0, completed: 0, replaced: 0 }),
+    stop: () => {
+      postToMain({ type: "TERMINATE_CHILD", childId });
+      return Promise.resolve();
+    },
     read: throwCtx,
     release: throwCtx,
     use: () => actorFail("INVALID_INPUT", "Shared-memory read on child handles is not available in worker context"),
@@ -750,7 +809,7 @@ async function deliverToCallback(data: unknown, ackId?: string): Promise<void> {
   if (!callback) return;
   try {
     const result = await safeTry(() => callback!(cachedSelf!, data as Message, cachedCtx!));
-    if (result.isErr) postToMain({ type: "ERROR", error: result.error });
+    if (result.isErr) postToMain({ type: "ERROR", error: formatIsolatedRuntimeError(result.error) });
   } finally {
     if (ackId) postToMain({ type: "MSG_DONE", ackId });
   }

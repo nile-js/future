@@ -14,5 +14,5 @@ export default defineConfig({
   clean: true,
   minify: true,
   outExtensions: () => ({ js: ".js", dts: ".d.ts" }),
-  deps: { neverBundle: ["bun:sqlite", "@wasmer/sdk", "@wasmer/sdk/node"] },
+  deps: { neverBundle: ["bun:sqlite", "node:sqlite", "@wasmer/sdk", "@wasmer/sdk/node"] },
 });

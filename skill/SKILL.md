@@ -4,40 +4,43 @@ Use this skill to write correct TypeScript with `@nilejs/future`: its APIs, mess
 
 ## What Future is
 
-High-performance actor runtime and task primitives for Typescript, inspired by Erlang (Bun 1.4.5+):
+High-performance actor runtime and task primitives for Typescript, inspired by Erlang (Bun 1.4.5+ and Node.js 22.5+ / 24+):
 
-- **Worker actors**: `createSupervisor().spawn(callbackOrFile, options?)` - one worker thread per actor, stoppable on demand
-- **Sandboxed WebAssembly isolates**: `createWasm(source, options?)` - JS (default), Python, or compiled `.wasm` binaries with deny-by-default permissions
-- **OS process VMs**: `createVm(callbackOrFile)` - separate subprocess isolation for untrusted JS
+- **Standalone actors**: `createActor(source, options?)` - isolated actor thread without manual supervisor setup; accepts callback, stringified source, or `{ file }`, plus `{ pool }`
+- **Supervised actors**: `createSupervisor().spawn(source, options?)` - managed actors with supervision groups, shared resources, durable state, Tier 2 shared memory, cluster routing, and `{ pool }`
+- **Unified isolates**: `createIsolate(source, { type: "wasm" | "vm", ... })` (defaults to `"wasm"`, also exported as `createWasm` and `createVm`) - locked-down WebAssembly sandboxes (JS, Python, `.wasm`) or OS subprocess VMs, both supporting `{ pool }`
+- **Persistent sidecars & warm pools**: `pool: true` (size 1 sidecar), `pool: N`, or `pool: { size, maxQueue, timeout, recycleAfter }` across all actors and isolates, with `stats()` and `"busy" | "idle" | "queue"` events
 - **Two-tier messaging**: Tier 1 JSON messages + Tier 2 zero-copy shared memory (`ctx.write` + `actor.use` / `ctx.use`)
 - **Supervision**: `createGroup({ strategy, retry })`, `link`, `monitor`, `DOWN` notifications
 - **Clusters**: `createCluster(config)` over `"socket"` or `"http"` transport, plus cluster `data` references
-- **Control & state**: `resources` + `createCapability`, `ctx.task`, `createScheduler`, `createStore` (`ctx.state`)
+- **Control & state**: `resources` + `createCapability`, `ctx.task`, `createScheduler`, `createStore` (`bun:sqlite` / `node:sqlite` backing `ctx.state`)
 - **Functional utilities**: re-exported under `@nilejs/future/fp` (and root `@nilejs/future`) - `match`, `matchAll`, `Ok`, `Err`, `option`, `safeTry`, `superPromise`, `superRunner`, `println`, etc.
 
 Import actors from `@nilejs/future` and FP helpers from `@nilejs/future/fp`:
 
 ```ts
-import { createSupervisor, createVm, createWasm, createCluster } from "@nilejs/future";
+import { createActor, createIsolate, createSupervisor, createCluster } from "@nilejs/future";
 import { match, matchAll, Ok, Err, println } from "@nilejs/future/fp";
 ```
 
 ## Core messaging contract
 
-Three verbs, zero inversion: `receive` (deliver within), `send` (send out to others), and `on` (react to `"msg" | "start" | "exit" | "error"` events).
+Three verbs, zero inversion: `receive` (deliver within), `send` (send out to others), and `on` (react to `"msg" | "start" | "exit" | "error" | "busy" | "idle" | "queue"` events).
 
 - `actor.receive(msg, data?)`: deliver INTO an actor -> returns `FutureResult<void>` immediately
-- `actor.receive(msg, data, { timeout?, retry?, delay?, defer? })`: deliver with a `SendPolicy` -> returns `Promise<FutureResult<void>>` (stops hung actors on `timeout` and returns `SEND_TIMEOUT`)
-- `actor.on("msg" | "start" | "exit" | "error", fn)`: react to actor events -> returns unsubscribe `() => void`
+- `actor.receive(msg, data, { timeout?, retry?, delay?, defer? })`: deliver with a `SendPolicy` -> returns `Promise<FutureResult<void>>` (stops hung actors or auto-replaces hung pool slots on `timeout` and returns `SEND_TIMEOUT`)
+- `actor.on("msg" | "start" | "exit" | "error" | "busy" | "idle" | "queue", fn)`: react to actor and pool events -> returns unsubscribe `() => void`
+- `actor.stats()`: returns `{ size, busy, idle, queued, maxQueue?, completed, replaced }`
 - `supervisor.on("msg" | "start" | "exit" | "error", fn)`: react to events from all actors on the supervisor -> returns `() => void`
-- `actor.stop()`: stop immediately and reclaim resources
+- `actor.stop()`: returns `Promise<void>`, stops immediately and reclaims resources (uniform with `isolate.stop()`, `vm.stop()`, `wasm.stop()`)
 - `self.receive(msg, data?)`: inside an actor, enqueue a message within its own mailbox -> `FutureResult<void>`
 - `self.send(msg, data?)`: inside an actor, broadcast OUT to `on("msg")` listeners -> `FutureResult<void>`
-- `self.send(msg, data, { to, ...policy })` / `ctx.send(msg, data, { to, ...policy })`: inside an actor, directed delivery OUT to another actor -> `Promise<FutureResult<void>>`
-- `supervisor.send(msg, data, { to, ...policy })`: main-thread directed delivery -> `Promise<FutureResult<void>>`
-- `supervisor.fanOut(msg, data, { to, dataFor?, concurrency? })`: reactive multi-target dispatch -> `Promise<FanOutReport>`
+- `self.send(target, msg, data?, policy?)` / `ctx.send(target, msg, data?, policy?)`: inside an actor, directed delivery OUT to another actor (pass full instances locally like `mailer`, or `{ node, actor }` remotely; bound cluster is inherited automatically) -> `Promise<FutureResult<void>>`
+- `supervisor.send(target, msg, data?, policy?)`: main-thread directed delivery -> `Promise<FutureResult<void>>`
+- `supervisor.fanOut(targets, msg, data?, { dataFor?, concurrency? })`: reactive multi-target dispatch -> `Promise<FanOutReport>`
+- `supervisor.use(msg, fn)`: scoped Tier 2 shared-memory read directly from `supervisor.on("msg", ...)` -> `FutureResult<R>`
 
-`createVm` and `createWasm` expose the exact same handle: `receive(msg, data?, policy?)`, `on("msg" | "start" | "exit" | "error", fn)`, `stop()`. For lightweight in-process async work without spawning a worker thread, import `superPromise` and `superRunner` from `@nilejs/future/fp`.
+`createActor`, `createIsolate`, `createVm`, and `createWasm` expose the exact same handle: `receive(msg, data?, policy?)`, `on("msg" | "start" | "exit" | "error" | "busy" | "idle" | "queue", fn)`, `stats()`, `stop()`. For lightweight in-process async work without spawning a worker thread, import `superPromise` and `superRunner` from `@nilejs/future/fp`.
 
 ### One actor example
 
@@ -155,14 +158,14 @@ const rows = actor.use(msg, (reader) => (reader.json() as ReportPayload).rows);
 
 Share policies: `"owner"` (default), `"group"`, `"linked"`, or `readonly ActorId[]`.
 
-## Isolates (`createVm`, `createWasm`) & `{ file }` sources
+## Isolates (`createIsolate`, `createVm`, `createWasm`), pools & `{ file }` sources
 
-All three runtimes accept `{ file: "./path" }` in place of inline code:
+All actors and isolates accept an inline callback, a stringified handler source, or `{ file: "./path" }`, plus optional `{ pool }`:
 
 ```ts
-const actor = supervisor.spawn({ file: "./workers/job.ts" });
-const vm = createVm({ file: "./workers/untrusted.ts" });
-const py = createWasm({ file: "./workers/stats.py" }); // infers runtime: "python"
+const actor = createActor({ file: "./workers/job.ts" }, { pool: 4 });
+const vm = createIsolate({ file: "./workers/untrusted.ts" }, { type: "vm", pool: true });
+const py = createIsolate({ file: "./workers/stats.py" }, { type: "wasm" }); // infers runtime: "python"
 ```
 
 WASM permissions are deny-by-default:
@@ -188,13 +191,13 @@ Python guest handlers define `def on_message(self, msg, ctx):` and call `self.se
 
 ## Clusters, supervision, resources, tasks, scheduling, persistence
 
-- **Clusters**: `createCluster({ name, transport: { type: "socket" | "http", listen, peers }, auth: { secret } })` (secret >= 16 bytes). Bind via `createSupervisor({ node, cluster })`.
+- **Clusters**: `createCluster({ name, transport: "socket" | "http", listen, peers, secret })` (secret >= 16 bytes; nested `transport` / `auth` also accepted). Bind via `createSupervisor({ node, cluster })`; remote `{ node, actor }` targets inherit the bound cluster automatically.
 - **Supervision**: `supervisor.createGroup({ strategy: "one-for-one" | "one-for-all" | "rest-for-one", retry })`, `actor.link(other)`, `actor.monitor(other)`, `actor.on("exit", ...)`, `actor.on("error", ...)`, `group.stopAll()`, `supervisor.stop(target)`.
-- **Resources & capabilities**: declare `resources` on `createSupervisor` (internal `release()` hooks run on `supervisor.shutdown()` after actors stop); enable `capabilities: { enforce: true }` and pass `createCapability({ resource, methods, maxUses, expiresAt })` at spawn. Share/transfer/extend via `ctx.capabilities`.
+- **Resources & capabilities**: declare `resources` on `createSupervisor` as plain functions (`get: (args) => ...`) or `{ input?, output?, handler }` (optional Zod v4 schemas; `release()` hooks run on `supervisor.shutdown()` after actors stop); enable `capabilities: { enforce: true }` and pass `createCapability({ resource, methods, maxUses, expiresAt })` at spawn. Share/transfer/extend via `ctx.capabilities`.
 - **Tasks**: `ctx.task(name, (signal) => ..., { timeout, retry })` emits `"task-settled"` to `actor.on("msg", ...)` listeners; cancel with `ctx.stopTask(name)`.
 - **Data refs**: `supervisor.data.put(value, { ttlMs })` / `ctx.data.get(ref)` (requires a cluster).
-- **Scheduling**: `createScheduler()` -> `every(ms, fn)`, `at(when, fn)`, `cron(expr, fn, { timezone })`, `stop()`.
-- **Persistence**: `createStore({ path })` -> `createSupervisor({ node, store })` -> `ctx.state.get/set/delete/keys` (returns `FutureResult`).
+- **Scheduling**: `createScheduler()` -> `every(msOrDuration, fn)` (e.g. `"5s"`, `"1m"`, or ms), `at(when, fn)`, `cron(expr, fn, { timezone })`, `stop()`.
+- **Persistence**: `createStore("./future.db")` (or `{ path }`) -> `createSupervisor({ node, store })` -> `ctx.state.get/set/delete/keys` (returns `FutureResult`).
 
 ## Conventions agents should follow
 

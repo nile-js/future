@@ -4,13 +4,29 @@ How Future runs worker actors, WASM isolates, VM processes, shared memory pools,
 
 ## Execution model
 
-An actor is a mailbox-driven unit of execution with its own address, lifecycle, and supervision record. Pass an inline callback or `{ file: "./handler.ts" }` to declare its body.
+An actor is a mailbox-driven unit of execution with its own address, lifecycle, and supervision record. Pass an inline callback, a stringified handler source, or `{ file: "./handler.ts" }` to declare its body.
 
-- **Worker actors (`supervisor.spawn`):** every supervisor actor runs in its own worker thread. Inline callbacks are serialized into `src/future/worker-bootstrap.ts`; file sources import their default handler directly.
-- **WASM isolates (`createWasm`):** runs JavaScript (default), Python, or compiled WASI/WASIX `.wasm` binaries inside a sandboxed WebAssembly isolate with deny-by-default permissions and framed JSON messaging over stdio.
-- **OS process VMs (`createVm`):** runs untrusted JavaScript in a dedicated subprocess through `src/future/vm-bootstrap.ts` for hard OS memory and crash boundaries.
+- **Standalone actors (`createActor`):** runs a single isolated actor thread without creating a supervisor manually. Ideal for isolated work or a persistent background sidecar (`{ pool: true }`) or warm pool (`{ pool: 4 }`).
+- **Supervised actors (`supervisor.spawn`):** every supervisor actor runs in its own worker thread with supervision groups, shared resources, durable state, Tier 2 shared memory, and cluster routing. Inline callbacks and strings are evaluated inside `src/future/worker-bootstrap.ts`; file sources import their default handler directly.
+- **Unified isolates (`createIsolate`):**
+  - `type: "wasm"` (default, also exported as `createWasm`): runs JavaScript, Python, or compiled WASI/WASIX `.wasm` binaries inside a sandboxed WebAssembly isolate with deny-by-default permissions and framed JSON messaging over stdio.
+  - `type: "vm"` (also exported as `createVm`): runs untrusted JavaScript in a dedicated OS subprocess through `src/future/vm-bootstrap.ts` (`Bun.spawn` on Bun, `node:child_process` `fork()` on Node.js) for hard OS memory and crash boundaries.
 
-An actor's isolation level is fixed at creation; choosing a stricter boundary means creating it with `createWasm` or `createVm`.
+### Persistent sidecars and warm pools (`pool`)
+
+Pass `pool` to `createActor`, `supervisor.spawn`, `group.spawn`, `createIsolate`, `createVm`, or `createWasm`:
+
+- `pool: true`: keeps 1 warm persistent instance (sidecar) with FIFO queueing and automatic replacement on crash or timeout.
+- `pool: N`: keeps `N` warm instances and distributes incoming work across free slots.
+- `pool: { size, maxQueue, timeout, recycleAfter }`: customizes concurrency (`size`), queue bound (`maxQueue`, failing fast with `POOL_EXHAUSTED`), default per-job `timeout`, and periodic rotation after `recycleAfter` completed jobs.
+
+Every actor and isolate exposes `stats()` (`{ size, busy, idle, queued, maxQueue?, completed, replaced }`) and `"busy"`, `"idle"`, and `"queue"` events on `on()`. Named pooled actors on a supervisor automatically load-balance local and remote `send(..., { to })` deliveries across their warm slots.
+
+An actor's isolation level is fixed at creation; choosing a stricter boundary means creating it with `createIsolate(source, { type: "wasm" })` or `createIsolate(source, { type: "vm" })`.
+
+### Runtime support
+
+`@nilejs/future` runs on both **Bun 1.4.5+** and **Node.js 22.5+** (Node.js 24+ recommended). Built-in SQLite (`bun:sqlite` or `node:sqlite`), worker threads (`node:worker_threads`), child processes (`Bun.spawn` or `node:child_process` `fork()`), and HTTP/Socket cluster transports work across both runtimes with no native build steps.
 
 ### Actor caps
 

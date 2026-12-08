@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { Ok, safeTry } from "slang-ts";
-import { hasDangerousCallbackPattern, isFileSource } from "./source-utils";
+import { hasDangerousCallbackPattern, isFileSource, sanitizeNodeExecArgv } from "./source-utils";
 import { createMemoryPool } from "./memory-pool";
 import { createPubSub, createMessageChannel } from "./pubsub";
 import { createResourceManager } from "./resource-manager";
@@ -15,6 +16,8 @@ import { DEFAULT_REQUEST_TIMEOUT_MS, clampRequestTimeout } from "./envelope";
 import { runFanOut } from "./fan-out";
 import { capabilityMatches, capabilityUsable, extendCapability } from "./capability";
 import { resolveMaxActors } from "./limits";
+import { createPoolRunner, resolvePoolConfig } from "./pool-runner";
+import type { PoolSlotHandle } from "./pool-runner";
 import { executeWithSendPolicy, hasSendPolicy } from "./send-policy";
 import type {
   ActorAddress,
@@ -31,6 +34,7 @@ import type {
   ActorRef,
   ActorSource,
   ActorStartEvent,
+  ActorTarget,
   BoxEntry,
   Capability,
   CapabilityConstraints,
@@ -45,6 +49,7 @@ import type {
   DataOptions,
   DataRef,
   FanOutOptions,
+  FanOutPolicy,
   FanOutReport,
   FmtType,
   FutureError,
@@ -188,7 +193,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   }
 
   const bootstrapExtension = import.meta.url.endsWith(".ts") ? "ts" : "js";
-  const workerPath = new URL(`./worker-bootstrap.${bootstrapExtension}`, import.meta.url).pathname;
+  const workerPath = fileURLToPath(new URL(`./worker-bootstrap.${bootstrapExtension}`, import.meta.url));
 
   // ============================================================================
   // BoxEntry[] — supervisor-side state tracking (replaces SAB state board)
@@ -678,11 +683,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     return sent.isErr ? actorErr("DELIVERY_FAILED", sent.error) : actorOk();
   }
 
-  /** Deliver a Tier 1 message and await worker handler completion (used when `SendPolicy.timeout` is set). */
+  /** Deliver a Tier 1 message and await worker handler completion. */
   function deliverToActorWithCompletion(
     targetId: ActorId,
     message: Message,
-    signal: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<FutureResult<void>> {
     const target = actors.get(targetId);
     if (!target || target.terminated) {
@@ -699,22 +704,26 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         pendingMessageAcks.delete(ackId);
         resolve(actorErr("SEND_TIMEOUT", `Actor did not finish processing: ${message.msg}`));
       };
-      signal.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
       pendingMessageAcks.set(ackId, {
         actorId: targetId,
         resolve: (result) => {
-          signal.removeEventListener("abort", onAbort);
+          signal?.removeEventListener("abort", onAbort);
           resolve(result);
         },
       });
       const sent = safeTry(() => channel.send({ type: "MSG", data: message, ackId } as MainToWorkerMessage));
       if (sent.isErr) {
-        signal.removeEventListener("abort", onAbort);
+        signal?.removeEventListener("abort", onAbort);
         pendingMessageAcks.delete(ackId);
         resolve(actorErr("DELIVERY_FAILED", sent.error));
       }
     });
   }
+
+  type PooledDeliverer = (msg: string, data: unknown, from: ActorAddress, signal?: AbortSignal) => Promise<FutureResult<void>>;
+  const pooledDeliverers = new Map<string, PooledDeliverer>();
+  const pooledStops = new Map<string, () => Promise<void>>();
 
   /** Bind (once) and retain a cluster for this supervisor. */
   function bindCluster(cluster: Cluster | undefined): ClusterRuntime | undefined {
@@ -732,10 +741,30 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   /** Inbound cluster envelope -> node-local actor delivery. */
   function handleRemoteEnvelope(envelope: RemoteEnvelope): void {
     if (envelope.to.node !== nodeId) return;
-    const targetId = addressToId.get(addressKey(envelope.to));
+    const key = addressKey(envelope.to);
+    const poolDeliver = pooledDeliverers.get(key);
+    if (poolDeliver) {
+      void poolDeliver(envelope.msg, envelope.data, envelope.from);
+      return;
+    }
+    const targetId = addressToId.get(key);
     if (!targetId) return;
     deliverToActor(targetId, { msg: envelope.msg, data: envelope.data, from: envelope.from });
   }
+
+  const isActorTarget = (value: unknown): value is ActorTarget =>
+    typeof value === "object"
+    && value !== null
+    && ("address" in value || ("node" in value && "actor" in value));
+
+  const resolveClusterTarget = (target: ActorAddress, defaultCluster?: string): ActorAddress => {
+    if (target.cluster !== undefined || defaultCluster === undefined) return target;
+    if (target.node === nodeId) {
+      const rawKey = addressKey(target);
+      if (addressToId.has(rawKey) || pooledDeliverers.has(rawKey)) return target;
+    }
+    return { ...target, cluster: defaultCluster };
+  };
 
   /** Route a directed message from `from` to `to`. */
   async function routeSend(
@@ -753,7 +782,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     }
 
     if (to.node === nodeId) {
-      const targetId = addressToId.get(addressKey(to));
+      const key = addressKey(to);
+      const poolDeliver = pooledDeliverers.get(key);
+      if (poolDeliver) {
+        return poolDeliver(msg, data, from, completionSignal);
+      }
+      const targetId = addressToId.get(key);
       if (!targetId) {
         return actorErr("UNKNOWN_ADDRESS", `Unknown actor address: ${to.node}/${to.actor}`);
       }
@@ -1046,8 +1080,8 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       diagCollector.recordAuthorizationEvent(true);
     }
 
-    // Deliver to main-thread subscribers directly (no worker channel needed)
-    if (mainThreadReader && state.subscribers.size > 0) {
+    // Deliver to main-thread actor and supervisor subscribers directly (no worker channel needed)
+    if (mainThreadReader) {
       const message: Message = {
         msg: entry.msg,
         type: entry.type,
@@ -1057,6 +1091,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
       for (const fn of state.subscribers) {
         fn(message);
       }
+      pubSub.publish(message);
       diagCollector.recordAuthorizationEvent(true);
     }
 
@@ -1145,6 +1180,8 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
   // Channel lookup for delivering INBOX messages
   const actorChannels = new Map<ActorId, ReturnType<typeof createMessageChannel>>();
+  const pendingTerminations = new Set<Promise<unknown>>();
+  let shuttingDown = false;
 
   function getChannelForActor(actorId: ActorId): ReturnType<typeof createMessageChannel> | undefined {
     return actorChannels.get(actorId);
@@ -1232,19 +1269,20 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         return;
       }
       checkLeases();
+      const targetAddr = resolveClusterTarget(request.to, sender.address.cluster);
       const result = request.timeoutMs !== undefined
         ? await executeWithSendPolicy({
             policy: { timeout: request.timeoutMs },
-            attempt: (signal) => routeSend(sender.address, request.to, request.msg, request.data, signal),
+            attempt: (signal) => routeSend(sender.address, targetAddr, request.msg, request.data, signal),
             onTimeout: () => {
-              if (request.to.node === nodeId) {
-                const targetId = addressToId.get(addressKey(request.to));
-                if (targetId) terminateActor(targetId, "message_timeout");
+              if (targetAddr.node === nodeId) {
+                const targetId = addressToId.get(addressKey(targetAddr));
+                if (targetId) void terminateActor(targetId, "message_timeout");
               }
             },
-            timeoutMessage: `Target ${request.to.node}/${request.to.actor} did not finish within ${request.timeoutMs} ms`,
+            timeoutMessage: `Target ${targetAddr.node}/${targetAddr.actor} did not finish within ${request.timeoutMs} ms`,
           })
-        : await routeSend(sender.address, request.to, request.msg, request.data);
+        : await routeSend(sender.address, targetAddr, request.msg, request.data);
       if (result.isOk) {
         channel.send({ type: "SEND_RESULT", requestId: request.requestId } as MainToWorkerMessage);
       } else {
@@ -1428,6 +1466,9 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   }
 
   function spawnActor(source: ActorSource, options?: ActorConfig): ActorRef {
+    if (shuttingDown) {
+      throw new Error("Supervisor has shut down");
+    }
     const resolvedFile = isFileSource(source) ? resolve(source.file) : undefined;
     if (resolvedFile && !existsSync(resolvedFile)) {
       throw new Error(`Actor source file not found: ${resolvedFile}`);
@@ -1450,6 +1491,7 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     registerCapabilities(actorId, options?.capabilities);
     const worker = new Worker(workerPath, {
       workerData: { sab: memoryPool.sab },
+      execArgv: sanitizeNodeExecArgv(process.execArgv),
       resourceLimits: {
         maxOldGenerationSizeMb: config.resourceLimits?.maxOldGenerationSizeMb ?? 128,
         maxYoungGenerationSizeMb: config.resourceLimits?.maxYoungGenerationSizeMb ?? 8,
@@ -1462,11 +1504,16 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     actorChannels.set(actorId, channel);
 
     // Send INIT
+    const callbackSource = resolvedFile
+      ? undefined
+      : typeof source === "string"
+        ? source
+        : (source as ActorCallback).toString();
     channel.send({
       type: "INIT",
       ...(resolvedFile
         ? { file: resolvedFile }
-        : { callback: (source as ActorCallback).toString() }),
+        : { callback: callbackSource }),
       config: {
         // Resolve boxSize to bytes — workers must not re-parse the raw config
         // (Number("1mb") === NaN silently breaks box offsets)
@@ -1566,9 +1613,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
           state.exitListeners.add(handler);
           return () => state.exitListeners.delete(handler);
         }
-        const handler = fn as (payload: ActorErrorEvent) => void;
-        state.errorListeners.add(handler);
-        return () => state.errorListeners.delete(handler);
+        if (event === "error") {
+          const handler = fn as (payload: ActorErrorEvent) => void;
+          state.errorListeners.add(handler);
+          return () => state.errorListeners.delete(handler);
+        }
+        return () => {};
       },
       stopActor: () => terminateActor(actorId),
       readFromBox: (msg: Message): ChainableReader | null => {
@@ -1590,11 +1640,114 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     });
   }
 
-  function terminateActor(target: ActorId | ActorAddress, reason?: string): void {
+  function spawnPooledActor(source: ActorSource, options: ActorConfig): ActorRef {
+    if (shuttingDown) {
+      throw new Error("Supervisor has shut down");
+    }
+    if (!options.pool) {
+      return spawnActor(source, options);
+    }
+    const poolConfig = resolvePoolConfig(options.pool);
+    let userActors = 0;
+    for (const actor of actors.values()) {
+      if (!actor.config.internal) userActors++;
+    }
+    if (userActors + poolConfig.size > maxActors) {
+      throw new Error(`Max actors limit reached: ${maxActors} (requested pool size ${poolConfig.size})`);
+    }
+
+    bindCluster(options.cluster);
+
+    const poolId = generateId("actor-pool");
+    const actorName = options.name ?? poolId;
+    const address: ActorAddress = options.cluster
+      ? { cluster: options.cluster.name, node: nodeId, actor: actorName }
+      : { node: nodeId, actor: actorName };
+    const addrKey = addressKey(address);
+    if (addressToId.has(addrKey) || pooledDeliverers.has(addrKey)) {
+      throw new Error(`Actor name already in use: ${actorName}`);
+    }
+
+    const defaultFrom: ActorAddress = address.cluster
+      ? { cluster: address.cluster, node: nodeId, actor: MAIN_THREAD }
+      : MAIN_THREAD_ADDRESS;
+    const { pool: _pool, name: _name, ...slotOptions } = options;
+
+    const runner = createPoolRunner<Message, ActorStartEvent, ActorExitEvent, ActorErrorEvent>({
+      config: poolConfig,
+      closedCategory: "ACTOR_STOPPED",
+      closedMessage: `Actor pool ${actorName} is stopped`,
+      spawnSlot: (): PoolSlotHandle<Message, ActorStartEvent, ActorExitEvent, ActorErrorEvent> => {
+        const slot = spawnActor(source, slotOptions);
+        return {
+          runJob: (msg, data, timeoutMs, fromOverride) => {
+            checkLeases();
+            const from = (fromOverride as ActorAddress | undefined) ?? defaultFrom;
+            if (timeoutMs === undefined) {
+              return deliverToActorWithCompletion(slot.id, { msg, data, from });
+            }
+            return executeWithSendPolicy({
+              policy: { timeout: timeoutMs },
+              attempt: (signal) => deliverToActorWithCompletion(slot.id, { msg, data, from }, signal),
+              onTimeout: () => terminateActor(slot.id, "message_timeout"),
+              timeoutMessage: `Actor ${actorName} did not finish processing within ${timeoutMs} ms`,
+            });
+          },
+          onMsg: (fn) => slot.on("msg", fn),
+          onStart: (fn) => slot.on("start", (ev) => fn({ ...ev, id: poolId, address })),
+          onExit: (fn) => slot.on("exit", fn),
+          onError: (fn) => slot.on("error", (ev) => fn({ ...ev, id: poolId, address })),
+          stop: () => terminateActor(slot.id, "shutdown"),
+        };
+      },
+      makeExitEvent: (reason) => ({ id: poolId, address, reason, exitedAt: Date.now() }),
+    });
+
+    pooledDeliverers.set(addrKey, (msg, data, from) => runner.dispatch(msg, data, undefined, from));
+
+    const stopPool = async (): Promise<void> => {
+      pooledDeliverers.delete(addrKey);
+      pooledStops.delete(addrKey);
+      await runner.stop();
+    };
+    pooledStops.set(addrKey, stopPool);
+
+    const read = (msg: Message): ChainableReader | null => readReadyBox(msg, options.name);
+    const release = (handle: Lock): void => {
+      const entry = boxEntries[handle.boxIndex];
+      if (!entry || entry.epoch !== handle.epoch) return;
+      entry.refCount = Math.max(0, entry.refCount - 1);
+      diagCollector.recordRefCount(handle.boxIndex, entry.refCount);
+      if (entry.refCount <= 0) {
+        resetBoxEntry(handle.boxIndex);
+        serveWriteQueue();
+      }
+    };
+    const use = <R>(msg: Message, fn: (reader: ChainableReader) => R): FutureResult<R> =>
+      useSharedBox({ msg, read, release, fn });
+
+    return Object.freeze({
+      id: poolId,
+      address,
+      receive: runner.receive,
+      on: <K extends ActorEventName>(event: K, fn: (payload: ActorEventMap[K]) => void) =>
+        runner.on(event, fn as (payload: unknown) => void),
+      stats: runner.stats,
+      stop: stopPool,
+      read,
+      release,
+      use,
+      getDiagnostics: () => actorFail<ActorDiagnostics>("INVALID_INPUT", "Use actor.stats() for pooled actor metrics"),
+      link: () => {},
+      monitor: () => {},
+    });
+  }
+
+  function terminateActor(target: ActorId | ActorAddress, reason?: string): Promise<void> {
     const actorId = resolveTargetId(target);
-    if (actorId === undefined) return;
+    if (actorId === undefined) return Promise.resolve();
     const state = actors.get(actorId);
-    if (!state || state.terminated) return;
+    if (!state || state.terminated) return Promise.resolve();
 
     state.terminated = true;
     state.terminationReason = reason;
@@ -1642,9 +1795,20 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
 
     serveWriteQueue();
 
-    // Kill the worker. Worker-owned tasks die with it.
-    state.worker?.terminate();
+    // Kill the worker and dispose its message channel. Worker-owned tasks die with it.
+    const channel = actorChannels.get(actorId);
     actorChannels.delete(actorId);
+    channel?.dispose();
+    let terminationPromise: Promise<void> = Promise.resolve();
+    if (state.worker) {
+      state.worker.unref();
+      const term = Promise.resolve(state.worker.terminate())
+        .then(() => undefined)
+        .catch(() => undefined)
+        .finally(() => pendingTerminations.delete(term));
+      pendingTerminations.add(term);
+      terminationPromise = term;
+    }
 
     // Fail pending requests that involve this actor (no hang, no leak)
     for (const [requestId, pending] of [...outboundRequests]) {
@@ -1696,9 +1860,11 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     actors.delete(actorId);
 
     // Notify group manager
-    if (reason !== undefined && reason !== "shutdown") {
+    if (!shuttingDown && reason !== undefined && reason !== "shutdown") {
       groupManager.handleActorFailure(actorId, reason).catch(() => {});
     }
+
+    return terminationPromise;
   }
 
   // ============================================================================
@@ -1760,6 +1926,8 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
     const use = <R>(msg: Message, fn: (reader: ChainableReader) => R): FutureResult<R> =>
       useSharedBox({ msg, read, release, fn });
 
+    const groupPooledStops = new Set<() => Promise<void>>();
+
     return {
       id: groupState.id,
       spawn: (source, options) => {
@@ -1767,11 +1935,20 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
           ...options,
           cluster: options?.cluster ?? groupConfig.cluster ?? config.cluster,
         };
+        if (resolved.pool) {
+          const pooled = spawnPooledActor(source, resolved);
+          groupPooledStops.add(pooled.stop);
+          return pooled;
+        }
         const actor = spawnActor(source, resolved);
         groupManager.registerActor(groupState.id, actor.id, source, resolved);
         return actor;
       },
       stopAll: () => {
+        for (const stopPool of [...groupPooledStops]) {
+          void stopPool();
+        }
+        groupPooledStops.clear();
         for (const actorId of [...groupState.actorIds]) terminateActor(actorId);
         groupManager.destroyGroup(groupState.id);
       },
@@ -1816,63 +1993,144 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
   // Supervisor object
   // ============================================================================
 
+  const supervisorRead = (msg: Message): ChainableReader | null => readReadyBox(msg, undefined);
+  const supervisorRelease = (handle: Lock): void => {
+    const entry = boxEntries[handle.boxIndex];
+    if (!entry || entry.epoch !== handle.epoch) return;
+    entry.refCount = Math.max(0, entry.refCount - 1);
+    diagCollector.recordRefCount(handle.boxIndex, entry.refCount);
+    if (entry.refCount <= 0) {
+      resetBoxEntry(handle.boxIndex);
+      serveWriteQueue();
+    }
+  };
+
+  function supervisorSend(target: ActorTarget, msg: string, data?: unknown, policy?: SendPolicy): Promise<FutureResult<void>>;
+  function supervisorSend(msg: string, data: unknown, options: SendOptions): Promise<FutureResult<void>>;
+  async function supervisorSend(
+    first: ActorTarget | string,
+    second: unknown,
+    third?: unknown,
+    fourth?: SendPolicy,
+  ): Promise<FutureResult<void>> {
+    checkLeases();
+    let targetInput: ActorTarget | undefined;
+    let msg: string;
+    let data: unknown;
+    let policy: SendPolicy | undefined;
+
+    if (isActorTarget(first)) {
+      targetInput = first;
+      msg = String(second);
+      data = third;
+      policy = fourth;
+    } else {
+      const options = third as SendOptions | undefined;
+      if (!options?.to) {
+        return actorErr("INVALID_INPUT", "send() requires a target actor or options.to");
+      }
+      targetInput = options.to;
+      msg = first;
+      data = second;
+      policy = options;
+    }
+
+    const target = resolveClusterTarget(toAddress(targetInput), config.cluster?.name);
+    const from: ActorAddress = target.cluster
+      ? { cluster: target.cluster, node: nodeId, actor: MAIN_THREAD }
+      : MAIN_THREAD_ADDRESS;
+    if (!policy || !hasSendPolicy(policy)) {
+      return routeSend(from, target, msg, data);
+    }
+    return executeWithSendPolicy({
+      policy,
+      attempt: (signal) => routeSend(from, target, msg, data, policy.timeout !== undefined ? signal : undefined),
+      onTimeout: () => {
+        if (target.node === nodeId) {
+          const targetId = addressToId.get(addressKey(target));
+          if (targetId) void terminateActor(targetId, "message_timeout");
+        }
+      },
+      timeoutMessage: `Target ${target.node}/${target.actor} did not finish within ${policy.timeout} ms`,
+    });
+  }
+
+  function supervisorFanOut(targets: readonly ActorTarget[], msg: string, data?: unknown, options?: FanOutPolicy): Promise<FanOutReport>;
+  function supervisorFanOut(msg: string, data: unknown, options: FanOutOptions): Promise<FanOutReport>;
+  function supervisorFanOut(
+    first: readonly ActorTarget[] | string,
+    second: unknown,
+    third?: unknown,
+    fourth?: FanOutPolicy,
+  ): Promise<FanOutReport> {
+    const isTargetsFirst = Array.isArray(first);
+    const msg = isTargetsFirst ? String(second) : (first as string);
+    const data = isTargetsFirst ? third : second;
+    const options: FanOutOptions = isTargetsFirst
+      ? { ...(fourth ?? {}), to: first }
+      : (third as FanOutOptions);
+
+    return runFanOut({
+      data,
+      options,
+      send: (target, payload) => {
+        checkLeases();
+        const targetAddress = resolveClusterTarget(toAddress(target), config.cluster?.name);
+        const from: ActorAddress = targetAddress.cluster
+          ? { cluster: targetAddress.cluster, node: nodeId, actor: MAIN_THREAD }
+          : MAIN_THREAD_ADDRESS;
+        return routeSend(from, targetAddress, msg, payload);
+      },
+    });
+  }
+
   return Object.freeze({
     id,
     node: nodeId,
     spawn: (source: ActorSource, options?: ActorConfig) => {
       const resolved: ActorConfig = { ...options, cluster: options?.cluster ?? config.cluster };
+      if (resolved.pool) {
+        return spawnPooledActor(source, resolved);
+      }
       const actor = spawnActor(source, resolved);
       groupManager.registerActor(rootGroupState.id, actor.id, source, resolved);
       return actor;
     },
-    send: async (msg: string, data: unknown, options: SendOptions) => {
-      checkLeases();
-      if (!options?.to) {
-        return actorErr("INVALID_INPUT", "send() requires options.to");
-      }
-      const target = toAddress(options.to);
-      const from: ActorAddress = target.cluster
-        ? { cluster: target.cluster, node: nodeId, actor: MAIN_THREAD }
-        : MAIN_THREAD_ADDRESS;
-      if (!hasSendPolicy(options)) {
-        return routeSend(from, target, msg, data);
-      }
-      return executeWithSendPolicy({
-        policy: options,
-        attempt: (signal) => routeSend(from, target, msg, data, options.timeout !== undefined ? signal : undefined),
-        onTimeout: () => {
-          if (target.node === nodeId) {
-            const targetId = addressToId.get(addressKey(target));
-            if (targetId) terminateActor(targetId, "message_timeout");
-          }
-        },
-        timeoutMessage: `Target ${target.node}/${target.actor} did not finish within ${options.timeout} ms`,
-      });
-    },
+    send: supervisorSend,
     data: createDataNamespace(MAIN_DATA_ADDRESS),
-    fanOut: (msg: string, data: unknown, options: FanOutOptions): Promise<FanOutReport> =>
-      runFanOut({
-        data,
-        options,
-        send: (target, payload) => {
-          checkLeases();
-          const targetAddress = toAddress(target);
-          const from: ActorAddress = targetAddress.cluster
-            ? { cluster: targetAddress.cluster, node: nodeId, actor: MAIN_THREAD }
-            : MAIN_THREAD_ADDRESS;
-          return routeSend(from, targetAddress, msg, payload);
-        },
-      }),
+    fanOut: supervisorFanOut,
+    use: <R>(msg: Message, fn: (reader: ChainableReader) => R): FutureResult<R> =>
+      useSharedBox({ msg, read: supervisorRead, release: supervisorRelease, fn }),
     createGroup,
     stop: (target: ActorId | ActorAddress | ActorRef) => {
       if (typeof target === "object" && "address" in target) {
+        const key = addressKey(target.address);
+        const stopPool = pooledStops.get(key);
+        if (stopPool) {
+          void stopPool();
+          return;
+        }
         terminateActor(target.address);
       } else {
+        const key = typeof target === "object" ? addressKey(target) : undefined;
+        const stopPool = key ? pooledStops.get(key) : undefined;
+        if (stopPool) {
+          void stopPool();
+          return;
+        }
         terminateActor(target);
       }
     },
     shutdown: async () => {
-      for (const [actorId] of actors) terminateActor(actorId, "shutdown");
+      shuttingDown = true;
+      groupManager.destroyAll();
+      await Promise.all([...pooledStops.values()].map((stopFn) => stopFn().catch(() => {})));
+      pooledStops.clear();
+      pooledDeliverers.clear();
+      for (const [actorId] of [...actors]) {
+        terminateActor(actorId, "shutdown");
+      }
+      await Promise.all([...pendingTerminations]);
       for (const pending of outboundRequests.values()) {
         clearTimeout(pending.timer);
         pending.resolve(actorFail<Message>("ACTOR_STOPPED", "Supervisor shut down"));
@@ -1904,9 +2162,12 @@ export function createSupervisor(config: SupervisorConfig = {}): Supervisor {
         supervisorExitListeners.add(handler);
         return () => supervisorExitListeners.delete(handler);
       }
-      const handler = fn as (payload: ActorErrorEvent) => void;
-      supervisorErrorListeners.add(handler);
-      return () => supervisorErrorListeners.delete(handler);
+      if (event === "error") {
+        const handler = fn as (payload: ActorErrorEvent) => void;
+        supervisorErrorListeners.add(handler);
+        return () => supervisorErrorListeners.delete(handler);
+      }
+      return () => {};
     },
     getDiagnostics: getSupervisorDiagnostics,
   });

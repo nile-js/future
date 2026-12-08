@@ -9,13 +9,40 @@ import { randomUUID } from "node:crypto";
 import { schedule, validate } from "node-cron";
 import type { Scheduler, ScheduledJob } from "./types";
 
+const DURATION_UNITS_MS: Readonly<Record<string, number>> = {
+  ms: 1,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+};
+
+/** Parse a millisecond number or human duration string (`"500ms"`, `"5s"`, `"1m"`, `"2h"`, `"1d"`). */
+function parseIntervalMs(interval: number | string): number {
+  if (typeof interval === "number") {
+    if (!Number.isFinite(interval) || interval < 1) {
+      throw new RangeError(`scheduler.every: invalid interval ${String(interval)}`);
+    }
+    return interval;
+  }
+  const match = /^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)\s*$/i.exec(interval);
+  if (!match) {
+    throw new RangeError(`scheduler.every: invalid duration "${interval}" (use ms number or e.g. "500ms", "5s", "1m", "1h", "1d")`);
+  }
+  const ms = Number(match[1]) * DURATION_UNITS_MS[match[2]!.toLowerCase()]!;
+  if (!Number.isFinite(ms) || ms < 1) {
+    throw new RangeError(`scheduler.every: invalid interval ${interval}`);
+  }
+  return Math.round(ms);
+}
+
 /**
  * Optional scheduling facility above actors (timers + node-cron). Handlers may
  * trigger any Future work; scheduling is never part of actor identity.
  *
  * @example
  * const scheduler = createScheduler();
- * scheduler.every(60_000, () => supervisor.send(worker, "tick"));
+ * scheduler.every("1m", () => supervisor.send(worker, "tick"));
  * scheduler.cron("0 9 * * MON", () => supervisor.send(worker, "weekly"), {
  *   timezone: "America/New_York",
  * });
@@ -34,9 +61,9 @@ export function createScheduler(): Scheduler {
   }
 
   return Object.freeze({
-    every: (ms, handler) => {
+    every: (interval, handler) => {
       if (stopped) throw new Error("Scheduler is stopped");
-      if (!Number.isFinite(ms) || ms < 1) throw new RangeError(`scheduler.every: invalid interval ${String(ms)}`);
+      const ms = parseIntervalMs(interval);
       const id = randomUUID();
       let timer: ReturnType<typeof setTimeout> | undefined;
       let cancelled = false;

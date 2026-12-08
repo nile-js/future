@@ -9,6 +9,8 @@
 
 import { safeTry } from "slang-ts";
 import { actorErr, actorOk } from "../errors";
+import { createPoolRunner, resolvePoolConfig } from "../pool-runner";
+import type { PoolSlotHandle } from "../pool-runner";
 import { executeWithSendPolicy } from "../send-policy";
 import { createWasmerBackend } from "./backend";
 import type { WasmBackend, WasmProcessHandle, WasmSandboxHandle } from "./backend";
@@ -22,6 +24,7 @@ import type {
   IsolateExitEvent,
   IsolateStartEvent,
   MainToWasmMessage,
+  PoolStats,
   SendPolicy,
   Wasm,
   WasmEventMap,
@@ -65,6 +68,42 @@ export function createWasmWithBackend(params: {
   readonly backend: WasmBackend;
 }): Wasm {
   const options = params.options ?? {};
+  if (options.pool) {
+    const poolConfig = resolvePoolConfig(options.pool);
+    const poolId = generateId("wasm-pool");
+    const { pool: _pool, ...slotOptions } = options;
+    const launchMeta = prepareWasmLaunch(params.source, slotOptions);
+
+    const runner = createPoolRunner<WasmMessage, IsolateStartEvent, IsolateExitEvent, IsolateErrorEvent>({
+      config: poolConfig,
+      closedCategory: "ISOLATE_CLOSED",
+      closedMessage: `WASM pool ${poolId} is stopped`,
+      spawnSlot: (): PoolSlotHandle<WasmMessage, IsolateStartEvent, IsolateExitEvent, IsolateErrorEvent> => {
+        const slot = createWasmWithBackend({ source: params.source, options: slotOptions, backend: params.backend });
+        return {
+          runJob: (msg, data, timeoutMs) =>
+            slot.receive(msg, data, { timeout: timeoutMs ?? slotOptions.timeoutMs ?? 30_000 }),
+          onMsg: (fn) => slot.on("msg", fn),
+          onStart: (fn) => slot.on("start", fn),
+          onExit: (fn) => slot.on("exit", fn),
+          onError: (fn) => slot.on("error", fn),
+          stop: () => slot.stop(),
+        };
+      },
+      makeExitEvent: (reason) => ({ id: poolId, reason, exitedAt: Date.now() }),
+    });
+
+    return Object.freeze({
+      id: poolId,
+      runtime: launchMeta.runtime,
+      receive: runner.receive,
+      on: <K extends WasmEventName>(event: K, fn: (payload: WasmEventMap[K]) => void) =>
+        runner.on(event, fn as (payload: unknown) => void),
+      stats: runner.stats,
+      stop: runner.stop,
+    });
+  }
+
   const launch = prepareWasmLaunch(params.source, options);
   const wasmId = generateId("wasm");
 
@@ -83,6 +122,7 @@ export function createWasmWithBackend(params: {
   let closed = false;
   let ready = false;
   let startedAt = 0;
+  let completed = 0;
   let closingPromise: Promise<void> | null = null;
   let sandboxHandle: WasmSandboxHandle | null = null;
   let sandboxCreation: Promise<WasmSandboxHandle | null> | null = null;
@@ -209,6 +249,7 @@ export function createWasmWithBackend(params: {
         }
         if (frame.type === "SEND") {
           clearMessageTimer();
+          completed++;
           resolvePendingAcks(actorOk());
           const message: WasmMessage = { msg: frame.msg, data: frame.data, from: wasmId };
           for (const fn of [...subscribers]) fn(message);
@@ -336,21 +377,21 @@ export function createWasmWithBackend(params: {
     return actorOk();
   }
 
-  function deliverWithAck(msg: string, data: unknown, signal: AbortSignal): Promise<FutureResult<void>> {
+  function deliverWithAck(msg: string, data: unknown, signal?: AbortSignal): Promise<FutureResult<void>> {
     const delivered = deliverSync(msg, data);
     if (delivered.isErr) {
       return Promise.resolve(delivered);
     }
     return new Promise<FutureResult<void>>((resolve) => {
       const onDone = (res: FutureResult<void>) => {
-        signal.removeEventListener("abort", onAbort);
+        signal?.removeEventListener("abort", onAbort);
         resolve(res);
       };
       const onAbort = () => {
         pendingAcks.delete(onDone);
         resolve(actorErr("SEND_TIMEOUT", `WASM isolate ${wasmId} did not respond in time`));
       };
-      signal.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
       pendingAcks.add(onDone);
     });
   }
@@ -392,9 +433,17 @@ export function createWasmWithBackend(params: {
       exitListeners.add(handler);
       return () => exitListeners.delete(handler);
     }
-    const handler = fn as (payload: IsolateErrorEvent) => void;
-    errorListeners.add(handler);
-    return () => errorListeners.delete(handler);
+    if (event === "error") {
+      const handler = fn as (payload: IsolateErrorEvent) => void;
+      errorListeners.add(handler);
+      return () => errorListeners.delete(handler);
+    }
+    return () => {};
+  }
+
+  function stats(): PoolStats {
+    const isBusy = pendingAcks.size > 0 ? 1 : 0;
+    return { size: 1, busy: isBusy, idle: 1 - isBusy, queued: 0, completed, replaced: 0 };
   }
 
   async function stopWithReason(reason: string): Promise<void> {
@@ -447,6 +496,7 @@ export function createWasmWithBackend(params: {
     runtime: launch.runtime,
     receive,
     on,
+    stats,
     stop,
     ...(fsEnabled
       ? {
@@ -464,17 +514,11 @@ export function createWasmWithBackend(params: {
 const defaultBackend = createWasmerBackend();
 
 /**
- * Create a sandboxed WebAssembly isolate with `createVm`-aligned ergonomics.
+ * Create a sandboxed WebAssembly isolate with `createIsolate` ergonomics.
  *
  * Defaults to locked-down JS execution (`runtime: "js"`, `network: false`,
  * `fs: false`, `env: {}`). Supports inline Python, `{ file }` sources, raw
- * WASI/WASIX `.wasm` binaries, and opt-in `permissions`.
- *
- * @example
- * const py = createWasm({ file: "./workers/stats.py" });
- * py.on("msg", (m) => println(m.msg, m.data));
- * py.receive("stats", { values: [10, 20, 30] });
- * await py.stop();
+ * WASI/WASIX `.wasm` binaries, opt-in `permissions`, and `{ pool }`.
  */
 export function createWasm(source: WasmSource, options?: WasmOptions): Wasm {
   return createWasmWithBackend({ source, options, backend: defaultBackend });

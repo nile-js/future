@@ -20,6 +20,7 @@ export type {
   ActorSelf,
   ActorSource,
   ActorStartEvent,
+  ActorTarget,
   BoxEntry,
   Capability,
   CapabilityConstraints,
@@ -27,14 +28,19 @@ export type {
   ChainableReader,
   Cluster,
   ClusterConfig,
+  ClusterListenConfig,
+  ClusterPeersConfig,
   ClusterPolicies,
   ClusterTransportConfig,
+  ClusterTransportType,
+  CreateActorOptions,
   DataNamespace,
   DataOptions,
   DataRef,
   DiagnosticsConfig,
   FanOutEntry,
   FanOutOptions,
+  FanOutPolicy,
   FanOutReport,
   FileSource,
   FmtType,
@@ -43,15 +49,22 @@ export type {
   FutureErrorCategory,
   FutureResult,
   InboxEntry,
+  Isolate,
   IsolateErrorEvent,
   IsolateExitEvent,
+  IsolateOptions,
   IsolateStartEvent,
+  IsolateType,
   Lock,
   MatchFn,
   MatchHandlers,
   MatchReturn,
   MemoryConfig,
   Message,
+  PoolConfig,
+  PoolOption,
+  PoolStateEvent,
+  PoolStats,
   RemoteActorAddress,
   RemoteEnvelope,
   ResourceConfig,
@@ -80,6 +93,7 @@ export type {
   VmEventName,
   VmId,
   VmMessage,
+  VmOptions,
   VmSelf,
   VmSource,
   Wasm,
@@ -100,6 +114,8 @@ export type {
 } from "./types";
 
 // Public API
+export { createActor } from "./create-actor";
+export { createIsolate } from "./isolate";
 export { createSupervisor } from "./supervisor";
 export { MAX_ACTORS_OPTIONS, defaultMaxActors } from "./limits";
 export type { MaxActors } from "./limits";

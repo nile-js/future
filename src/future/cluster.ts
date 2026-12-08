@@ -15,9 +15,11 @@ import type {
   ActorAddress,
   ClusterConfig,
   ClusterRuntime,
+  ClusterTransportConfig,
   FutureError,
   FutureErrorCategory,
   FutureResult,
+  NormalizedClusterConfig,
   RemoteActorAddress,
   RemoteEnvelope,
 } from "./types";
@@ -59,7 +61,7 @@ type Transport = {
 };
 
 type TransportParams = {
-  readonly config: ClusterConfig;
+  readonly config: NormalizedClusterConfig;
   readonly clusterName: string;
   readonly secret: string;
   readonly maxMessageBytes: number;
@@ -68,15 +70,39 @@ type TransportParams = {
   readonly getLocalNode: () => string | null;
 };
 
-function validateConfig(config: ClusterConfig): void {
+function normalizeClusterConfig(raw: ClusterConfig): NormalizedClusterConfig {
+  const secret = raw.secret ?? raw.auth?.secret ?? "";
+  let transport: ClusterTransportConfig;
+  if (typeof raw.transport === "string") {
+    transport = {
+      type: raw.transport,
+      ...(raw.listen ? { listen: raw.listen } : {}),
+      ...(raw.peers ? { peers: raw.peers } : {}),
+    };
+  } else {
+    transport = {
+      ...raw.transport,
+      ...(raw.transport.listen === undefined && raw.listen ? { listen: raw.listen } : {}),
+      ...(raw.transport.peers === undefined && raw.peers ? { peers: raw.peers } : {}),
+    };
+  }
+  return {
+    name: raw.name,
+    transport,
+    auth: { secret },
+    ...(raw.policies ? { policies: raw.policies } : {}),
+  };
+}
+
+function validateConfig(config: NormalizedClusterConfig): void {
   if (typeof config.name !== "string" || config.name.length === 0) {
     throw new Error("Cluster: name is required");
   }
   if (typeof config.auth?.secret !== "string" || config.auth.secret.length === 0) {
-    throw new Error("Cluster: auth.secret is required");
+    throw new Error("Cluster: secret (or auth.secret) is required");
   }
   if (Buffer.byteLength(config.auth.secret) < 16) {
-    throw new Error("Cluster: auth.secret must be at least 16 bytes (32+ recommended)");
+    throw new Error("Cluster: secret must be at least 16 bytes (32+ recommended)");
   }
   const transport = config.transport;
   if (transport.type !== "socket" && transport.type !== "http") {
@@ -311,9 +337,16 @@ function createSocketIOTransport(params: TransportParams): Transport {
   }
 
   async function close(): Promise<void> {
-    for (const socket of connections.values()) socket.disconnect();
+    for (const socket of connections.values()) {
+      socket.disconnect();
+      if ("close" in socket && typeof socket.close === "function") {
+        socket.close();
+      }
+    }
     connections.clear();
     pendingDials.clear();
+    ioServer.disconnectSockets(true);
+    httpServer.closeAllConnections?.();
     await new Promise<void>((resolve) => {
       ioServer.close(() => resolve());
     });
@@ -340,55 +373,100 @@ function createHttpTransport(params: TransportParams): Transport {
   const transportConfig = config.transport;
   const peers = transportConfig.peers ?? {};
 
-  let server: ReturnType<typeof Bun.serve> | null = null;
+  let server: ReturnType<typeof createServer> | null = null;
+  let readyPromise: Promise<{ readonly port?: number }> = Promise.resolve({});
 
   if (transportConfig.listen) {
-    server = Bun.serve({
-      port: transportConfig.listen.port,
-      hostname: transportConfig.listen.host ?? "127.0.0.1",
-      async fetch(request) {
-        const url = new URL(request.url);
-        if (url.pathname !== SEND_PATH) return new Response("not found", { status: 404 });
-        if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
+    const listen = transportConfig.listen;
+    const host = listen.host ?? "127.0.0.1";
 
-        const declared = Number(request.headers.get("content-length") ?? "0");
-        if (Number.isFinite(declared) && declared > maxMessageBytes) {
-          return new Response("too large", { status: 413 });
+    server = createServer((req, res) => {
+      const rawUrl = req.url ?? "/";
+      const pathname = rawUrl.split("?")[0];
+      if (pathname !== SEND_PATH) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      if (req.method !== "POST") {
+        res.writeHead(405);
+        res.end("method not allowed");
+        return;
+      }
+
+      const declared = Number(req.headers["content-length"] ?? "0");
+      if (Number.isFinite(declared) && declared > maxMessageBytes) {
+        res.writeHead(413);
+        res.end("too large");
+        req.resume();
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let rejectedTooLarge = false;
+
+      req.on("data", (chunk: Buffer | string) => {
+        if (rejectedTooLarge) return;
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        totalBytes += buf.byteLength;
+        if (totalBytes > maxMessageBytes) {
+          rejectedTooLarge = true;
+          res.writeHead(413);
+          res.end("too large");
+          req.resume();
+          return;
         }
+        chunks.push(buf);
+      });
 
-        const body = await request.text();
-        if (Buffer.byteLength(body) > maxMessageBytes) {
-          return new Response("too large", { status: 413 });
-        }
-
+      req.on("end", () => {
+        if (rejectedTooLarge) return;
+        const body = Buffer.concat(chunks).toString("utf8");
         let raw: unknown;
         try {
           raw = JSON.parse(body);
         } catch {
-          return new Response("bad json", { status: 400 });
+          res.writeHead(400);
+          res.end("bad json");
+          return;
         }
 
         const headers = { "content-type": "application/json" };
 
-        if ((raw as { kind?: unknown }).kind === "request") {
-          const requestOutcome = await onRequest(raw);
-          if (requestOutcome.ok) {
-            return new Response(JSON.stringify(requestOutcome.reply), { status: 200, headers });
-          }
-          return new Response(
-            JSON.stringify({ error: { category: requestOutcome.category, message: requestOutcome.message } }),
-            { status: statusForCategory(requestOutcome.category), headers },
-          );
+        if ((raw as { readonly kind?: unknown }).kind === "request") {
+          void onRequest(raw).then((requestOutcome) => {
+            if (requestOutcome.ok) {
+              res.writeHead(200, headers);
+              res.end(JSON.stringify(requestOutcome.reply));
+              return;
+            }
+            res.writeHead(statusForCategory(requestOutcome.category), headers);
+            res.end(JSON.stringify({ error: { category: requestOutcome.category, message: requestOutcome.message } }));
+          });
+          return;
         }
 
         const outcome = onRaw(raw);
-        if (outcome.ok) return new Response(null, { status: 202 });
-        return new Response(outcome.message, { status: statusForCategory(outcome.category) });
-      },
+        if (outcome.ok) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        res.writeHead(statusForCategory(outcome.category));
+        res.end(outcome.message);
+      });
+    });
+
+    readyPromise = new Promise<{ readonly port?: number }>((resolve, reject) => {
+      server!.once("error", reject);
+      server!.listen(listen.port, host, () => {
+        const addr = server!.address();
+        const actualPort = typeof addr === "object" && addr ? addr.port : listen.port;
+        resolve({ port: actualPort });
+      });
     });
   }
-
-  const boundPort = server?.port;
 
   async function send(envelope: RemoteEnvelope): Promise<FutureResult<void>> {
     const node = envelope.to.node;
@@ -472,8 +550,12 @@ function createHttpTransport(params: TransportParams): Transport {
 
   async function close(): Promise<void> {
     if (server) {
-      server.stop(true);
+      const closing = server;
       server = null;
+      await new Promise<void>((resolve) => {
+        closing.closeAllConnections?.();
+        closing.close(() => resolve());
+      });
     }
   }
 
@@ -481,7 +563,7 @@ function createHttpTransport(params: TransportParams): Transport {
     send,
     request,
     close,
-    ready: async () => ({ port: boundPort }),
+    ready: () => readyPromise,
   };
 }
 
@@ -497,7 +579,8 @@ function createHttpTransport(params: TransportParams): Transport {
  * });
  * const supervisor = createSupervisor({ node: "node-a", cluster: compute });
  */
-export function createCluster(config: ClusterConfig): ClusterRuntime {
+export function createCluster(rawConfig: ClusterConfig): ClusterRuntime {
+  const config = normalizeClusterConfig(rawConfig);
   validateConfig(config);
 
   const clusterName = config.name;

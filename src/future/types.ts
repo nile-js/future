@@ -161,7 +161,8 @@ export type ScheduledJob = {
 
 /** Optional scheduling facility above actors — not part of actor identity. */
 export type Scheduler = {
-  readonly every: (ms: number, handler: () => void | Promise<void>) => ScheduledJob;
+  /** Run repeatedly on an interval (ms number or human duration string like `"500ms"`, `"5s"`, `"1m"`, `"1h"`). */
+  readonly every: (interval: number | string, handler: () => void | Promise<void>) => ScheduledJob;
   readonly at: (when: Date | number, handler: () => void | Promise<void>) => ScheduledJob;
   /** 5-field cron with timezone-aware matching. */
   readonly cron: (
@@ -217,9 +218,12 @@ export type SendPolicy = {
   readonly defer?: AbortSignal;
 };
 
+/** Either a live actor handle or a serializable address. */
+export type ActorTarget = ActorRef | ActorAddress;
+
 /** Options for directed sends (`supervisor.send`, `ctx.send`). */
 export type SendOptions = SendPolicy & {
-  readonly to: ActorRef | ActorAddress;
+  readonly to: ActorTarget;
 };
 
 /** Options for Tier 2 shared-memory writes (`ctx.write`). */
@@ -230,13 +234,17 @@ export type WriteOptions = {
   readonly share?: ShareConfig;
 };
 
-/** Fan-out options — dispatches one message per target with bounded concurrency. */
-export type FanOutOptions = {
-  readonly to: readonly (ActorRef | ActorAddress)[];
+/** Fan-out execution options (used with targets-first `fanOut(targets, msg, data?, options?)`). */
+export type FanOutPolicy = {
   /** Per-target payload builder (overrides shared `data` when supplied). */
-  readonly dataFor?: (target: ActorRef | ActorAddress, index: number) => unknown;
-  /** Max concurrent dispatches. Defaults to `to.length`; must be a positive integer. */
+  readonly dataFor?: (target: ActorTarget, index: number) => unknown;
+  /** Max concurrent dispatches. Defaults to `targets.length`; must be a positive integer. */
   readonly concurrency?: number;
+};
+
+/** Fan-out options — dispatches one message per target with bounded concurrency. */
+export type FanOutOptions = FanOutPolicy & {
+  readonly to: readonly ActorTarget[];
 };
 
 /** Per-target fan-out delivery outcome, identified by input index. */
@@ -253,18 +261,24 @@ export type FanOutReport = {
   readonly failed: number;
 };
 
+export type ClusterTransportType = "socket" | "http";
+
+export type ClusterListenConfig = { readonly port: number; readonly host?: string };
+
+export type ClusterPeersConfig = Readonly<Record<string, string>>;
+
 export type ClusterTransportConfig =
   | {
       readonly type: "socket";
-      readonly listen?: { readonly port: number; readonly host?: string };
+      readonly listen?: ClusterListenConfig;
       /** node id -> ws://host:port */
-      readonly peers?: Readonly<Record<string, string>>;
+      readonly peers?: ClusterPeersConfig;
     }
   | {
       readonly type: "http";
-      readonly listen?: { readonly port: number; readonly host?: string };
+      readonly listen?: ClusterListenConfig;
       /** node id -> http://host:port */
-      readonly peers?: Readonly<Record<string, string>>;
+      readonly peers?: ClusterPeersConfig;
     };
 
 export type ClusterPolicies = {
@@ -283,8 +297,23 @@ export type ClusterPolicies = {
 
 export type ClusterConfig = {
   readonly name: string;
+  /** Transport type (`"socket"` or `"http"`) or structured transport object. */
+  readonly transport: ClusterTransportType | ClusterTransportConfig;
+  /** Listener binding (shorthand when `transport` is `"socket"` or `"http"`). */
+  readonly listen?: ClusterListenConfig;
+  /** Peer node map (shorthand when `transport` is `"socket"` or `"http"`). */
+  readonly peers?: ClusterPeersConfig;
+  /** Shared cluster secret (top-level shorthand, >= 16 bytes). */
+  readonly secret?: string;
+  /** Shared cluster secret (structured form, >= 16 bytes). */
+  readonly auth?: { readonly secret: string };
+  readonly policies?: ClusterPolicies;
+};
+
+/** Resolved internal cluster config where transport and auth are always normalized. */
+export type NormalizedClusterConfig = {
+  readonly name: string;
   readonly transport: ClusterTransportConfig;
-  /** Shared cluster secret — signing key for handshake and envelope authentication. */
   readonly auth: { readonly secret: string };
   readonly policies?: ClusterPolicies;
 };
@@ -295,7 +324,7 @@ export type ClusterConfig = {
  */
 export type Cluster = {
   readonly name: string;
-  readonly config: ClusterConfig;
+  readonly config: NormalizedClusterConfig;
   /** Resolves once the listener is bound; exposes the actual port when `port: 0`. */
   readonly ready: () => Promise<{ readonly port?: number }>;
   /** Force-close the cluster regardless of supervisors still bound to it. */
@@ -406,12 +435,50 @@ export type ActorErrorEvent = {
   readonly timestamp: number;
 };
 
+/**
+ * Persistent actor/isolate pool & sidecar configuration.
+ * - `true`: single persistent sidecar (`size: 1`) with bounded queue, `busy`/`idle`/`queue` events, and auto-replacement.
+ * - `number`: warm pool of `N` identical persistent instances behind one handle.
+ * - `PoolConfig`: fine-grained tuning over `size`, `maxQueue`, `timeout`, and `recycleAfter`.
+ */
+export type PoolConfig = {
+  /** Number of warm persistent instances (default: 1 = persistent sidecar). */
+  readonly size?: number;
+  /** Maximum pending queued jobs before returning `Err("POOL_EXHAUSTED")` (default: `Math.max(100, size * 100)`). */
+  readonly maxQueue?: number;
+  /** Default per-job timeout in ms; stops & replaces only the hung slot (overridable per `receive()`). */
+  readonly timeout?: number;
+  /** Optional: cleanly recycle a slot after handling `N` jobs to bound long-running memory. */
+  readonly recycleAfter?: number;
+};
+
+export type PoolOption = boolean | number | PoolConfig;
+
+/** Live utilization and queue snapshot returned by `.stats()`. */
+export type PoolStats = {
+  readonly size: number;
+  readonly busy: number;
+  readonly idle: number;
+  readonly queued: number;
+  readonly maxQueue?: number;
+  readonly completed: number;
+  readonly replaced: number;
+};
+
+/** Event payload emitted for `"busy"`, `"idle"`, and `"queue"` events. */
+export type PoolStateEvent = PoolStats & {
+  readonly timestamp: number;
+};
+
 /** Events exposed via `.on(event, fn)` on `ActorRef` and `Supervisor`. */
 export type ActorEventMap = {
   readonly msg: Message;
   readonly start: ActorStartEvent;
   readonly exit: ActorExitEvent;
   readonly error: ActorErrorEvent;
+  readonly busy: PoolStateEvent;
+  readonly idle: PoolStateEvent;
+  readonly queue: PoolStateEvent;
 };
 
 export type ActorEventName = keyof ActorEventMap;
@@ -441,6 +508,9 @@ export type VmEventMap = {
   readonly start: IsolateStartEvent;
   readonly exit: IsolateExitEvent;
   readonly error: IsolateErrorEvent;
+  readonly busy: PoolStateEvent;
+  readonly idle: PoolStateEvent;
+  readonly queue: PoolStateEvent;
 };
 
 export type VmEventName = keyof VmEventMap;
@@ -450,6 +520,9 @@ export type WasmEventMap = {
   readonly start: IsolateStartEvent;
   readonly exit: IsolateExitEvent;
   readonly error: IsolateErrorEvent;
+  readonly busy: PoolStateEvent;
+  readonly idle: PoolStateEvent;
+  readonly queue: PoolStateEvent;
 };
 
 export type WasmEventName = keyof WasmEventMap;
@@ -461,7 +534,11 @@ export type WasmEventName = keyof WasmEventMap;
  */
 export type ActorSelf = {
   readonly send: {
+    /** Directed delivery OUT to another actor (`send(target, msg, data?, policy?)`). */
+    (target: ActorTarget, msg: string, data?: unknown, policy?: SendPolicy): Promise<FutureResult<void>>;
+    /** Broadcast OUT to `on("msg")` listeners. */
     (msg: string, data?: unknown): FutureResult<void>;
+    /** Directed delivery OUT using `{ to, ...policy }`. */
     (msg: string, data: unknown, options: SendOptions): Promise<FutureResult<void>>;
   };
   readonly receive: (msg: string, data?: unknown) => FutureResult<void>;
@@ -521,12 +598,21 @@ export type ActorContext = {
   readonly link: (actor: ActorRef | ActorAddress) => void;
   readonly monitor: (actor: ActorRef | ActorAddress) => void;
   /**
-   * Directed Tier 1 delivery to another actor (`options.to`).
-   * Immediately acknowledges whether the message reached a live actor queue.
+   * Directed Tier 1 delivery to another actor.
+   * Prefer `ctx.send(target, msg, data?, policy?)`; legacy `ctx.send(msg, data, { to, ...policy })` also works.
    */
-  readonly send: (msg: string, data: unknown, options: SendOptions) => Promise<FutureResult<void>>;
-  /** Dispatch one message across many actors with bounded concurrency. */
-  readonly fanOut: (msg: string, data: unknown, options: FanOutOptions) => Promise<FanOutReport>;
+  readonly send: {
+    (target: ActorTarget, msg: string, data?: unknown, policy?: SendPolicy): Promise<FutureResult<void>>;
+    (msg: string, data: unknown, options: SendOptions): Promise<FutureResult<void>>;
+  };
+  /**
+   * Dispatch one message across many actors with bounded concurrency.
+   * Prefer `ctx.fanOut(targets, msg, data?, options?)`; legacy `ctx.fanOut(msg, data, { to, ... })` also works.
+   */
+  readonly fanOut: {
+    (targets: readonly ActorTarget[], msg: string, data?: unknown, options?: FanOutPolicy): Promise<FanOutReport>;
+    (msg: string, data: unknown, options: FanOutOptions): Promise<FanOutReport>;
+  };
   /** Capability share/transfer/extend for this actor's held capabilities. */
   readonly capabilities: CapabilityNamespace;
   /** Cluster data cache access (refs travel in messages; values are JSON). */
@@ -582,10 +668,10 @@ export type FileSource = { readonly file: string };
 /** Actor body. Runs in its own worker thread; `msg` is typed as `Message`. */
 export type ActorCallback = (self: ActorSelf, msg: Message, ctx: ActorContext) => void | Promise<void>;
 
-/** Actor input — inline callback (default) or a file exporting a default handler. */
-export type ActorSource = ActorCallback | FileSource;
+/** Actor input — inline callback (default), stringified handler source, or `{ file }`. */
+export type ActorSource = ActorCallback | string | FileSource;
 
-/** ActorRef — main-thread handle to a running actor. */
+/** ActorRef — main-thread handle to a running actor (or pooled/sidecar actor). */
 export type ActorRef = {
   readonly id: ActorId;
   readonly address: ActorAddress;
@@ -594,10 +680,12 @@ export type ActorRef = {
     (msg: string, data?: unknown): FutureResult<void>;
     (msg: string, data: unknown, options: SendPolicy): Promise<FutureResult<void>>;
   };
-  /** React to actor events (`"msg"`, `"start"`, `"exit"`, `"error"`). Returns an unsubscribe function. */
+  /** React to actor events (`"msg"`, `"start"`, `"busy"`, `"idle"`, `"queue"`, `"exit"`, `"error"`). */
   readonly on: <K extends ActorEventName>(event: K, fn: (payload: ActorEventMap[K]) => void) => () => void;
-  /** Stop this actor immediately and release its resources. */
-  readonly stop: () => void;
+  /** Live utilization and queue snapshot. */
+  readonly stats: () => PoolStats;
+  /** Stop this actor (or all pooled slots) immediately and release its resources. */
+  readonly stop: () => Promise<void>;
   readonly read: (msg: Message) => ChainableReader | null;
   readonly release: (handle: Lock) => void;
   /** Scoped Tier 2 read: reads `msg`, invokes `fn(reader)`, and always releases the handle. */
@@ -614,12 +702,26 @@ export type ActorRef = {
 export type ActorConfig = {
   readonly name?: string;
   readonly timeoutMs?: number;
+  /** Optional persistent sidecar (`true`) or warm actor pool (`4` or `PoolConfig`). */
+  readonly pool?: PoolOption;
   /** Cluster override for this actor (falls back to group/supervisor binding). */
   readonly cluster?: Cluster;
   /** Initial capabilities held by this actor (enforced when configured). */
   readonly capabilities?: readonly Capability[];
   /** @internal Framework-owned actors (data cache) bypass the maxActors budget. */
   readonly internal?: boolean;
+};
+
+/** Options for standalone `createActor(source, options?)` without manually creating a supervisor. */
+export type CreateActorOptions = ActorConfig & {
+  /** Optional Tier 2 shared-memory pool sizing (defaults to minimal 2x64KB for standalone actors). */
+  readonly memory?: MemoryConfig;
+  /** Optional host resources scoped to this standalone actor. */
+  readonly resources?: ResourcesConfig;
+  /** Optional durable key-value store enabling `ctx.state`. */
+  readonly store?: Store;
+  /** Optional node identity used in `actor.address.node`. */
+  readonly node?: string;
 };
 
 /** Strategy — controls failure blast radius: one-for-one, one-for-all, rest-for-one. */
@@ -650,16 +752,19 @@ export type ActorGroup = {
   readonly use: <R>(msg: Message, fn: (reader: ChainableReader) => R) => FutureResult<R>;
 };
 
-/** Resource method config — schemas enforce contract at boundaries. */
+/** Resource method config — optional Zod schemas enforce contracts at boundaries. */
 export type ResourceMethodConfig = {
-  readonly input: import("zod").ZodTypeAny;
-  readonly output: import("zod").ZodTypeAny;
+  readonly input?: import("zod").ZodType;
+  readonly output?: import("zod").ZodType;
   readonly handler: (args: unknown) => unknown | Promise<unknown>;
 };
 
-/** Resource config — method configs plus optional `release` cleanup hook. */
+/** Shorthand plain-function resource method (no schema boilerplate). */
+export type ResourceMethodHandler = (args: unknown) => unknown | Promise<unknown>;
+
+/** Resource config — method configs/handlers plus optional `release` cleanup hook. */
 export type ResourceConfig = {
-  readonly [method: string]: ResourceMethodConfig | (() => void | Promise<void>) | undefined;
+  readonly [method: string]: ResourceMethodConfig | ResourceMethodHandler | (() => void | Promise<void>) | undefined;
   readonly release?: () => void | Promise<void>;
 };
 
@@ -727,10 +832,24 @@ export type Supervisor = {
   /** Node identity carried by every `ActorAddress` this supervisor produces. */
   readonly node: string;
   readonly spawn: (source: ActorSource, options?: ActorConfig) => ActorRef;
-  /** Directed message delivery (`options.to`). Immediately returns delivery `FutureResult`. */
-  readonly send: (msg: string, data: unknown, options: SendOptions) => Promise<FutureResult<void>>;
-  /** Dispatch one message across many actors with bounded concurrency. */
-  readonly fanOut: (msg: string, data: unknown, options: FanOutOptions) => Promise<FanOutReport>;
+  /**
+   * Directed message delivery.
+   * Prefer `supervisor.send(target, msg, data?, policy?)`; legacy `supervisor.send(msg, data, { to, ...policy })` also works.
+   */
+  readonly send: {
+    (target: ActorTarget, msg: string, data?: unknown, policy?: SendPolicy): Promise<FutureResult<void>>;
+    (msg: string, data: unknown, options: SendOptions): Promise<FutureResult<void>>;
+  };
+  /**
+   * Dispatch one message across many actors with bounded concurrency.
+   * Prefer `supervisor.fanOut(targets, msg, data?, options?)`; legacy `supervisor.fanOut(msg, data, { to, ... })` also works.
+   */
+  readonly fanOut: {
+    (targets: readonly ActorTarget[], msg: string, data?: unknown, options?: FanOutPolicy): Promise<FanOutReport>;
+    (msg: string, data: unknown, options: FanOutOptions): Promise<FanOutReport>;
+  };
+  /** Scoped Tier 2 read for messages received on `supervisor.on("msg", ...)`. Always releases the handle. */
+  readonly use: <R>(msg: Message, fn: (reader: ChainableReader) => R) => FutureResult<R>;
   /** Cluster data cache access (requires a supervisor cluster). */
   readonly data: DataNamespace;
   readonly createGroup: (config: ActorGroupConfig) => ActorGroup;
@@ -978,7 +1097,12 @@ export type VmMessage<D = unknown> = {
 
 export type VmCallback = (self: VmSelf, msg: VmMessage, ctx: VmContext) => void | Promise<void>;
 
-export type VmSource = VmCallback | FileSource;
+export type VmSource = VmCallback | string | FileSource;
+
+export type VmOptions = {
+  /** Optional persistent sidecar (`true`) or warm VM pool (`2` or `PoolConfig`). */
+  readonly pool?: PoolOption;
+};
 
 export type Vm = {
   readonly id: VmId;
@@ -987,9 +1111,11 @@ export type Vm = {
     (msg: string, data?: unknown): FutureResult<void>;
     (msg: string, data: unknown, options: SendPolicy): Promise<FutureResult<void>>;
   };
-  /** React to VM events (`"msg"`, `"start"`, `"exit"`, `"error"`). Returns an unsubscribe function. */
+  /** React to VM events (`"msg"`, `"start"`, `"busy"`, `"idle"`, `"queue"`, `"exit"`, `"error"`). */
   readonly on: <K extends VmEventName>(event: K, fn: (payload: VmEventMap[K]) => void) => () => void;
-  /** Stop the subprocess and reclaim OS memory. */
+  /** Live utilization and queue snapshot. */
+  readonly stats: () => PoolStats;
+  /** Stop the subprocess (or all pooled slots) and reclaim OS memory. */
   readonly stop: () => Promise<void>;
 };
 
@@ -1069,6 +1195,8 @@ export type WasmOptions = {
   readonly startupTimeoutMs?: number;
   readonly maxFrameBytes?: number;
   readonly cache?: false | "memory" | string;
+  /** Optional persistent sidecar (`true`) or warm WASM pool (`2` or `PoolConfig`). */
+  readonly pool?: PoolOption;
 };
 
 export type Wasm = {
@@ -1079,13 +1207,26 @@ export type Wasm = {
     (msg: string, data?: unknown): FutureResult<void>;
     (msg: string, data: unknown, options: SendPolicy): Promise<FutureResult<void>>;
   };
-  /** React to isolate events (`"msg"`, `"start"`, `"exit"`, `"error"`). Returns an unsubscribe function. */
+  /** React to isolate events (`"msg"`, `"start"`, `"busy"`, `"idle"`, `"queue"`, `"exit"`, `"error"`). */
   readonly on: <K extends WasmEventName>(event: K, fn: (payload: WasmEventMap[K]) => void) => () => void;
-  /** Stop the isolate and release its sandbox resources. */
+  /** Live utilization and queue snapshot. */
+  readonly stats: () => PoolStats;
+  /** Stop the isolate (or all pooled slots) and release its sandbox resources. */
   readonly stop: () => Promise<void>;
   /** Virtual sandbox filesystem — present only when `permissions.fs` is enabled. */
   readonly fs?: WasmFileSystem;
 };
+
+/** Isolation backend for unified `createIsolate(source, options?)`. */
+export type IsolateType = "wasm" | "vm";
+
+/** Options for `createIsolate(source, options?)`. Defaults to `type: "wasm"`. */
+export type IsolateOptions =
+  | ({ readonly type?: "wasm" } & WasmOptions)
+  | ({ readonly type: "vm" } & VmOptions);
+
+/** Unified isolate handle returned by `createIsolate(source, options?)`. */
+export type Isolate = Wasm | Vm;
 
 export type MainToWasmMessage =
   | { readonly v: 1; readonly type: "INIT"; readonly id: WasmId }

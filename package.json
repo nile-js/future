@@ -1,13 +1,14 @@
 {
   "name": "@nilejs/future",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "High-performance actor runtime and task primitives for Typescript, inspired by Erlang.",
   "type": "module",
   "publishConfig": {
     "access": "public"
   },
   "engines": {
-    "bun": ">=1.4.5"
+    "bun": ">=1.4.5",
+    "node": ">=22.5.0"
   },
   "main": "dist/index.js",
   "module": "dist/index.js",
@@ -31,11 +32,12 @@
   ],
   "scripts": {
     "test": "bun test",
+    "test:node": "node tests/node-compat.mjs",
     "test:watch": "bun test --watch",
     "bench": "bun run benchmarks/run.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsdown",
-    "export": "bun run test && bun run typecheck && bun run build",
+    "export": "bun run test && bun run typecheck && bun run build && bun run test:node",
     "prepublishOnly": "bun run export"
   },
   "homepage": "https://github.com/nile-js/future#readme",
@@ -57,14 +59,15 @@
     "wasm",
     "agents",
     "typescript",
-    "bun"
+    "bun",
+    "nodejs"
   ],
   "author": "Hussein Kizz",
   "license": "MIT",
   "sideEffects": false,
   "devDependencies": {
-    "@types/bun": "^1.3.13",
-    "tsdown": "^0.23.7",
+    "@types/bun": "^1.4.5",
+    "tsdown": "^0.23.9",
     "typescript": "7.0.2"
   },
   "peerDependencies": {
@@ -81,6 +84,9 @@
     "slang-ts": "^0.2.3",
     "socket.io": "^4.8.4",
     "socket.io-client": "^4.8.4",
-    "zod": "^3.23.0"
+    "zod": "^4.6.7"
+  },
+  "overrides": {
+    "ws": ">=8.23.1"
   }
 }

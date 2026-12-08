@@ -1,7 +1,7 @@
 # ADR 006: Bun-Only Runtime Support
 
 ## Status
-Accepted
+Superseded in v1.1.0 (Future now supports both Bun 1.4.5+ and Node.js 22.5+ / 24+ natively: `node:sqlite` + `bun:sqlite`, `node:child_process` `fork()` + `Bun.spawn`, `node:http` cluster transport, pre-built JS bootstraps in `dist/`, and dual Bun + Node 24 CI verification).
 
 ## Context
 `@nilejs/future` runs every supervisor actor in a worker thread and uses VM processes when work needs a stronger boundary. The worker bootstrap is written in TypeScript (`src/future/worker-bootstrap.ts`) and emitted as `dist/worker-bootstrap.js` for the published package. The actor resolves the source `.ts` file in development and the built `.js` file from `dist`. The callback serialization model (`fn.toString()` → `new Function()` in worker) runs inside the bootstrap either way.
